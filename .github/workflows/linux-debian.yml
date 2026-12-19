@@ -37,7 +37,7 @@ jobs:
       - name: Bootstrap git and Xvfb
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates curl xvfb xdotool x11-utils dbus
+          apt-get install -y --no-install-recommends git ca-certificates curl xvfb xauth xdotool x11-utils dbus
       - uses: actions/checkout@v4
 
       - name: Install AirDrive with install.sh (no models)
@@ -46,10 +46,7 @@ jobs:
 
       - name: Verify AT-SPI helper
         run: |
-          dbus-run-session -- sh -c 'at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 & sleep 1; python3 airdrive/linux_atspi.py --probe' || {
-            echo "AT-SPI probe unavailable in this headless container; OCR fallback will be used.";
-            cat /tmp/atspi.log 2>/dev/null || true;
-          }
+          dbus-run-session -- python3 airdrive/linux_atspi.py --probe
 
       - name: Run full test suite under Xvfb
         env:
