@@ -77,7 +77,7 @@ Optional installer flags:
 
 ### Linux (X11/Xorg)
 
-AirDrive supports Linux desktops logged into an **X11/Xorg session** (x86_64 or arm64). Native Wayland does not expose global screen capture, absolute pointer injection, or global hotkeys to ordinary apps; XWayland only covers X11 apps and is not enough for reliable full-desktop control. The Linux backend uses `mss` + X11, XTEST via `python-xlib`, global hotkeys via `pynput`, Tesseract OCR, and optional AT-SPI2 accessibility.
+AirDrive supports Linux desktops logged into an **X11/Xorg session** (x86_64 or arm64). Native Wayland does not expose global screen capture, absolute pointer injection, or global hotkeys to ordinary apps; XWayland only covers X11 apps and is not enough for reliable full-desktop control. The Linux backend uses `mss` + X11, XTEST via `python-xlib`, active `XGrabKey` global hotkeys, Tesseract OCR, and optional AT-SPI2 accessibility.
 
 Clone and run the installer from source:
 
@@ -378,7 +378,7 @@ Pi switches model and thinking level per task; the planner connects through an O
 | --- | --- | --- |
 | Voice or planner fails at startup | `~/airdrive-services` missing, ports 8178/8179 closed, or model files missing | Re-run `install.ps1` (Windows) or `./install.sh` (Linux); check `~/airdrive-services/services.log.err`; ensure the selected speech model was downloaded (or pick MiMo/none). |
 | Log says *Pi harness unavailable; using built-in planner* | Node missing, `airdrive/pi_runtime/node_modules` missing, or `AIRDRIVE_DISABLE_PI=1` set | Install Node.js 22.19+ and re-run the installer; the built-in planner still works as a fallback. |
-| `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for a `pynput`/X11 error and confirm you are in an Xorg session. |
+| `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for an X11 `XGrabKey` error and confirm you are in an Xorg session. |
 | Model switch seems ignored mid-task | Speech service restarts are queued | It applies after the current task finishes; Cohere takes longer to reload. |
 | Agent refuses a click or says it could not locate a control | Duplicate or changed screen targets fail closed by design | Use `show numbers` and `click N`, or restate the exact visible label. |
 | Keyboard action skipped with a focus warning | AirDrive's own panel had focus | Click the target app first, then retry. |
@@ -398,7 +398,7 @@ Logs: `~/.airdrive/airdrive.log` and `~/airdrive-services/services.log(.err)`.
 For model-backed tasks, yes — an OpenCode Go key in your Windows User environment or in `~/.config/airdrive/env` on Linux (mode `600`). The installer can prompt for it once without echoing or logging it. Exact local commands, `show numbers`, and saved workflows work with no key and no model call.
 
 **Does AirDrive work on macOS or Linux?**
-macOS is not supported. AirDrive supports **Windows 10/11 x64** and **Linux X11/Xorg** (x86_64 or arm64). The Linux port has native XTEST input, X11 capture/display handling, `pynput` global hotkeys, Tesseract OCR, optional AT-SPI2 grounding, a Linux installer/launcher, and a matching UI. Native Wayland is not supported because it blocks global capture, absolute pointer injection, and global hotkeys for ordinary apps; use an Xorg/X11 session.
+macOS is not supported. AirDrive supports **Windows 10/11 x64** and **Linux X11/Xorg** (x86_64 or arm64). The Linux port has native XTEST input, X11 capture/display handling, active `XGrabKey` global hotkeys, Tesseract OCR, optional AT-SPI2 grounding, a Linux installer/launcher, and a matching UI. Native Wayland is not supported because it blocks global capture, absolute pointer injection, and global hotkeys for ordinary apps; use an Xorg/X11 session.
 
 **What leaves my PC?**
 Mic audio stays in the loopback speech service unless you pick MiMo STT. Model tasks send task text and screenshots through the local proxy to OpenCode Go; Ask-when-risky checks may send action context to TypeSafe/Jev through Go. Real keys never enter the Pi sidecar process. See [What leaves your computer](#what-leaves-your-computer).

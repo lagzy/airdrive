@@ -74,7 +74,7 @@ downloads them on request from Hugging Face:
 AirDrive depends on PySide6 (LGPLv3), Pillow, mss, numpy, sherpa-onnx,
 sounddevice, httpx, and their transitive dependencies. On Windows it uses the
 WinRT Python projections and UI Automation via `uiautomation`. On Linux it uses
-`python-xlib` (LGPL-2.1), `pynput` (LGPLv3), and optional system components:
+`python-xlib` (LGPL-2.1) for XTEST input, active hotkey grabs, and input monitoring, and optional system components:
 Tesseract OCR (Apache-2.0, invoked locally as a CLI), AT-SPI2/`pyatspi`
 (LGPL-2.1, optional accessibility bridge), PortAudio (MIT, via sounddevice),
 and X11/xcb libraries. Their licenses ship with the installed packages or

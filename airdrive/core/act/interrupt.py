@@ -1,11 +1,11 @@
 """Listen-only OS input monitor: real user input interrupts the agent, Esc x2 kills.
 
 macOS uses a CGEvent tap (kCGEventTapOptionListenOnly); Windows uses
-WH_KEYBOARD_LL / WH_MOUSE_LL hooks; Linux X11 uses pynput listeners. None of
-them modify or block events. Agent-injected events are ignored (tagged on
-macOS/Windows; recent XTEST timestamps are ignored on Linux). On macOS the
-tap needs Input Monitoring permission; without it the tap cannot be created
-and we warn instead.
+WH_KEYBOARD_LL / WH_MOUSE_LL hooks; Linux X11 polls the keyboard/pointer state
+with python-xlib. None of them modify or block physical events. Agent-injected
+events are ignored (tagged on macOS/Windows; recent XTEST timestamps are
+ignored on Linux). On macOS the tap needs Input Monitoring permission; without
+it the tap cannot be created and we warn instead.
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ class UserInputMonitor:
         self._loop = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
-        self._linux_listeners: list = []
         self._linux_stop = threading.Event()
 
     # Exposed for tests: feed a synthetic event description.
@@ -80,82 +79,98 @@ class UserInputMonitor:
         self._run_quartz()
 
     def _run_linux(self) -> None:
-        """Listen on X11 through pynput; ignore our own recent XTEST events."""
+        """Poll X11 keyboard/pointer state; ignore our own recent XTEST events."""
         try:
-            from pynput import keyboard, mouse
+            from Xlib import XK
+            from Xlib import display as xdisplay
             from . import linux as linux_act
+
+            disp = xdisplay.Display()
         except Exception as exc:
-            self.error = f"pynput unavailable for Linux input monitoring: {exc}"
+            self.error = f"Linux X11 input monitor unavailable: {exc}"
             self._ready.set()
             return
 
-        last_move = [0.0]
-
-        def injected() -> bool:
-            try:
-                return linux_act.is_recent_injection()
-            except Exception:
-                return False
-
-        def on_press(key) -> None:
-            if injected():
-                return
-            try:
-                if key == keyboard.Key.esc:
-                    self.handle("key_down", ESC_KEYCODE, False)
-                else:
-                    self.handle("key_down", None, False)
-            except Exception:
-                pass
-
-        def on_move(_x, _y) -> None:
-            if injected():
-                return
-            now = time.monotonic()
-            if now - last_move[0] < 0.05:
-                return
-            last_move[0] = now
-            try:
-                self.handle("mouse_move", None, False)
-            except Exception:
-                pass
-
-        def on_click(_x, _y, _button, pressed) -> None:
-            if not pressed or injected():
-                return
-            try:
-                self.handle("mouse_down", None, False)
-            except Exception:
-                pass
-
-        def on_scroll(_x, _y, _dx, _dy) -> None:
-            if injected():
-                return
-            try:
-                self.handle("scroll", None, False)
-            except Exception:
-                pass
-
+        button_mask = 0x1F00  # Button1Mask..Button5Mask
+        prev_keys: set[int] = set()
+        prev_buttons = 0
+        last_pos: tuple[int, int] | None = None
+        last_move = 0.0
         try:
-            kb = keyboard.Listener(on_press=on_press)
-            ms = mouse.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll)
-            kb.start()
-            ms.start()
-            self._linux_listeners = [kb, ms]
+            root = disp.screen().root
+            esc_code = int(disp.keysym_to_keycode(XK.string_to_keysym("Escape")) or 0)
             self._ready.set()
-            self._linux_stop.wait()
+            while not self._linux_stop.is_set():
+                try:
+                    injected = linux_act.is_recent_injection()
+                except Exception:
+                    injected = False
+                try:
+                    keymap = disp.query_keymap()
+                    current: set[int] = set()
+                    for byte_index, byte in enumerate(keymap or ()):
+                        value = int(byte or 0)
+                        if not value:
+                            continue
+                        for bit in range(8):
+                            if value & (1 << bit):
+                                current.add(8 + byte_index * 8 + bit)
+                    pointer = root.query_pointer()
+                    pos = (int(pointer.root_x), int(pointer.root_y))
+                    buttons = int(pointer.mask or 0) & button_mask
+                except Exception:
+                    self._linux_stop.wait(0.05)
+                    continue
+
+                now = time.monotonic()
+                if injected:
+                    prev_keys = current
+                    prev_buttons = buttons
+                    last_pos = pos
+                    self._linux_stop.wait(0.02)
+                    continue
+
+                pressed = current - prev_keys
+                if pressed:
+                    if esc_code and esc_code in pressed:
+                        try:
+                            self.handle("key_down", ESC_KEYCODE, False, now)
+                        except Exception:
+                            pass
+                    if any(code != esc_code for code in pressed):
+                        try:
+                            self.handle("key_down", None, False, now)
+                        except Exception:
+                            pass
+
+                if buttons & ~prev_buttons:
+                    try:
+                        self.handle("mouse_down", None, False, now)
+                    except Exception:
+                        pass
+
+                if pos != last_pos:
+                    if last_pos is not None and now - last_move >= 0.05:
+                        last_move = now
+                        try:
+                            self.handle("mouse_move", None, False, now)
+                        except Exception:
+                            pass
+                    last_pos = pos
+
+                prev_keys = current
+                prev_buttons = buttons
+                self._linux_stop.wait(0.02)
         except Exception as exc:
             self.error = f"Linux input monitor failed: {exc}"
             if self._ready.is_set():
                 self.killswitch.trigger(self.error)
             self._ready.set()
         finally:
-            for listener in list(self._linux_listeners):
-                try:
-                    listener.stop()
-                except Exception:
-                    pass
-            self._linux_listeners = []
+            try:
+                disp.close()
+            except Exception:
+                pass
 
     def _run_quartz(self) -> None:
         try:
@@ -225,11 +240,6 @@ class UserInputMonitor:
             return
         if sys.platform.startswith("linux"):
             self._linux_stop.set()
-            for listener in list(self._linux_listeners):
-                try:
-                    listener.stop()
-                except Exception:
-                    pass
             t = self._thread
             if t is not None and t.is_alive():
                 t.join(timeout=1.5)

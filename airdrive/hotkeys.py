@@ -1,4 +1,4 @@
-"""Global hotkeys for AirDrive (Win32 RegisterHotKey; pynput on Linux X11).
+"""Global hotkeys for AirDrive (Win32 RegisterHotKey; XGrabKey on Linux X11).
 
 Ctrl+Space toggles the ask panel (falls back to Ctrl+Shift+Space when
 Ctrl+Space is already taken by another app); Ctrl+D toggles the voice/typing
@@ -73,7 +73,6 @@ class GlobalHotkeys(QObject):
         self._ptt_hotkey_ok = False
         self._ptt_enabled = False
         self._ptt_active = False
-        self._linux_listener = None
         self._linux_wake_w: int | None = None
         self.error: str | None = None
         self._stop_event = threading.Event()
@@ -121,12 +120,6 @@ class GlobalHotkeys(QObject):
         self._stop_event.set()
         if sys.platform.startswith("linux"):
             self._wake_linux()
-            listener = self._linux_listener
-            if listener is not None:
-                try:
-                    listener.stop()
-                except Exception:
-                    pass
         try:
             if self._ptt_hotkey_ok and sys.platform == "win32":
                 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -253,7 +246,6 @@ class GlobalHotkeys(QObject):
     def _run_linux(self) -> None:
         """Grab hotkeys with XGrabKey on X11 so the focused app never sees them.
 
-        Falls back to the passive pynput listener if X11 grabs cannot be set up.
         Ctrl+Alt+Space is grabbed only while push-to-talk mode is enabled.
         """
         import os
@@ -263,13 +255,15 @@ class GlobalHotkeys(QObject):
         try:
             from Xlib import X, XK
             from Xlib import display as xdisplay
-        except Exception:
-            self._run_linux_pynput()
+        except Exception as exc:
+            self.error = f"python-xlib is required for Linux hotkeys: {exc}"
+            self._ready.set()
             return
         try:
             disp = xdisplay.Display()
-        except Exception:
-            self._run_linux_pynput()
+        except Exception as exc:
+            self.error = f"Could not open X11 display for hotkeys: {exc}"
+            self._ready.set()
             return
 
         root = disp.screen().root
@@ -286,7 +280,8 @@ class GlobalHotkeys(QObject):
                 disp.close()
             except Exception:
                 pass
-            self._run_linux_pynput()
+            self.error = "X11 keyboard layout is missing space or d keycodes"
+            self._ready.set()
             return
 
         grabs: dict[tuple[int, int], str] = {}
@@ -346,20 +341,22 @@ class GlobalHotkeys(QObject):
                 disp.close()
             except Exception:
                 pass
-            self._run_linux_pynput()
+            self.error = "Could not grab Ctrl+Space/Ctrl+D on X11 (another app may own them)"
+            self._ready.set()
             return
 
         try:
             root.change_attributes(event_mask=X.KeyPressMask | X.KeyReleaseMask)
             disp.sync()
-        except Exception:
+        except Exception as exc:
             for action in list(bound):
                 ungrab(action)
             try:
                 disp.close()
             except Exception:
                 pass
-            self._run_linux_pynput()
+            self.error = f"Could not listen for X11 hotkeys: {exc}"
+            self._ready.set()
             return
 
         wake_r: int | None = None
@@ -487,117 +484,6 @@ class GlobalHotkeys(QObject):
             except Exception:
                 pass
             self._ready.set()
-
-    # -- Linux fallback (pynput passive listener) --------------------------
-    def _run_linux_pynput(self) -> None:
-        """Fallback: watch X11 global keys passively via pynput."""
-        try:
-            from pynput import keyboard
-        except Exception as exc:
-            self.error = f"pynput unavailable: {exc}"
-            self._ready.set()
-            return
-
-        mod_map = {}
-        for attr, name in (
-            ("ctrl", "ctrl"),
-            ("ctrl_l", "ctrl"),
-            ("ctrl_r", "ctrl"),
-            ("alt", "alt"),
-            ("alt_l", "alt"),
-            ("alt_r", "alt"),
-            ("alt_gr", "alt"),
-            ("cmd", "cmd"),
-            ("cmd_l", "cmd"),
-            ("cmd_r", "cmd"),
-            ("shift", "shift"),
-            ("shift_l", "shift"),
-            ("shift_r", "shift"),
-            ("space", "space"),
-        ):
-            key = getattr(keyboard.Key, attr, None)
-            if key is not None:
-                mod_map[key] = name
-
-        state: set[str] = set()
-
-        def norm(key) -> str | None:
-            if key in mod_map:
-                return mod_map[key]
-            ch = getattr(key, "char", None)
-            if isinstance(ch, str) and ch:
-                return ch.lower()
-            name = getattr(key, "name", None)
-            return name.lower() if isinstance(name, str) and name else None
-
-        def emit(sig, *args) -> None:
-            try:
-                sig.emit(*args)
-            except Exception:
-                pass
-
-        def on_press(key) -> None:
-            try:
-                k = norm(key)
-                if not k:
-                    return
-                before = set(state)
-                state.add(k)
-                if "ctrl" in state and "d" in state and "d" not in before:
-                    emit(self.toggle_voice_mode)
-                if (
-                    "ctrl" in state
-                    and "space" in state
-                    and "space" not in before
-                    and "alt" not in state
-                    and "shift" not in state
-                ):
-                    emit(self.toggle_panel)
-                held = "ctrl" in state and "alt" in state and "space" in state
-                if held and self._ptt_enabled and not self._ptt_active:
-                    self._ptt_active = True
-                    emit(self.ptt_changed, True)
-            except Exception:
-                pass
-
-        def on_release(key) -> None:
-            try:
-                k = norm(key)
-                if k:
-                    state.discard(k)
-                if self._ptt_active and not ("ctrl" in state and "alt" in state and "space" in state):
-                    self._ptt_active = False
-                    emit(self.ptt_changed, False)
-            except Exception:
-                pass
-
-        listener = None
-        try:
-            listener = keyboard.Listener(on_press=on_press, on_release=on_release)
-            listener.start()
-            self._linux_listener = listener
-            self._ptt_hotkey_ok = True
-            self.available = ["Ctrl+Space", "Ctrl+D"]
-            self._ready.set()
-            self._stop_event.wait()
-        except Exception as exc:
-            self.error = f"Linux global hotkeys unavailable: {exc}"
-            self._ready.set()
-        finally:
-            self._ptt_hotkey_ok = False
-            if self._ptt_active:
-                self._ptt_active = False
-                try:
-                    self.ptt_changed.emit(False)
-                except Exception:
-                    pass
-            if listener is not None:
-                try:
-                    listener.stop()
-                except Exception:
-                    pass
-            if self._linux_listener is listener:
-                self._linux_listener = None
 
     # -- Win32 worker ------------------------------------------------------
     def _run(self) -> None:

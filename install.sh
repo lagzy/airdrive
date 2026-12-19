@@ -351,9 +351,6 @@ from airdrive.app import load_settings
 print("App imports OK:", sys.version.split()[0])
 PY
 ) || fail "AirDrive import smoke test failed."
-if ! "$APP_PY" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pynput') else 1)"; then
-  fail "pynput is not installed; rerun ./install.sh"
-fi
 if [ -n "$NODE" ]; then
   "$NODE" --check "$REPO/airdrive/pi_runtime/bridge.mjs" || fail "Pi bridge syntax check failed."
 fi

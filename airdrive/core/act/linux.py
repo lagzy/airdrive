@@ -82,8 +82,9 @@ def last_injection_at() -> float:
 def is_recent_injection(window: float = 0.25) -> bool:
     """True while XTEST events we just posted may still be arriving.
 
-    Used by the Linux input monitor to ignore AirDrive's own synthetic input
-    (XTEST events are indistinguishable from physical input to pynput).
+    Used by the Linux input monitor and hotkey loop to ignore AirDrive's own
+    synthetic input (XTEST events are indistinguishable from physical input to
+    X11 state polling).
     """
     return bool(_LAST_POST) and (time.monotonic() - _LAST_POST) < float(window)
 
