@@ -76,11 +76,12 @@ echo "AirDrive installer"
 echo "Project folder: $REPO"
 echo "Speech engine:  $STT_ENGINE"
 
-if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] && [ -z "${DISPLAY:-}" ]; then
-  warn "This looks like a native Wayland session without XWayland (DISPLAY is empty)."
-  warn "AirDrive's Linux backend targets X11/Xorg. Log into an 'Xorg' / 'X11' session for global capture, input, and hotkeys."
-elif [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
-  warn "Wayland detected with XWayland. AirDrive works through XWayland, but native Wayland apps may not be capturable or clickable; an Xorg session is recommended."
+if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+  warn "Wayland session detected. AirDrive Linux requires an X11/Xorg session; native Wayland is not supported."
+  warn "Installation can continue, but log out and choose an Xorg/X11 session before launching AirDrive."
+  if have apt-get; then
+    warn "Debian GNOME: if 'GNOME on Xorg' is missing at login, run: sudo apt install gnome-session-xsession"
+  fi
 fi
 
 # ------------------------------------------------------------------ system deps
@@ -379,6 +380,9 @@ echo "Launch from your app menu / desktop shortcut, or run:"
 echo "  \"$REPO/start-airdrive.sh\""
 echo "Hotkeys: Ctrl+Space panel, Ctrl+D voice/typing mode, Ctrl+Alt+Space push-to-talk."
 echo "Linux target: X11/Xorg session. Esc twice stops a running task."
+if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+  echo "NOTE: this shell is a Wayland session; log out and choose an Xorg/X11 session before launching AirDrive."
+fi
 
 if [ "$LAUNCH" -eq 1 ]; then
   step "Launching AirDrive"

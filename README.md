@@ -77,7 +77,7 @@ Optional installer flags:
 
 ### Linux (X11/Xorg)
 
-AirDrive supports Linux desktops logged into an **X11/Xorg session** (x86_64 or arm64). Native Wayland does not expose global screen capture, absolute pointer injection, or global hotkeys to ordinary apps; XWayland only covers X11 apps and is not enough for reliable full-desktop control. The Linux backend uses `mss` + X11, XTEST via `python-xlib`, active `XGrabKey` global hotkeys, Tesseract OCR, and optional AT-SPI2 accessibility.
+AirDrive supports Linux desktops logged into an **X11/Xorg session** (x86_64 or arm64). Native Wayland does not expose global screen capture, absolute pointer injection, or global hotkeys to ordinary apps; XWayland only covers X11 apps and is not enough for reliable full-desktop control, so AirDrive refuses to start on Wayland unless `AIRDRIVE_ALLOW_XWAYLAND=1` is set for partial debugging. On Debian GNOME, install `gnome-session-xsession` if the login menu lacks **GNOME on Xorg**, then log out and choose it; XFCE and KDE also offer X11 sessions. The Linux backend uses `mss` + X11, XTEST via `python-xlib`, active `XGrabKey` global hotkeys, a polling X11 input monitor, Tesseract OCR, and optional AT-SPI2 accessibility.
 
 Clone and run the installer from source:
 
@@ -109,7 +109,9 @@ Linux installer flags:
 ./install.sh --launch
 ```
 
-Linux OCR uses the local `tesseract` CLI if installed; `python3-pyatspi` supplies accessible controls for the active window when available. If AT-SPI is unavailable, AirDrive falls back to Tesseract OCR. Tesseract traineddata can be overridden with `AIRDRIVE_TESSERACT_LANG` (for example `eng+rus`) and the binary with `AIRDRIVE_TESSERACT`.
+Linux OCR uses the local `tesseract` CLI; `python3-pyatspi` (installed by `./install.sh`) supplies accessible controls for the active window, with Tesseract as the fallback. Tesseract traineddata can be overridden with `AIRDRIVE_TESSERACT_LANG` (for example `eng+rus`) and the binary with `AIRDRIVE_TESSERACT`.
+
+Linux CI (`.github/workflows/linux-debian.yml`) runs `./install.sh` inside **Debian 12** and executes the test suite under Xvfb, including the AT-SPI probe, real Tesseract OCR recognition, X11 capture/cursor checks, XTEST mouse/Unicode typing into a Qt window, and active hotkey grabs that swallow Ctrl+Space/Ctrl+D/Ctrl+Alt+Space.
 
 ### Set your model key
 
@@ -384,7 +386,8 @@ Pi switches model and thinking level per task; the planner connects through an O
 | Keyboard action skipped with a focus warning | AirDrive's own panel had focus | Click the target app first, then retry. |
 | Wrong clicks after a dialog moved | Control IDs expire when the screen changes | Let AirDrive observe/find the control again, or start a fresh request. |
 | Installer fails on Node or uv | `winget` unavailable or PATH stale (Windows); curl/tar/network issue (Linux) | Install [uv](https://docs.astral.sh/uv/) and [Node.js 22.19+](https://nodejs.org/) manually, open a new terminal, and re-run the installer. |
-| Linux: hotkeys, clicks, or capture do nothing | Logged into native Wayland or `DISPLAY` is unset | Log into an **X11/Xorg** session; Wayland/XWayland cannot provide reliable global capture, absolute input, and hotkeys. |
+| Linux: *AirDrive Linux requires an X11/Xorg session* | Logged into native Wayland | Log into an **X11/Xorg** session; on Debian GNOME install `gnome-session-xsession` and pick **GNOME on Xorg**. `XWayland` is not supported except as an explicit debug escape hatch. |
+| Linux: hotkeys, clicks, or capture do nothing | `DISPLAY` is unset or another app owns the hotkey | Log into an **X11/Xorg** session; check `~/.airdrive/airdrive.log` for an `XGrabKey` error if another app owns Ctrl+Space/Ctrl+D. |
 | Linux: no accessible controls; only OCR works | System Python lacks `pyatspi` or the AT-SPI bus is unavailable | Install `python3-pyatspi` (Debian/Ubuntu) or the equivalent, or accept OCR fallback; check `python3 -c 'import pyatspi'`. |
 | Linux: OCR finds nothing | `tesseract` or English traineddata missing | Install `tesseract-ocr` and `tesseract-ocr-eng`; verify `tesseract --list-langs`; optional override `AIRDRIVE_TESSERACT_LANG`. |
 | Linux: Qt aborts with an `xcb` plugin error | Missing xcb/xkb runtime libraries | Re-run `./install.sh` to install `libxcb-cursor0`, `libxkbcommon-x11-0`, and friends, then log in again. |
@@ -439,7 +442,7 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 ./.venv/bin/python -m pytest -q
 ```
 
-Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_pi.py`, and `tests/test_airdrive_linux.py` cover local parsing, workflows, OCR/UIA matching and tesseract parsing, settings, safety-gate behavior, Pi models config, secret scrubbing, grounding tools, steering/stop helpers, and Linux platform/X11 helpers.
+Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, Pi models config, secret scrubbing, grounding tools, steering/stop helpers, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
 
 ## Credits and license
 

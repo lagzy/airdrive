@@ -52,9 +52,20 @@ def test_x11_key_names_and_recent_injection_tracking(monkeypatch):
 
 def test_linux_backend_and_display_require_x11(monkeypatch):
     monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
     with pytest.raises(RuntimeError, match="DISPLAY"):
         linux_act.LinuxBackend()
     with pytest.raises(RuntimeError, match="DISPLAY"):
+        displays_linux._x11_display()
+
+
+def test_wayland_session_is_rejected_unless_xwayland_allowed(monkeypatch):
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("AIRDRIVE_ALLOW_XWAYLAND", raising=False)
+    with pytest.raises(RuntimeError, match="X11/Xorg"):
+        displays_linux.list_displays()
+    with pytest.raises(RuntimeError, match="X11/Xorg"):
         displays_linux._x11_display()
 
 

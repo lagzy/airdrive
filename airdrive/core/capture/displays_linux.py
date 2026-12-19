@@ -12,7 +12,23 @@ import os
 from ..types import DisplayGeometry
 
 
+def _wayland_message() -> str | None:
+    if os.environ.get("XDG_SESSION_TYPE", "").strip().lower() != "wayland":
+        return None
+    if os.environ.get("AIRDRIVE_ALLOW_XWAYLAND", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    return (
+        "AirDrive Linux requires an X11/Xorg session; native Wayland is not supported. "
+        "Log out and choose an Xorg/X11 session (on Debian GNOME install gnome-session-xsession "
+        "and pick 'GNOME on Xorg', or use XFCE/KDE X11). Set AIRDRIVE_ALLOW_XWAYLAND=1 to try "
+        "XWayland anyway."
+    )
+
+
 def _x11_display():
+    message = _wayland_message()
+    if message:
+        raise RuntimeError(message)
     if not os.environ.get("DISPLAY"):
         raise RuntimeError(
             "No X11 display found (DISPLAY is not set). AirDrive Linux support "
@@ -29,6 +45,9 @@ def _x11_display():
 
 
 def list_displays() -> list[DisplayGeometry]:
+    message = _wayland_message()
+    if message:
+        raise RuntimeError(message)
     try:
         import mss
     except Exception as exc:  # pragma: no cover
