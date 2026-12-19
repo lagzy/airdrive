@@ -18,7 +18,7 @@
 A voice-first desktop agent for Windows with a coding-agent brain, local speech, and a calm Porcelain Light shell.</p>
 
 <p align="center">
-  <img src="assets/airdrive-hero.png" alt="AirDrive on a Windows desktop: the headline 'Describe it once. Watch it happen.', Drive, Dry-run and Guide mode pills, a working aurora orb, and the AirDrive panel mid-task finding an invoice email and downloading its PDF." width="1080">
+  <img src="assets/airdrive-hero.png" alt="AirDrive: Describe it once. Watch it happen. Your Windows desktop, on voice command." width="1000">
 </p>
 
 AirDrive is a standalone Windows desktop agent. Talk or type what you want done; its brain — **Pi's coding-agent harness**, running locally as a Node sidecar — observes your screen, finds controls through Windows UI Automation and on-device OCR, and acts through a safety gate. Speech is transcribed on this PC by default, and exact everyday commands plus saved workflows never call a model at all.
@@ -115,7 +115,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -NoPrompt
 ## Meet the orb
 
 <p align="center">
-  <img src="assets/airdrive-orb-states.png" alt="Seven AirDrive orb states arranged as tiles: Idle with a slow aurora drift, Listening with soft ripples, Processing with a clean arc, Thinking with a quiet pulse, Working with an amber-violet comet, Done with a green check, and Error with a red pulse." width="1050">
+  <img src="assets/airdrive-orb-states.png" alt="Seven AirDrive orb states: Idle, Listening, Processing, Thinking, Working, Done, and Error." width="960">
 </p>
 
 One quiet status light tells you what AirDrive is doing before you read a word: idle drift, listening ripples, a processing arc, a thinking pulse, a working comet, a green check, or a red error pulse. The orb is draggable, always on top, and excluded from screen capture.
@@ -123,7 +123,7 @@ One quiet status light tells you what AirDrive is doing before you read a word: 
 ## How it works
 
 <p align="center">
-  <img src="assets/airdrive-how-it-works.png" alt="AirDrive architecture: you ask by voice or typing; local speech-to-text on port 8178 or the Pi sidecar plans; Windows UI Automation and OCR ground targets; the safety gate checks actions; the executor acts and feeds fresh frames back into the same session." width="1080">
+  <img src="assets/airdrive-how-it-works.png" alt="Five steps: You ask, Pi plans, Grounded with UIA + OCR, Safety gate, Acts." width="1000">
 </p>
 
 ```mermaid
@@ -174,16 +174,12 @@ Because the session persists across tasks, follow-ups such as *“now at the edg
 
 ### A quiet panel that keeps up
 
-<p align="center">
-  <img src="assets/airdrive-feature-panel.png" alt="The AirDrive panel beside a headline reading 'A quiet panel that keeps up': an ask field, Drive/Dry-run/Guide selector, live transcript, and current task card with timed steps Locate the invoice email, Open the message, and Download the PDF attachment." width="1020">
-</p>
-
 Speak or type a request, pick a mode, and follow every step in a timed task card. The panel keeps the current task, steps, elapsed time, transcript, and Stop button in one calm place; when a task starts it tucks away so AirDrive can work on your desktop. Live speech subtitles appear as a small pill under the orb when the panel is closed.
 
 ### Three modes, one decision
 
 <p align="center">
-  <img src="assets/airdrive-feature-modes.png" alt="Three AirDrive mode cards: Drive acts live with a click ripple and agent cursor on a Save button, Dry-run shows a dashed preview box without moving the mouse, and Guide draws an arrow and Press Save label without clicking." width="1020">
+  <img src="assets/airdrive-feature-modes.png" alt="Drive does it for you, Dry-run shows every step, Guide explains and points." width="1000">
 </p>
 
 | Mode | What happens | Pointer |
@@ -197,7 +193,7 @@ There is no hidden or background mode: in Drive mode AirDrive uses the real mous
 ### Shown, not just done
 
 <p align="center">
-  <img src="assets/airdrive-feature-overlay.png" alt="AirDrive's click-through overlay over a report window: numbered step labels, an orange highlight around the Save button, an arrow labeled Click Save, and a pointer target. The overlay is excluded from screen capture." width="1020">
+  <img src="assets/airdrive-feature-overlay.png" alt="AirDrive overlay highlighting a Save button with a Click Save arrow." width="1000">
 </p>
 
 A transparent, click-through overlay draws highlights, numbered targets, arrows, labels, answer cards, and a distinct agent cursor. The overlay is **excluded from screen capture**, so AirDrive's own drawings never feed back into the model's screenshot and confuse visual tasks. Hover a drawing to dismiss it; answer and highlight tasks are verified from recorded overlay state rather than a screenshot that cannot see them.
@@ -237,10 +233,6 @@ Steps are local commands, `wait [ms]`, `click LABEL`, `wait for LABEL`, `expect 
 
 ## Safety and control
 
-<p align="center">
-  <img src="assets/airdrive-feature-confirm.png" alt="AirDrive's confirmation card beside the headline 'Risky steps pause for your yes.' The card asks to allow press ctrl+s to save report.docx with Cancel and Allow buttons and a 28-second countdown." width="960">
-</p>
-
 - **YOLO** (default) acts immediately, but quit/close shortcuts still ask, and hard deny rules always apply.
 - **Ask when risky** runs the full safety gate: deny rules, always-confirm rules, the Jev risk decider, and a risky-target floor. Risky actions pause for a confirmation card; `Y` or `Ctrl + Shift + Enter` allows, `Esc` or `N` cancels, and 28 seconds of silence declines. Hiding the panel while a confirmation is pending declines immediately.
 - **Gate order:** hard denies (for example dangerous typed shell text — it is never executed) → always-confirm actions such as send, delete, pay, credentials, quit/close, and multi-line typing → risk decider (`Jev` via TypeSafe when configured; local heuristic fallback) → risky-named-target floor (buttons named Delete, Pay, or Send ask even on a low score). A low score never overrides deny or confirm rules.
@@ -260,10 +252,6 @@ Steps are local commands, `wait [ms]`, `click LABEL`, `wait for LABEL`, `expect 
 Choose Cohere, Parakeet, or GigaAM for speech that stays on the PC. Exact local commands and saved workflows run without any model call.
 
 ## Speech and models
-
-<p align="center">
-  <img src="assets/airdrive-settings.png" alt="AirDrive Settings dialog showing custom instructions, action speed, voice mode, talk mode, confirmations, local speech-to-text model, planner model, and reasoning effort controls." width="360">
-</p>
 
 ### Local speech-to-text
 

@@ -2219,32 +2219,6 @@ class OrbWindow(QWidget):
             breath = 1.0 + 0.032 * math.sin(t * 1.7)
             primary = QColor("#ff8a3d")
 
-        pulse = 0.5 + 0.5 * math.sin(t * 5.2)
-        if state == "listening":
-            halo_alpha = 74 + 26 * pulse
-        elif state == "thinking":
-            halo_alpha = 72 + 20 * pulse
-        elif state == "working":
-            halo_alpha = 88 + 22 * pulse
-        elif state == "processing":
-            halo_alpha = 74 + 16 * (0.5 + 0.5 * math.sin(t * 4.4))
-        elif state == "done":
-            halo_alpha = 68 + 88 * self._done_envelope(age)
-        elif state == "error":
-            halo_alpha = 72 + 68 * pulse
-        else:
-            halo_alpha = 56 + 16 * math.sin(t * 1.7)
-
-        # outer halo
-        halo = QRadialGradient(QPointF(cx, cy), 37.5)
-        halo.setColorAt(0.0, _c(primary, int(halo_alpha)))
-        halo.setColorAt(0.55, _c(pal[1], int(halo_alpha * 0.62)))
-        halo.setColorAt(0.82, _c(pal[2], int(halo_alpha * 0.24)))
-        halo.setColorAt(1.0, _c(pal[2], 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(halo))
-        p.drawEllipse(QPointF(cx, cy), 37.5, 37.5)
-
         # listening: expanding cyan/teal pulse rings
         if state == "listening":
             for k in range(3):
