@@ -16,7 +16,7 @@
 </p>
 
 <p align="center"><b>Describe it once. Watch it happen.</b><br>
-A voice-first desktop agent for Windows and Linux with a coding-agent brain, local speech, and a calm Porcelain Light shell.</p>
+A voice-first desktop agent for Windows and Linux with a coding-agent brain and local speech.</p>
 
 <p align="center">
   <img src="assets/airdrive-hero.png" alt="AirDrive: Describe it once. Watch it happen. Your desktop, on voice command." width="1000">
