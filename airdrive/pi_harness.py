@@ -1,0 +1,1071 @@
+"""AirDrive's Pi harness integration (Python side).
+
+The Node sidecar in ``pi_runtime/bridge.mjs`` runs Pi's coding-agent SDK
+(``createAgentSession``) with AirDrive's desktop tools registered as custom
+sequential tools. Pi owns the native tool loop, session tree, steering queue
+and automatic compaction. This module:
+
+* builds Pi's isolated ``models.json`` pointing at AirDrive's local Go proxy,
+* owns the persistent Node sidecar process and its JSONL protocol,
+* implements the per-task harness object the engine drives (run / steer /
+  interrupt / context prompt), forwarding tool calls to ``PiToolHost``.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .llm import PLANNER_MODELS, normalize_effort, normalize_planner_model
+from .pi_tools import foreground_window_info
+
+PROXY_BASE_URL = "http://127.0.0.1:8179/v1"
+PROVIDER_ID = "airdrive-proxy"
+PI_RUNTIME_DIR = Path(__file__).resolve().parent / "pi_runtime"
+BRIDGE_SCRIPT = PI_RUNTIME_DIR / "bridge.mjs"
+READY_TIMEOUT_S = 25.0
+LINE_LIMIT = 16 * 1024 * 1024
+VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+_SECRET_ENV_NAMES = {
+    "OPENCODE_GO_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
+    "OPENAI_API_KEY",
+    "TYPESAFE_API_KEY",
+}
+_SPOKEN_STOP = re.compile(
+    r"^\s*(?:stop|stop\s+(?:now|it|everything|the\s+task)|cancel|cancel\s+(?:that|it|this)|"
+    r"abort|halt|nevermind|never\s+mind)\b[.!?]*\s*$",
+    re.I,
+)
+
+
+def _debug(msg: str) -> None:
+    if os.environ.get("AIRDRIVE_DEBUG"):
+        try:
+            sys.stderr.write(f"[pi {time.strftime('%H:%M:%S')}] {msg}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
+class PiBridgeError(RuntimeError):
+    """Sidecar startup/protocol failure."""
+
+
+def pi_state_dir() -> Path:
+    override = os.environ.get("AIRDRIVE_PI_CONFIG_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "airdrive" / "pi-agent"
+
+
+def pi_workspace_dir() -> Path:
+    override = os.environ.get("AIRDRIVE_PI_WORKSPACE_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".airdrive" / "pi-workspace"
+
+
+def pi_session_dir() -> Path:
+    override = os.environ.get("AIRDRIVE_PI_SESSION_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".airdrive" / "pi-sessions"
+
+
+def pi_models_path() -> Path:
+    return pi_state_dir() / "models.json"
+
+
+def pi_auth_path() -> Path:
+    return pi_state_dir() / "auth.json"
+
+
+def pi_disabled() -> bool:
+    flag = os.environ.get("AIRDRIVE_DISABLE_PI") or os.environ.get("AIRDRIVE_PI_DISABLE")
+    return str(flag or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def pi_node_path() -> str | None:
+    """Locate Node.js, including standard installs when launched from a shortcut."""
+    found = shutil.which("node")
+    if found:
+        return found
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "nodejs" / "node.exe",
+        Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        / "Programs" / "nodejs" / "node.exe",
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                return str(path)
+        except Exception:
+            continue
+    return None
+
+
+def pi_available() -> bool:
+    """Static check: Node + pinned Pi SDK runtime + bridge are installed."""
+    if pi_disabled():
+        return False
+    if pi_node_path() is None:
+        return False
+    if not BRIDGE_SCRIPT.exists():
+        return False
+    pkg = PI_RUNTIME_DIR / "node_modules" / "@earendil-works" / "pi-coding-agent" / "package.json"
+    return pkg.exists()
+
+
+def pi_thinking_level(model: str | None, effort: str | None) -> str:
+    """Map AirDrive's effort setting to a Pi thinking level."""
+    mid = normalize_planner_model(model)
+    value = normalize_effort(mid, effort)
+    if value in ("", "none", "off"):
+        return "off"
+    return value if value in VALID_THINKING else "off"
+
+
+def models_config(base_url: str = PROXY_BASE_URL) -> dict[str, Any]:
+    """Build Pi's isolated models.json for the local OpenCode Go proxy."""
+    compat = {
+        "supportsStore": False,
+        "supportsDeveloperRole": False,
+        "supportsReasoningEffort": True,
+        "thinkingFormat": "openai",
+        "maxTokensField": "max_tokens",
+        "supportsUsageInStreaming": True,
+        "supportsFinishReason": True,
+        "supportsStrictMode": False,
+        "promptCacheKeyMode": "disabled",
+        "sendSessionAffinityHeaders": False,
+    }
+    models: list[dict[str, Any]] = []
+    for mid, spec in PLANNER_MODELS.items():
+        efforts = [str(e).strip().lower() for e in (spec.get("efforts") or [])]
+        tmap: dict[str, str] = {}
+        for effort in efforts:
+            if effort in VALID_THINKING and effort != "off":
+                tmap[effort] = effort
+        models.append(
+            {
+                "id": mid,
+                "name": str(spec.get("label") or mid).split("·")[0].strip() or mid,
+                "reasoning": True,
+                "input": ["text", "image"],
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": 128000,
+                "maxTokens": 8192,
+                "thinkingLevelMap": tmap,
+                "compat": compat,
+            }
+        )
+    return {
+        "providers": {
+            PROVIDER_ID: {
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "apiKey": "local-proxy",
+                "models": models,
+            }
+        }
+    }
+
+
+def ensure_models_json() -> Path:
+    path = pi_models_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(models_config(), indent=2, ensure_ascii=False) + "\n"
+    try:
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            return path
+    except Exception:
+        pass
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _child_env(*, model: str, effort: str) -> dict[str, str]:
+    env = os.environ.copy()
+    for name in _SECRET_ENV_NAMES:
+        env.pop(name, None)
+    cwd = pi_workspace_dir()
+    session_dir = pi_session_dir()
+    cwd.mkdir(parents=True, exist_ok=True)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    models_path = ensure_models_json()
+    state = pi_state_dir()
+    state.mkdir(parents=True, exist_ok=True)
+    env.update(
+        {
+            "AIRDRIVE_PI_MODELS_PATH": str(models_path),
+            "AIRDRIVE_PI_AUTH_PATH": str(pi_auth_path()),
+            "AIRDRIVE_PI_CWD": str(cwd),
+            "AIRDRIVE_PI_SESSION_DIR": str(session_dir),
+            "AIRDRIVE_PI_MODEL": normalize_planner_model(model),
+            "AIRDRIVE_PI_THINKING": pi_thinking_level(model, effort),
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+        }
+    )
+    return env
+
+
+def _images_wire(images: Any) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if not isinstance(images, list):
+        return out
+    for item in images:
+        if isinstance(item, dict) and isinstance(item.get("data"), str) and item["data"]:
+            out.append(
+                {
+                    "type": "image",
+                    "data": item["data"],
+                    "mimeType": str(item.get("mimeType") or "image/jpeg"),
+                }
+            )
+    return out
+
+
+class PiService:
+    """Persistent Node sidecar process speaking AirDrive's small JSONL protocol."""
+
+    def __init__(self, *, on_log: Callable[[str], None] | None = None):
+        self._proc: asyncio.subprocess.Process | None = None
+        self._read_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
+        self._write_lock = asyncio.Lock()
+        self._ready_future: asyncio.Future | None = None
+        self._run_futures: dict[str, asyncio.Future] = {}
+        self._steer_futures: dict[str, asyncio.Future] = {}
+        self._abort_futures: dict[str, asyncio.Future] = {}
+        self._shutdown_future: asyncio.Future | None = None
+        self._tool_tasks: dict[str, asyncio.Task] = {}
+        self._seq = 0
+        self._fatal_error: str | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=40)
+        self._on_log = on_log
+        self._event_callback: Callable[[dict[str, Any]], None] | None = None
+        self._tool_handler: Callable[[str, Any, str], Awaitable[dict[str, Any]]] | None = None
+        self._closing = False
+        self.session_id: str | None = None
+        self.session_file: str | None = None
+        self.ready_info: dict[str, Any] = {}
+
+    @property
+    def started(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.returncode is None
+
+    def set_handlers(
+        self,
+        *,
+        event_callback: Callable[[dict[str, Any]], None] | None = None,
+        tool_handler: Callable[[str, Any, str], Awaitable[dict[str, Any]]] | None = None,
+    ) -> None:
+        self._event_callback = event_callback
+        self._tool_handler = tool_handler
+
+    def _next_id(self, prefix: str) -> str:
+        self._seq += 1
+        return f"{prefix}-{self._seq}"
+
+    def _log(self, message: str) -> None:
+        if self._on_log is not None:
+            try:
+                self._on_log(message)
+            except Exception:
+                pass
+
+    async def ensure_started(self, *, model: str, effort: str) -> None:
+        if self.started and self._fatal_error is None:
+            return
+        if self._closing:
+            raise PiBridgeError("Pi service is closed")
+        if not pi_available():
+            raise PiBridgeError("Pi runtime is not installed (Node + airdrive/pi_runtime).")
+        await self._cleanup_process()
+        self._fatal_error = None
+        self._stderr_tail.clear()
+        node = pi_node_path()
+        if not node:
+            raise PiBridgeError("Node.js was not found on PATH or in its standard install location.")
+        env = _child_env(model=model, effort=effort)
+        kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            # Windowless app launch: do not flash a console window for Node.
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                node,
+                str(BRIDGE_SCRIPT),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(PI_RUNTIME_DIR),
+                env=env,
+                limit=LINE_LIMIT,
+                **kwargs,
+            )
+        except Exception as exc:
+            raise PiBridgeError(f"Could not start Pi sidecar: {type(exc).__name__}: {exc}") from None
+        self._proc = proc
+        loop = asyncio.get_running_loop()
+        self._ready_future = loop.create_future()
+        self._read_task = asyncio.create_task(self._read_stdout(), name="airdrive-pi-stdout")
+        self._stderr_task = asyncio.create_task(self._read_stderr(), name="airdrive-pi-stderr")
+        try:
+            ready = await asyncio.wait_for(self._ready_future, timeout=READY_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            tail = " | ".join(list(self._stderr_tail)[-4:])
+            await self._cleanup_process(force=True)
+            raise PiBridgeError(f"Pi sidecar startup timed out after {READY_TIMEOUT_S:.0f}s" + (f" ({tail})" if tail else "")) from None
+        except Exception as exc:
+            await self._cleanup_process(force=True)
+            raise PiBridgeError(str(exc)) from None
+        if not isinstance(ready, dict):
+            await self._cleanup_process(force=True)
+            raise PiBridgeError("Pi sidecar returned an invalid ready record.")
+        self.ready_info = ready
+        self.session_id = ready.get("sessionId")
+        self.session_file = ready.get("sessionFile")
+        _debug(f"sidecar ready session={self.session_id} model={ready.get('model')} tools={ready.get('tools')}")
+
+    async def _send(self, record: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.returncode is not None:
+            raise PiBridgeError("Pi sidecar is not running.")
+        data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        async with self._write_lock:
+            try:
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+            except Exception as exc:
+                raise PiBridgeError(f"Lost connection to Pi sidecar: {type(exc).__name__}") from None
+
+    async def _read_stderr(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    return
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                self._stderr_tail.append(line)
+                _debug(f"stderr: {line}")
+                self._log(f"Pi: {line}")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    async def _read_stdout(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    raise EOFError("sidecar closed stdout")
+                line = raw.strip(b"\r\n")
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line.decode("utf-8"))
+                except Exception as exc:
+                    _debug(f"invalid sidecar JSON: {exc}")
+                    continue
+                if isinstance(msg, dict):
+                    self._handle_message(msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._closing:
+                self._fail_all(f"Pi sidecar stopped: {type(exc).__name__}: {exc}")
+
+    def _handle_message(self, msg: dict[str, Any]) -> None:
+        kind = msg.get("type")
+        if kind == "ready":
+            fut = self._ready_future
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            return
+        if kind == "fatal":
+            message = str(msg.get("message") or "Pi sidecar failed to start.")
+            self._fatal_error = message
+            fut = self._ready_future
+            if fut is not None and not fut.done():
+                fut.set_exception(PiBridgeError(message))
+            self._fail_all(message)
+            return
+        if kind == "tool_request":
+            req_id = str(msg.get("id") or "")
+            if not req_id:
+                return
+            task = asyncio.create_task(self._dispatch_tool(msg), name=f"airdrive-pi-tool-{req_id}")
+            self._tool_tasks[req_id] = task
+
+            def _done(_task: asyncio.Task, req: str = req_id) -> None:
+                self._tool_tasks.pop(req, None)
+
+            task.add_done_callback(_done)
+            return
+        if kind == "tool_cancel":
+            req_id = str(msg.get("id") or "")
+            task = self._tool_tasks.pop(req_id, None)
+            if task is not None and not task.done():
+                task.cancel()
+            return
+        if kind == "run_done":
+            fut = self._run_futures.pop(str(msg.get("id") or ""), None)
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            return
+        if kind == "steer_ack":
+            fut = self._steer_futures.pop(str(msg.get("id") or ""), None)
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            return
+        if kind == "abort_ack":
+            fut = self._abort_futures.pop(str(msg.get("id") or ""), None)
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            return
+        if kind == "shutdown_ack":
+            fut = self._shutdown_future
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            return
+        if kind == "event":
+            cb = self._event_callback
+            if cb is not None:
+                try:
+                    cb(msg)
+                except Exception:
+                    pass
+            return
+
+    async def _dispatch_tool(self, msg: dict[str, Any]) -> None:
+        req_id = str(msg.get("id") or "")
+        tool = str(msg.get("tool") or "")
+        args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+        call_id = str(msg.get("toolCallId") or "")
+        handler = self._tool_handler
+        try:
+            if handler is None:
+                result: dict[str, Any] = {
+                    "text": "Error: AirDrive tool host is not ready.",
+                    "details": {"error": "no tool host"},
+                    "isError": True,
+                }
+            else:
+                result = await handler(tool, args, call_id)
+            if not isinstance(result, dict):
+                result = {"text": str(result), "details": {}, "isError": False}
+            # normalise to plain JSON values
+            try:
+                json.dumps(result)
+            except Exception:
+                result = {"text": str(result.get("text") or result), "details": {}, "isError": bool(result.get("isError"))}
+            await self._send({"type": "tool_result", "id": req_id, "ok": True, "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            try:
+                await self._send(
+                    {
+                        "type": "tool_result",
+                        "id": req_id,
+                        "ok": True,
+                        "result": {
+                            "text": f"Error: {type(exc).__name__}: {exc}",
+                            "details": {"error": str(exc)},
+                            "isError": True,
+                        },
+                    }
+                )
+            except Exception:
+                pass
+
+    def _fail_all(self, message: str) -> None:
+        self._fatal_error = message
+        for table in (self._run_futures, self._steer_futures, self._abort_futures):
+            for fut in list(table.values()):
+                if not fut.done():
+                    fut.set_exception(PiBridgeError(message))
+            table.clear()
+        fut = self._shutdown_future
+        if fut is not None and not fut.done():
+            fut.set_exception(PiBridgeError(message))
+        for task in list(self._tool_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._tool_tasks.clear()
+        cb = self._event_callback
+        if cb is not None:
+            try:
+                cb({"type": "event", "kind": "sidecar_error", "message": message})
+            except Exception:
+                pass
+
+    async def start_prompt(
+        self,
+        *,
+        text: str,
+        images: list[dict[str, str]] | None,
+        model: str,
+        effort: str,
+        event_callback: Callable[[dict[str, Any]], None] | None,
+        tool_handler: Callable[[str, Any, str], Awaitable[dict[str, Any]]] | None,
+    ) -> asyncio.Future:
+        if not self.started:
+            raise PiBridgeError("Pi sidecar is not running.")
+        self.set_handlers(event_callback=event_callback, tool_handler=tool_handler)
+        run_id = self._next_id("run")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+
+        def _consume_exception(done: asyncio.Future) -> None:
+            if not done.cancelled():
+                try:
+                    done.exception()
+                except Exception:
+                    pass
+
+        fut.add_done_callback(_consume_exception)
+        self._run_futures[run_id] = fut
+        record = {
+            "type": "prompt",
+            "id": run_id,
+            "text": text,
+            "images": _images_wire(images),
+            "model": normalize_planner_model(model),
+            "thinkingLevel": pi_thinking_level(model, effort),
+        }
+        try:
+            await self._send(record)
+        except Exception:
+            self._run_futures.pop(run_id, None)
+            if not fut.done():
+                fut.cancel()
+            raise
+        return fut
+
+    async def steer(self, *, text: str, images: list[dict[str, str]] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+        if not self.started:
+            return {"ok": False, "idle": True, "error": "sidecar not running"}
+        req_id = self._next_id("steer")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._steer_futures[req_id] = fut
+        try:
+            await self._send({"type": "steer", "id": req_id, "text": text, "images": _images_wire(images)})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception as exc:
+            self._steer_futures.pop(req_id, None)
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._steer_futures.pop(req_id, None)
+
+    async def abort(self, timeout: float = 5.0) -> None:
+        for task in list(self._tool_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._tool_tasks.clear()
+        if not self.started:
+            return
+        req_id = self._next_id("abort")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._abort_futures[req_id] = fut
+        try:
+            await self._send({"type": "abort", "id": req_id})
+            await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            pass
+        finally:
+            self._abort_futures.pop(req_id, None)
+
+    async def close(self) -> None:
+        self._closing = True
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._shutdown_future = loop.create_future()
+                await self._send({"type": "shutdown", "id": self._next_id("shutdown")})
+                try:
+                    await asyncio.wait_for(self._shutdown_future, timeout=2.0)
+                except Exception:
+                    pass
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        await self._cleanup_process(force=True)
+        self._closing = False
+
+    async def _cleanup_process(self, *, force: bool = False) -> None:
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            if force:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        for task in (self._read_task, self._stderr_task):
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                task.cancel()
+        self._read_task = None
+        self._stderr_task = None
+        self._proc = None
+        self._ready_future = None
+        self._shutdown_future = None
+
+
+@dataclass
+class PiResult:
+    status: str = "done"
+    summary: str = ""
+    error: str | None = None
+    turns: int = 0
+    commands: int = 0
+    elapsed: float = 0.0
+
+
+class PiHarness:
+    """Per-task harness object driven by ``AirDriveEngine``.
+
+    Mimics the small surface the engine used from ``Brain``: ``run()``,
+    ``add_utterance()``, ``interrupt()``, ``_running`` and ``takeovers``.
+    """
+
+    def __init__(
+        self,
+        service: PiService,
+        *,
+        engine,
+        host,
+        model: str,
+        effort: str,
+        mode: str,
+        custom_instructions: str = "",
+        max_seconds: float = 120.0,
+        killswitch=None,
+        from_voice: bool = False,
+    ):
+        self.service = service
+        self.engine = engine
+        self.host = host
+        self.model = model
+        self.effort = effort
+        self.mode = mode
+        self.custom_instructions = custom_instructions or ""
+        self.max_seconds = float(max_seconds or 120.0)
+        self.killswitch = killswitch
+        self.from_voice = bool(from_voice)
+        self._running = False
+        self._stopped = False
+        self._stopped_event: asyncio.Event | None = None
+        self._run_id = ""
+        self._run_future: asyncio.Future | None = None
+        self._watch_task: asyncio.Task | None = None
+        self._stop_wait_task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._late_utterances: list[str] = []
+        self._abort_task: asyncio.Task | None = None
+        self._turns = 0
+        self._tool_errors = 0
+        self._last_error: str | None = None
+        self.takeovers = 0
+
+    def add_utterance(self, text: str) -> None:
+        """Mid-run voice/typed instruction: steer Pi immediately."""
+        text = (text or "").strip()
+        if not text:
+            return
+        if not self._running or self._stopped:
+            self._late_utterances.append(text)
+            return
+        # A bare "stop"/"cancel" is a spoken kill switch, matching the legacy
+        # brain's mid-run behaviour rather than becoming a new goal.
+        try:
+            from airdrive.core.audio.utterance import is_stop
+
+            spoken_stop = bool(_SPOKEN_STOP.match(text) or is_stop(text))
+        except Exception:
+            spoken_stop = bool(_SPOKEN_STOP.match(text))
+        if spoken_stop:
+            if self.killswitch is not None:
+                try:
+                    self.killswitch.trigger(f"voice: {text.rstrip('.,!?')}")
+                except Exception:
+                    pass
+            self.interrupt("speech steering")
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._late_utterances.append(text)
+            return
+        task = loop.create_task(self._steer(text))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _steer(self, text: str) -> None:
+        try:
+            ack = await self.service.steer(text=text)
+            if ack.get("ok"):
+                _debug(f"steer accepted: {text[:80]!r}")
+            elif ack.get("idle"):
+                self._late_utterances.append(text)
+            else:
+                _debug(f"steer failed: {ack.get('error')}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _debug(f"steer exception: {exc}")
+
+    def interrupt(self, reason: str = "user stopped") -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        if self._stopped_event is not None:
+            self._stopped_event.set()
+        loop = asyncio.get_running_loop() if _has_running_loop() else None
+        if loop is not None:
+            if self._abort_task is None or self._abort_task.done():
+                self._abort_task = loop.create_task(self._abort_sidecar())
+        else:
+            # Engine normally calls us on its loop; fall back to its helper.
+            engine_loop = getattr(self.engine, "loop", None)
+            if engine_loop is not None and not engine_loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(self._abort_sidecar(), engine_loop)
+                except Exception:
+                    pass
+
+    async def _abort_sidecar(self) -> None:
+        try:
+            await self.service.abort(timeout=4.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _debug(f"abort failed: {exc}")
+
+    def draw_event(self, kind: str, ids: list[str], source: str = "user") -> None:
+        return
+
+    def _compose_prompt(self, task_text: str, frame) -> str:
+        mode_line = {
+            "drive": "Drive — live actions are allowed on the user's real screen.",
+            "dry-run": "Dry-run — actions are simulated only; nothing will be clicked or typed.",
+            "guide": "Guide — observation, answering and annotation only; never click, type, press, scroll, drag, open or copy.",
+        }.get(self.mode, "Drive — live actions are allowed on the user's real screen.")
+        lines = [f"AirDrive runtime: {mode_line}"]
+        if frame is not None:
+            lines.append(
+                f"Current screen attached: {int(frame.width)}x{int(frame.height)} pixels; "
+                "tool x/y coordinates use these screenshot pixels."
+            )
+            try:
+                ptr = self.engine._pointer_frame(frame)
+            except Exception:
+                ptr = None
+            if ptr:
+                lines.append(f"Mouse pointer: ({ptr[0]},{ptr[1]}).")
+        win = foreground_window_info()
+        if win.get("app") or win.get("title"):
+            lines.append(
+                f"Foreground: {win.get('app') or 'unknown'} — {win.get('title') or 'no window title'}."
+            )
+        custom = (self.custom_instructions or "").strip()
+        if custom:
+            lines.append(
+                "Standing user instructions (follow unless they conflict with safety): "
+                + " ".join(custom.split())[:1200]
+            )
+        lines.extend(["", "User request:", task_text])
+        return "\n".join(lines)
+
+    async def _frame_image(self) -> tuple[Any, list[dict[str, str]]]:
+        try:
+            frame = await self.engine._fresh_frame(1.0)
+        except Exception:
+            frame = None
+        images: list[dict[str, str]] = []
+        if frame is not None:
+            try:
+                data = base64.b64encode(bytes(frame.jpeg)).decode("ascii")
+                images.append({"type": "image", "data": data, "mimeType": "image/jpeg"})
+            except Exception:
+                images = []
+        return frame, images
+
+    def _on_event(self, ev: dict[str, Any]) -> None:
+        kind = ev.get("kind")
+        if kind == "tool_start":
+            self._turns += 1
+            _debug(f"tool_start {ev.get('tool')} {ev.get('args')}")
+        elif kind == "tool_end":
+            if ev.get("isError"):
+                self._tool_errors += 1
+            _debug(f"tool_end {ev.get('tool')} isError={ev.get('isError')} ms={ev.get('durationMs')}")
+        elif kind == "assistant_error":
+            self._last_error = str(ev.get("message") or ev.get("stopReason") or "assistant error")
+            _debug(f"assistant_error {self._last_error}")
+        elif kind == "compaction_start":
+            try:
+                self.engine._log("Pi: compacting conversation context")
+            except Exception:
+                pass
+        elif kind == "sidecar_error":
+            self._last_error = str(ev.get("message") or "Pi sidecar error")
+        elif kind in ("agent_start", "agent_settled", "retry_start", "retry_end"):
+            _debug(f"event {kind}")
+
+    async def _watch_stop(self) -> None:
+        event = self._stopped_event
+        try:
+            while not self._stopped:
+                if getattr(self.engine, "_shutdown_requested", False):
+                    self.interrupt("shutdown")
+                    return
+                if self.killswitch is not None and getattr(self.killswitch, "stopped", False):
+                    self.interrupt("stopped")
+                    return
+                assert event is not None
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=0.1)
+                    return
+                except asyncio.TimeoutError:
+                    continue
+        except asyncio.CancelledError:
+            pass
+
+    async def run(self, task_text: str) -> PiResult:
+        started = time.monotonic()
+        self._running = True
+        self._stopped = False
+        self._stopped_event = asyncio.Event()
+        self._late_utterances.clear()
+        self._last_error = None
+        _debug(f"task start mode={self.mode} model={self.model} effort={self.effort}")
+        frame, images = await self._frame_image()
+        prompt_text = self._compose_prompt(task_text, frame)
+        self._watch_task = asyncio.create_task(self._watch_stop(), name="airdrive-pi-watch")
+        try:
+            future = await self.service.start_prompt(
+                text=prompt_text,
+                images=images,
+                model=self.model,
+                effort=self.effort,
+                event_callback=self._on_event,
+                tool_handler=self.host.call,
+            )
+            self._run_future = future
+            stop_wait = asyncio.create_task(self._stopped_event.wait(), name="airdrive-pi-stop")
+            self._stop_wait_task = stop_wait
+            done, _ = await asyncio.wait(
+                {future, stop_wait},
+                timeout=self.max_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self._stopped_event.is_set() and future not in done:
+                # Let the sidecar finish aborting and emit its run_done if it can.
+                if self._abort_task is not None:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(self._abort_task), timeout=4.5)
+                    except Exception:
+                        pass
+                try:
+                    done2, _ = await asyncio.wait({future}, timeout=1.5)
+                    if future in done2:
+                        done = done2
+                except Exception:
+                    pass
+            if self._stopped_event.is_set() and future not in done:
+                return PiResult(
+                    status="stopped",
+                    summary="",
+                    error=None,
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            if future not in done:
+                # Timeout: stop the sidecar run and report an error.
+                await self._abort_sidecar()
+                return PiResult(
+                    status="error",
+                    summary="Timed out",
+                    error=f"Task exceeded {self.max_seconds:.0f}s",
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            try:
+                msg = future.result()
+            except Exception as exc:
+                if self._stopped:
+                    return PiResult(
+                        status="stopped",
+                        summary="",
+                        error=None,
+                        turns=self._turns,
+                        commands=self.host.tool_calls,
+                        elapsed=time.monotonic() - started,
+                    )
+                return PiResult(
+                    status="error",
+                    summary=f"Pi harness error: {exc}",
+                    error=str(exc),
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            if not isinstance(msg, dict):
+                return PiResult(
+                    status="error",
+                    summary="Pi harness returned an invalid result",
+                    error="invalid run_done record",
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            if msg.get("ok"):
+                text = " ".join(str(msg.get("text") or "").split()).strip()
+                summary = text or self.host.last_summary or "Done"
+                if len(summary) > 500:
+                    summary = summary[:499] + "…"
+                return PiResult(
+                    status="done",
+                    summary=summary,
+                    error=None,
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            error_text = str(msg.get("error") or "Pi harness error")
+            stopped = bool(msg.get("stopped")) or self._stopped or bool(
+                _looks_stopped(error_text)
+            )
+            if stopped:
+                return PiResult(
+                    status="stopped",
+                    summary="",
+                    error=None,
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            return PiResult(
+                status="error",
+                summary=f"Pi harness error: {error_text}"[:500],
+                error=error_text,
+                turns=self._turns,
+                commands=self.host.tool_calls,
+                elapsed=time.monotonic() - started,
+            )
+        except asyncio.CancelledError:
+            await self._abort_sidecar()
+            raise
+        except Exception as exc:
+            if self._stopped:
+                return PiResult(
+                    status="stopped",
+                    summary="",
+                    error=None,
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
+            return PiResult(
+                status="error",
+                summary=f"Pi harness error: {exc}"[:500],
+                error=str(exc),
+                turns=self._turns,
+                commands=self.host.tool_calls,
+                elapsed=time.monotonic() - started,
+            )
+        finally:
+            self._running = False
+            if self._watch_task is not None and not self._watch_task.done():
+                self._watch_task.cancel()
+            self._watch_task = None
+            if self._stop_wait_task is not None and not self._stop_wait_task.done():
+                self._stop_wait_task.cancel()
+            self._stop_wait_task = None
+            for task in list(self._bg_tasks):
+                if not task.done():
+                    task.cancel()
+            self._bg_tasks.clear()
+            try:
+                self.service.set_handlers(event_callback=None, tool_handler=None)
+            except Exception:
+                pass
+            _debug(
+                f"task end tools={self.host.tool_calls} elapsed={time.monotonic() - started:.2f}s"
+            )
+
+    def take_late_utterances(self) -> list[str]:
+        out = list(self._late_utterances)
+        self._late_utterances.clear()
+        return out
+
+
+def _has_running_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _looks_stopped(message: str) -> bool:
+    m = str(message or "").lower()
+    return any(token in m for token in ("aborted", "abort", "stopped", "cancelled", "canceled"))

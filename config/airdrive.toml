@@ -1,0 +1,15 @@
+# AirDrive user config — OpenCode Go planner via local proxy + Jev decider.
+# install.ps1 copies this template to ~/.config/airdrive/config.toml if absent.
+# API keys are read from environment variables at call time and never stored here:
+#   OPENCODE_GO_API_KEY, OPENAI_COMPATIBLE_API_KEY, TYPESAFE_API_KEY
+provider = "openai-compatible:muse-ember-1.1"
+decider = "jev:jev-1.16"
+stt = "whisper-local:parakeet-tdt-0.6b-v2-int8"
+stt_language = "en"
+max_tokens = 8192
+reasoning_effort = "low"
+
+[base_urls]
+openai-compatible = "http://127.0.0.1:8179/v1"
+typesafe = "https://opencode.ai/inference/go/systemone/v1"
+whisper-local = "http://127.0.0.1:8178/v1"

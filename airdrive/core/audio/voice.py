@@ -1,0 +1,362 @@
+"""Voice pipeline: audio chunks -> VAD -> partial + final STT ->
+`addressed_to_agent` decision -> utterance callbacks.
+
+Acting before the utterance ends: while speech is ongoing we transcribe the
+audio so far every `partial_every_s`. As soon as a partial is judged
+addressed to the agent with p >= `act_threshold`, `on_intent(partial)` fires
+and the brain can start. The final transcript is delivered later through
+`on_final` so the brain can correct course.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from dataclasses import dataclass, field
+from typing import AsyncIterator, Awaitable, Callable
+
+from ..decide import base as dq
+from ..decide.base import Decider
+from .early import EarlyTranscriber
+from .stt import STT
+from .utterance import clean_transcript
+from .vad import EnergyVAD, make_vad
+
+INTENT_COMPLETE = dq.Question(
+    name="intent_complete",
+    kind="predicate",
+    instructions=(
+        "This is a partial live transcript; the speaker may still be talking. Does it "
+        "already contain a complete, actionable request (what to do and on what), so an "
+        "assistant could start acting now without waiting for the rest?"
+    ),
+)
+
+
+@dataclass
+class VoiceEvent:
+    kind: str  # partial | intent | final | ignored | stt_error
+    text: str
+    t: float  # seconds since pipeline start
+    probability: float | None = None
+    stt_ms: float = 0.0
+    decide_ms: float = 0.0
+
+
+class TranscriptionFailed(RuntimeError):
+    """Speech was heard but could not be transcribed: not the same as silence
+    or speech meant for someone else (public issue #166)."""
+
+
+class VoiceDecisionFailed(RuntimeError):
+    """The decider could not judge a final transcript and no request was accepted."""
+
+
+def stt_failure_reason(exc: BaseException) -> str:
+    """A short reason for a failed transcription: a status code or the kind of
+    failure, never the provider's response text."""
+    import httpx
+
+    if isinstance(exc, httpx.TimeoutException):
+        return "timed out"
+    if isinstance(exc, httpx.ConnectError):
+        return "no server answered"
+    if isinstance(exc, httpx.TransportError):
+        return "network error"
+    text = str(exc)
+    if m := re.search(r"\bHTTP (\d{3})\b", text):
+        return f"HTTP {m.group(1)}"
+    if "no API key" in text:
+        return "no API key"
+    return type(exc).__name__
+
+
+@dataclass
+class VoicePipeline:
+    stt: STT
+    decider: Decider | None
+    partial_every_s: float = 1.0
+    act_threshold: float = 0.7
+    min_words_for_intent: int = 4
+    # How many partial transcripts of an utterance must be seen before an
+    # intent may be triggered from a partial alone. 1 = legacy behavior;
+    # 2 keeps one unstable first partial (e.g. a misheard short command)
+    # from starting a task before a second partial or the final arrives.
+    partial_intent_after: int = 1
+    # Transcribe the final in the VAD's hangover pause (audio/early.py).
+    early: bool = False
+    # VAD that cuts the microphone stream into utterances: "energy" (RMS
+    # EnergyVAD) or "silero"/"auto" (sherpa-onnx Silero VAD, the
+    # vad-microphone-simulated-streaming-asr pattern: partial decodes of the
+    # current segment while speaking, final when the segment ends). Missing
+    # sherpa_onnx/model falls back to EnergyVAD.
+    vad_kind: str = "energy"
+    events: list[VoiceEvent] = field(default_factory=list)
+    # Reasons of the final transcriptions that failed (stt_failure_reason).
+    stt_failures: list[str] = field(default_factory=list)
+    had_final_decision_failure: bool = field(default=False, init=False)
+    on_intent: Callable[[str], Awaitable[None] | None] | None = None
+    on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # Live partial captions for UI subtitles (every partial transcription,
+    # before the intent check so even short fragments show while speaking).
+    on_partial: Callable[[str], Awaitable[None] | None] | None = None
+    # Speech ended -> final STT + intent decision in flight (UI "processing…").
+    on_processing: Callable[[bool], Awaitable[None] | None] | None = None
+    # Slow cloud STT (MiMo, 2-3 s per request): let an in-flight partial of
+    # the just-ended utterance finish in the background as a late caption
+    # instead of cancelling it, while the final runs concurrently. Off for
+    # local models (their partials are fast and a cancelled partial must
+    # never surface).
+    late_partials: bool = False
+
+    async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
+        """P(addressed to agent). For partials, batch `intent_complete` in the
+        same call and return the smaller of the two probabilities, so we only
+        act early once the request itself is already clear."""
+        if self.decider is None:
+            return 1.0, 0.0
+        questions = [dq.addressed_to_agent()]
+        if partial:
+            questions.append(INTENT_COMPLETE)
+        t0 = time.perf_counter()
+        try:
+            async with asyncio.timeout(5.0):
+                answers = await self.decider.decide(questions, text=text)
+            probs = [a.probability for a in answers if a.probability is not None]
+            return (min(probs) if probs else None), (time.perf_counter() - t0) * 1000
+        except Exception:
+            return None, (time.perf_counter() - t0) * 1000
+
+    async def _emit(self, cb, text: str) -> None:
+        if cb is None:
+            return
+        r = cb(text)
+        if asyncio.iscoroutine(r):
+            await r
+
+    async def run(self, chunks: AsyncIterator[tuple[bytes, int]]) -> list[VoiceEvent]:
+        start = time.monotonic()
+        vad: EnergyVAD | None = None
+        last_partial = 0.0
+        self.had_final_decision_failure = False
+        self._fired = False
+        pending: asyncio.Task | None = None
+        pending_fired = False
+        pending_stage = ""  # "" | "stt" (decoding) | "judge" (intent check in flight)
+        accept_partials = False
+        early: EarlyTranscriber | None = None
+        partial_seen = 0  # non-empty partial transcripts of the current utterance
+        utterance_seq = 0  # bumped on every VAD "start": stale partials are dropped
+        finalized_seq = -1  # last utterance whose final transcript was emitted
+        detached: set[asyncio.Task] = set()
+
+        async def partial(pcm: bytes, rate: int, pcm_seq: int) -> None:
+            nonlocal pending_fired, pending_stage, partial_seen
+            if pcm_seq != utterance_seq or not accept_partials:
+                return
+            pending_stage = "stt"
+            t0 = time.perf_counter()
+            try:
+                text = clean_transcript(await self.stt.transcribe(pcm, rate))
+            except Exception:
+                if pcm_seq == utterance_seq and accept_partials:
+                    pending_stage = ""
+                return
+            stt_ms = (time.perf_counter() - t0) * 1000
+            if pcm_seq != utterance_seq or not accept_partials:
+                # Utterance ended while this partial was still decoding (slow
+                # cloud STT such as MiMo: 2-3 s per request). Still surface the
+                # caption if its own final has not landed yet and no newer
+                # utterance started; never judge or act on it.
+                if (
+                    self.late_partials
+                    and text
+                    and pcm_seq == utterance_seq
+                    and finalized_seq < pcm_seq
+                    and not self._fired
+                ):
+                    self.events.append(
+                        VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
+                    )
+                    await self._emit(self.on_partial, text)
+                return
+            pending_stage = ""
+            ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
+            self.events.append(ev)
+            if text:
+                partial_seen += 1
+                await self._emit(self.on_partial, text)
+            if self._fired or len(text.split()) < self.min_words_for_intent:
+                return
+            pending_stage = "judge"
+            try:
+                p, dms = await self._addressed(text, partial=True)
+            finally:
+                if pcm_seq == utterance_seq and accept_partials:
+                    pending_stage = ""
+            if (
+                accept_partials
+                and pcm_seq == utterance_seq
+                and p is not None
+                and p >= self.act_threshold
+                and not self._fired
+                and partial_seen >= max(1, int(self.partial_intent_after))
+            ):
+                self._fired = True
+                pending_fired = True
+                self.events.append(VoiceEvent("intent", text, time.monotonic() - start, p, stt_ms, dms))
+                await self._emit(self.on_intent, text)
+
+        async def finish_utterance(pcm: bytes, rate: int, pcm_seq: int) -> None:
+            nonlocal pending, accept_partials, early, pending_stage, finalized_seq
+            # A recognizer or decider may still return a result when cancelled.
+            accept_partials = False
+            # Stop unpublished partials. An intent callback that already
+            # started may need the final transcript before it can return.
+            if (
+                self.late_partials
+                and pending is not None
+                and not pending.done()
+                and not pending_fired
+                and pending_stage == "stt"
+                and pcm_seq == utterance_seq
+            ):
+                # A slow STT partial is still decoding the utterance-so-far:
+                # let it finish in the background as a late caption and run
+                # the final right away (the local server handles MiMo's
+                # network call in parallel). It can no longer act or judge.
+                detached.add(pending)
+                pending.add_done_callback(detached.discard)
+                pending = None
+                pending_stage = ""
+            elif pending is not None and not pending_fired:
+                if pending.done():
+                    await pending
+                elif pending_stage == "judge":
+                    # The transcript is already in hand and only the intent
+                    # check is running (slow local models such as Cohere).
+                    # Give it a short grace so that verdict is not thrown
+                    # away; on timeout fall back to the full final path.
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pending), timeout=1.2)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        pass
+                    except Exception:
+                        pass
+                    if not pending.done():
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                else:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                pending = None
+                pending_stage = ""
+            await self._emit(self.on_processing, True)
+            try:
+                current, early = early, None
+                await self._final(pcm, rate, start, current)
+                finalized_seq = pcm_seq
+                self._fired = False
+            finally:
+                await self._emit(self.on_processing, False)
+
+        try:
+            async for pcm, rate in chunks:
+                if not pcm:
+                    # Empty chunk = flush sentinel (push-to-talk release):
+                    # finalize the in-progress utterance now and reset the VAD
+                    # so the next hold starts a fresh segment.
+                    if vad is not None:
+                        for ev in vad.flush():
+                            await finish_utterance(ev.pcm, rate, utterance_seq)
+                    continue
+                if vad is None:
+                    kind = (self.vad_kind or "energy").strip().lower()
+                    vad = EnergyVAD(rate=rate) if kind == "energy" else make_vad(kind, rate)
+                # Copy the utterance so far only when we can submit it.
+                partial_due = (
+                    accept_partials
+                    and (pending is None or pending.done())
+                    and time.monotonic() - last_partial >= self.partial_every_s
+                )
+                fed = False
+                for ev in vad.feed(pcm, emit_speech=partial_due):
+                    if ev.kind == "start":
+                        utterance_seq += 1
+                        if self.early:
+                            # Starts from the floor the VAD has learned, so a
+                            # fan heard before the request is not taken for voice.
+                            early = EarlyTranscriber(self.stt, rate, noise_db=vad.noise_db)
+                        fed = True  # this chunk is the VAD's pre-roll, not the pause
+                        accept_partials = True
+                        last_partial = time.monotonic()
+                        partial_seen = 0
+                        self._fired = False
+                    elif ev.kind == "speech":
+                        if early is not None and not fed:
+                            early.feed(pcm, ev.pcm)
+                            fed = True
+                        last_partial = time.monotonic()
+                        pending_fired = False
+                        pending = asyncio.create_task(partial(ev.pcm, rate, utterance_seq))
+                    elif ev.kind == "end":
+                        if early is not None and not fed:
+                            early.feed(pcm, ev.pcm)
+                            fed = True
+                        await finish_utterance(ev.pcm, rate, utterance_seq)
+                if early is not None and not fed:
+                    # No speech snapshot this chunk (none is copied between
+                    # partials): the early run copies the utterance only when
+                    # it starts.
+                    early.feed(pcm, vad.utterance)
+            if vad is not None:
+                for ev in vad.flush():
+                    await finish_utterance(ev.pcm, rate, utterance_seq)
+            if pending is not None:
+                await pending
+            if detached:
+                await asyncio.gather(*list(detached), return_exceptions=True)
+            return self.events
+        finally:
+            accept_partials = False
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            for t in list(detached):
+                if not t.done():
+                    t.cancel()
+            if detached:
+                await asyncio.gather(*list(detached), return_exceptions=True)
+                detached.clear()
+            if early is not None:
+                early.cancel()
+
+    async def _final(self, pcm: bytes, rate: int, start: float, early: EarlyTranscriber | None = None) -> None:
+        t0 = time.perf_counter()
+        try:
+            text = await early.take() if early is not None else None
+            if text is None:
+                text = await self.stt.transcribe(pcm, rate)
+            text = clean_transcript(text)
+        except Exception as exc:
+            reason = stt_failure_reason(exc)
+            self.stt_failures.append(reason)
+            self.events.append(VoiceEvent("stt_error", reason, time.monotonic() - start))
+            return
+        stt_ms = (time.perf_counter() - t0) * 1000
+        if not text:
+            return
+        fired = self._fired
+        p, dms = (1.0, 0.0) if fired else await self._addressed(text)
+        # p is None only when a configured decider failed or gave no answer:
+        # fail closed, so speech nobody judged as addressed never starts a task.
+        if p is None:
+            self.had_final_decision_failure = True
+        kind = "final" if (p is not None and p >= 0.5) else "ignored"
+        self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
+        if kind == "final":
+            if not self._fired:
+                self._fired = True
+                await self._emit(self.on_intent, text)
+            await self._emit(self.on_final, text)

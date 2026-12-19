@@ -1,0 +1,481 @@
+"""Windows UI Automation control lookup for deterministic pointing.
+
+AirDrive's OCR can read painted labels, but taskbar icons and some app
+controls have no on-screen text (for example Chrome's pinned taskbar button,
+whose UIA name is localized while its AutomationId is ``Appid: Chrome``).
+This module runs `uiautomation` on a dedicated daemon thread, inspects the
+Windows taskbar and the foreground window, and returns one unambiguous
+control in capture-frame pixels. Matching follows OpenSky's rule: exact name
+or AutomationId first; duplicate matches are refused rather than guessed.
+"""
+from __future__ import annotations
+
+import asyncio
+import difflib
+import queue
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+__all__ = ["UiaTarget", "UiaResolver", "match_controls"]
+
+_SUPPORTED_TYPES = {
+    "ButtonControl",
+    "HyperlinkControl",
+    "ListItemControl",
+    "TabItemControl",
+    "MenuItemControl",
+    "CheckBoxControl",
+    "RadioButtonControl",
+    "SplitButtonControl",
+    "TreeItemControl",
+}
+_SUFFIX = re.compile(r" (?:button|tab|link|icon|app|application|shortcut|item)$")
+
+
+@dataclass(frozen=True)
+class UiaTarget:
+    """A located UI Automation control in screenshot-frame coordinates."""
+
+    text: str
+    x: float
+    y: float
+    w: float
+    h: float
+    automation_id: str = ""
+    control_type: str = ""
+    score: float = 0.0
+    screen_x: float = 0.0
+    screen_y: float = 0.0
+    screen_w: float = 0.0
+    screen_h: float = 0.0
+    source: str = "uia"
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return self.x + self.w / 2.0, self.y + self.h / 2.0
+
+    @property
+    def right(self) -> float:
+        return self.x + self.w
+
+    @property
+    def bottom(self) -> float:
+        return self.y + self.h
+
+
+def _norm(text: Any) -> str:
+    s = str(text or "").casefold()
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in s).split())
+
+
+def _target_names(target: str) -> set[str]:
+    full = _norm(target)
+    if full.startswith("the "):
+        full = full[4:].strip()
+    names = {full} if full else set()
+    cur = full
+    for _ in range(2):
+        nxt = _SUFFIX.sub("", cur).strip()
+        if nxt and nxt != cur:
+            names.add(nxt)
+            cur = nxt
+        else:
+            break
+    return names
+
+
+def _score(name: str, automation_id: str, names: set[str], target_norm: str, tokens: list[str]) -> float:
+    cname = _norm(name)
+    aid = _norm(automation_id)
+    aid_core = re.sub(r"^appid ", "", aid).strip()
+    if not names:
+        return 0.0
+    if cname and cname in names:
+        return 100.0
+    if aid_core and aid_core in names:
+        return 98.0
+    if aid and aid in names:
+        return 97.0
+    if not tokens:
+        return 0.0
+    ctokens = set(cname.split())
+    if ctokens and all(t in ctokens for t in tokens):
+        return 75.0 + 10.0 * (len(tokens) / max(1, len(ctokens)))
+    atokens = set(aid.split()) | set(aid_core.split())
+    if atokens and all(t in atokens for t in tokens):
+        return 65.0
+    if target_norm and len(target_norm) >= 4 and aid:
+        if target_norm in aid or any(len(t) >= 5 and t in aid for t in tokens):
+            return 52.0
+    # STT near-misses for app names: "enge" -> "Edge" ("msedge" contains
+    # "edge"). Every target token must fuzzily match a candidate token or
+    # substring; ambiguous matches are still refused by the caller.
+    if tokens and all(len(t) >= 3 for t in tokens):
+        cset = ctokens | atokens
+        ratios: list[float] = []
+        for t in tokens:
+            best = 0.0
+            for ct in cset:
+                if not ct:
+                    continue
+                r = difflib.SequenceMatcher(None, t, ct).ratio()
+                if r > best:
+                    best = r
+                if len(ct) > len(t):
+                    for length in (len(t) - 1, len(t), len(t) + 1):
+                        if 2 <= length < len(ct):
+                            for i in range(len(ct) - length + 1):
+                                rr = difflib.SequenceMatcher(None, t, ct[i : i + length]).ratio()
+                                if rr > best:
+                                    best = rr
+            if best < 0.74:
+                return 0.0
+            ratios.append(best)
+        return 60.0 + 15.0 * (sum(ratios) / len(ratios))
+    return 0.0
+
+
+def rank_controls(
+    controls: list[dict[str, Any]],
+    target: str,
+    *,
+    display: tuple[float, float, float, float],
+    frame_w: int,
+    frame_h: int,
+) -> list[tuple[float, UiaTarget]]:
+    """Rank visible UIA controls matching ``target`` (best first).
+
+    Duplicate wrappers with the same rectangle and identity are collapsed; a
+    caller that needs one unambiguous hit checks that only one remains at the
+    top score.
+    """
+    dx, dy, dw, dh = (float(v) for v in display)
+    fw, fh = float(frame_w), float(frame_h)
+    if dw <= 0 or dh <= 0 or fw <= 0 or fh <= 0:
+        return []
+    names = _target_names(target)
+    # Match using the shortest accepted form so "the Chrome icon" / "Edge
+    # icon" test tokens ["chrome"] / ["edge"], not ["chrome", "icon"].
+    target_norm = min(names, key=len) if names else _norm(target)
+    tokens = target_norm.split()
+    if not names or not tokens:
+        return []
+
+    best_by_key: dict[tuple[Any, ...], tuple[float, UiaTarget]] = {}
+    for c in controls:
+        if not isinstance(c, dict):
+            continue
+        try:
+            x, y, w, h = (float(c.get(k, 0.0)) for k in ("x", "y", "w", "h"))
+        except (TypeError, ValueError):
+            continue
+        if w <= 2.0 or h <= 2.0:
+            continue
+        if c.get("offscreen"):
+            continue
+        cx, cy = x + w / 2.0, y + h / 2.0
+        if not (dx <= cx <= dx + dw and dy <= cy <= dy + dh):
+            continue
+        s = _score(str(c.get("name", "")), str(c.get("automation_id", "")), names, target_norm, tokens)
+        if s < 50.0:
+            continue
+        key = (
+            round(x),
+            round(y),
+            round(w),
+            round(h),
+            str(c.get("automation_id", "")),
+        )
+        prev = best_by_key.get(key)
+        if prev is not None and prev[0] >= s:
+            continue
+        sx, sy, sw, sh = x, y, w, h
+        best_by_key[key] = (
+            s,
+            UiaTarget(
+                text=str(c.get("name") or target),
+                x=(sx - dx) * fw / dw,
+                y=(sy - dy) * fh / dh,
+                w=sw * fw / dw,
+                h=sh * fh / dh,
+                automation_id=str(c.get("automation_id", "")),
+                control_type=str(c.get("control_type", "")),
+                score=s,
+                screen_x=sx,
+                screen_y=sy,
+                screen_w=sw,
+                screen_h=sh,
+            ),
+        )
+    ranked = sorted(best_by_key.values(), key=lambda pair: pair[0], reverse=True)
+    return ranked
+
+
+def match_controls(
+    controls: list[dict[str, Any]],
+    target: str,
+    *,
+    display: tuple[float, float, float, float],
+    frame_w: int,
+    frame_h: int,
+) -> UiaTarget | None:
+    """Pick one unambiguous visible control; exposed for unit tests.
+
+    `controls` rows contain name, automation_id, control_type, x/y/w/h
+    (screen pixels). `display` is (left, top, width, height) in screen px.
+    """
+    ranked = rank_controls(controls, target, display=display, frame_w=frame_w, frame_h=frame_h)
+    if not ranked:
+        return None
+    best_score = ranked[0][0]
+    top = [t for s, t in ranked if abs(s - best_score) < 0.01]
+    if len(top) != 1:
+        return None
+    return top[0]
+
+
+class UiaResolver:
+    """Lazy daemon worker around `uiautomation`; safe to call from asyncio."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._queue: queue.Queue = queue.Queue()
+        self._error: str | None = None
+        self._closed = False
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    @property
+    def available(self) -> bool:
+        return self._error is None and self._thread is not None and self._thread.is_alive()
+
+    def start(self, timeout: float = 4.0) -> None:
+        with self._lock:
+            if self._thread is not None or self._closed:
+                return
+            self._ready.clear()
+            self._thread = threading.Thread(target=self._run, daemon=True, name="airdrive-uia")
+            self._thread.start()
+        self._ready.wait(timeout)
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._queue.put_nowait(None)
+        except Exception:
+            pass
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=0.6)
+
+    def _run(self) -> None:
+        auto = None
+        root = None
+        try:
+            try:
+                import comtypes
+                comtypes.CoInitialize()
+            except Exception:
+                try:
+                    import pythoncom
+                    pythoncom.CoInitialize()
+                except Exception:
+                    pass
+            import uiautomation as auto  # type: ignore
+            root = auto.GetRootControl()
+            self._auto = auto
+        except Exception as exc:
+            self._error = f"{type(exc).__name__}: {exc}"
+            self._ready.set()
+            return
+        finally:
+            self._ready.set()
+
+        while True:
+            job = self._queue.get()
+            if job is None or self._closed:
+                return
+            kind, loop, fut, target, display, frame_w, frame_h = job
+            try:
+                if kind == "candidates":
+                    result = self._candidates_sync(auto, root, target, display, frame_w, frame_h)
+                else:
+                    result = self._find_sync(auto, root, target, display, frame_w, frame_h)
+            except Exception:
+                result = [] if kind == "candidates" else None
+
+            def _finish(res=result, loop=loop, fut=fut) -> None:
+                if fut.done():
+                    return
+                try:
+                    fut.set_result(res)
+                except Exception:
+                    pass
+
+            try:
+                loop.call_soon_threadsafe(_finish)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _walk(ctrl, max_depth: int, limit: int, budget_s: float) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        stack: list[tuple[Any, int]] = [(ctrl, 0)]
+        deadline = time.monotonic() + max(0.05, budget_s)
+        while stack and len(out) < limit:
+            if time.monotonic() >= deadline:
+                break
+            node, depth = stack.pop()
+            try:
+                children = node.GetChildren()
+            except Exception:
+                continue
+            if not children:
+                continue
+            for ch in children:
+                if len(out) >= limit or time.monotonic() >= deadline:
+                    break
+                try:
+                    ctype = ch.ControlTypeName
+                except Exception:
+                    continue
+                try:
+                    if ctype in _SUPPORTED_TYPES:
+                        r = ch.BoundingRectangle
+                        x, y = float(r.left), float(r.top)
+                        w, h = float(r.width()), float(r.height())
+                        if w > 2.0 and h > 2.0:
+                            out.append({
+                                "name": ch.Name or "",
+                                "automation_id": ch.AutomationId or "",
+                                "control_type": ctype,
+                                "x": x, "y": y, "w": w, "h": h,
+                                "offscreen": bool(getattr(ch, "IsOffscreen", False)),
+                            })
+                except Exception:
+                    pass
+                if depth < max_depth:
+                    stack.append((ch, depth + 1))
+        return out
+
+    def _find_sync(
+        self,
+        auto,
+        root,
+        target: str,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+    ) -> UiaTarget | None:
+        # Taskbar first: pinned/running app buttons are frequent pointing targets.
+        # A unique token/AutomationId match is already decisive; walking a huge
+        # foreground browser tree after that only risked a timeout.
+        tray_controls: list[dict[str, Any]] = []
+        try:
+            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
+            if tray:
+                tray_controls = self._walk(tray, 4, 120, 0.55)
+                hit = match_controls(tray_controls, target, display=display, frame_w=frame_w, frame_h=frame_h)
+                if hit is not None and hit.score >= 70.0:
+                    return hit
+        except Exception:
+            tray_controls = []
+
+        # Foreground window controls (buttons, links, tabs, menu items), with a
+        # strict time budget so a huge web page tree can never time out UIA.
+        fg_controls: list[dict[str, Any]] = []
+        try:
+            fg = auto.GetForegroundControl()
+            if fg is not None:
+                fg_controls = self._walk(fg, 3, 120, 0.65)
+        except Exception:
+            fg_controls = []
+        if not fg_controls:
+            hit = match_controls(tray_controls, target, display=display, frame_w=frame_w, frame_h=frame_h) if tray_controls else None
+            return hit
+        all_controls = tray_controls + fg_controls
+        return match_controls(all_controls, target, display=display, frame_w=frame_w, frame_h=frame_h)
+
+    def _candidates_sync(
+        self,
+        auto,
+        root,
+        target: str,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+    ) -> list[UiaTarget]:
+        tray_controls: list[dict[str, Any]] = []
+        try:
+            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
+            if tray:
+                tray_controls = self._walk(tray, 4, 120, 0.55)
+        except Exception:
+            tray_controls = []
+        fg_controls: list[dict[str, Any]] = []
+        try:
+            fg = auto.GetForegroundControl()
+            if fg is not None:
+                fg_controls = self._walk(fg, 3, 120, 0.65)
+        except Exception:
+            fg_controls = []
+        ranked = rank_controls(
+            tray_controls + fg_controls,
+            target,
+            display=display,
+            frame_w=frame_w,
+            frame_h=frame_h,
+        )
+        return [item for _, item in ranked[:16]]
+
+    async def find(
+        self,
+        target: str,
+        *,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+        timeout: float = 2.2,
+    ) -> UiaTarget | None:
+        if not str(target or "").strip():
+            return None
+        self.start()
+        if self._closed or self._error is not None or not self.available:
+            return None
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._queue.put(("find", loop, fut, str(target), tuple(display), int(frame_w), int(frame_h)))
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            return None
+
+    async def candidates(
+        self,
+        target: str,
+        *,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+        timeout: float = 2.2,
+    ) -> list[UiaTarget]:
+        if not str(target or "").strip():
+            return []
+        self.start()
+        if self._closed or self._error is not None or not self.available:
+            return []
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._queue.put(("candidates", loop, fut, str(target), tuple(display), int(frame_w), int(frame_h)))
+        try:
+            result = await asyncio.wait_for(fut, timeout=timeout)
+            return list(result or [])
+        except Exception:
+            return []

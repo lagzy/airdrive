@@ -1,0 +1,28 @@
+# Python / runtime environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / Pi sidecar runtime dependencies
+node_modules/
+airdrive/pi_runtime/node_modules/
+
+# Local models, caches, logs and secrets
+services/models/
+hf-cache/
+*.onnx
+*.onnx.data
+!services/silero_vad.onnx
+*.flac
+*.log
+*.log.err
+.env
+.env.*
+
+# Local preview / scratch outputs
+runs/
+_airdrive_preview/
+airdrive/_preview/
+.DS_Store
+Thumbs.db

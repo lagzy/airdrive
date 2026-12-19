@@ -1,0 +1,327 @@
+"""Global hotkeys for AirDrive on Windows (Win32 RegisterHotKey).
+
+Ctrl+Space toggles the ask panel (falls back to Ctrl+Shift+Space when
+Ctrl+Space is already taken by another app); Ctrl+D toggles the voice/typing
+mode; holding Ctrl+Alt+Space is the push-to-talk key (polled with
+GetAsyncKeyState, since RegisterHotKey has no key-up notification).
+Registration happens on daemon threads; the resulting Qt signals are emitted
+thread-safely.
+"""
+from __future__ import annotations
+
+import ctypes
+import sys
+import threading
+
+from PySide6.QtCore import QObject, Signal
+
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+PM_NOREMOVE = 0x0000
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_SPACE = 0x20
+VK_D = 0x44
+PTT_MODS_LABEL = "Ctrl+Alt+Space"
+
+HOTKEY_PANEL_ID = 9501
+HOTKEY_VOICE_ID = 9502
+HOTKEY_PTT_ID = 9503
+
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    class _MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("message", wintypes.UINT),
+            ("wParam", wintypes.WPARAM),
+            ("lParam", wintypes.LPARAM),
+            ("time", wintypes.DWORD),
+            ("pt", wintypes.POINT),
+            ("lPrivate", wintypes.DWORD),
+        ]
+
+
+class GlobalHotkeys(QObject):
+    """Registers Ctrl+Space (panel) and Ctrl+D (voice/typing) on Windows.
+
+    Signals are emitted from the hotkey thread; Qt queues them onto the
+    receiving object's thread automatically (AutoConnection).
+    """
+
+    toggle_panel = Signal()
+    toggle_voice_mode = Signal()
+    ptt_changed = Signal(bool)  # True while Ctrl+Alt+Space is held
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        # Human-readable list of the shortcuts that actually registered,
+        # e.g. ["Ctrl+Space", "Ctrl+D"] or ["Ctrl+Shift+Space", "Ctrl+D"].
+        self.available: list[str] = []
+        self._thread: threading.Thread | None = None
+        self._thread_id: int = 0
+        self._ptt_thread: threading.Thread | None = None
+        self._ptt_hotkey_ok = False
+        self._stop_event = threading.Event()
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._user32 = None
+        self.start()
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self) -> None:
+        """Start the hotkey daemon thread (no-op if already running)."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self.available = []
+            self._ready.clear()
+            self._stop_event.clear()
+            if sys.platform != "win32":
+                self._ready.set()
+                return
+            self._thread = threading.Thread(
+                target=self._run, name="airdrive-hotkeys", daemon=True
+            )
+            self._thread.start()
+        # Wait briefly so ``available`` is populated before the caller reads it.
+        self._ready.wait(2.0)
+        # Push-to-talk polling (Ctrl+Alt+Space held). Runs alongside the
+        # hotkey message pump; harmless when the app is in auto-talk mode.
+        if sys.platform == "win32":
+            ptt = self._ptt_thread
+            if ptt is None or not ptt.is_alive():
+                self._ptt_thread = threading.Thread(
+                    target=self._run_ptt, name="airdrive-ptt", daemon=True
+                )
+                self._ptt_thread.start()
+
+    def stop(self) -> None:
+        """Unregister both hotkeys and stop the message pump."""
+        self._stop_event.set()
+        try:
+            if self._ptt_hotkey_ok and sys.platform == "win32":
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                user32.UnregisterHotKey.restype = ctypes.c_bool
+                user32.UnregisterHotKey(None, HOTKEY_PTT_ID)
+        except Exception:
+            pass
+        self._ptt_hotkey_ok = False
+        with self._lock:
+            thread = self._thread
+            tid = self._thread_id
+        if sys.platform == "win32" and tid:
+            try:
+                user32 = self._user32 or ctypes.WinDLL("user32", use_last_error=True)
+                user32.PostThreadMessageW(ctypes.c_ulong(tid), WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        ptt = self._ptt_thread
+        if ptt is not None and ptt.is_alive():
+            ptt.join(timeout=1.0)
+        self._ptt_thread = None
+        with self._lock:
+            self._thread = None
+            self._thread_id = 0
+
+    @property
+    def running(self) -> bool:
+        t = self._thread
+        return bool(t is not None and t.is_alive())
+
+    @property
+    def ptt_hotkey_registered(self) -> bool:
+        return bool(self._ptt_hotkey_ok)
+
+    def set_ptt_enabled(self, enabled: bool) -> None:
+        """Register/unregister Ctrl+Alt+Space as a real Win32 hotkey.
+
+        RegisterHotKey makes Windows swallow the Space key so push-to-talk
+        never types a space into the focused app (AirDrive's own prompt
+        included). Key press/release timing still comes from the polling
+        thread (RegisterHotKey has no key-up notification). Call from the
+        same thread as stop() (the Qt main thread in AirDrive).
+        """
+        if sys.platform != "win32":
+            return
+        want = bool(enabled)
+        if want == self._ptt_hotkey_ok:
+            return
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+            user32.RegisterHotKey.restype = ctypes.c_bool
+            user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.UnregisterHotKey.restype = ctypes.c_bool
+            if want:
+                ok = bool(user32.RegisterHotKey(
+                    None, HOTKEY_PTT_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE
+                ))
+                self._ptt_hotkey_ok = ok
+            else:
+                user32.UnregisterHotKey(None, HOTKEY_PTT_ID)
+                self._ptt_hotkey_ok = False
+        except Exception:
+            self._ptt_hotkey_ok = False
+
+    def __del__(self) -> None:  # pragma: no cover - interpreter shutdown best effort
+        try:
+            self.stop()
+        except Exception:
+            pass
+
+    # -- Win32 worker ------------------------------------------------------
+    def _run(self) -> None:
+        user32 = None
+        registered: list[tuple[int, str]] = []
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            self._user32 = user32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            user32.RegisterHotKey.argtypes = [
+                wintypes.HWND,
+                ctypes.c_int,
+                wintypes.UINT,
+                wintypes.UINT,
+            ]
+            user32.RegisterHotKey.restype = wintypes.BOOL
+            user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.UnregisterHotKey.restype = wintypes.BOOL
+            user32.PeekMessageW.argtypes = [
+                ctypes.POINTER(_MSG),
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.UINT,
+                wintypes.UINT,
+            ]
+            user32.PeekMessageW.restype = wintypes.BOOL
+            user32.GetMessageW.argtypes = [
+                ctypes.POINTER(_MSG),
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.UINT,
+            ]
+            user32.GetMessageW.restype = ctypes.c_int
+            user32.PostThreadMessageW.argtypes = [
+                wintypes.DWORD,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.PostThreadMessageW.restype = wintypes.BOOL
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+            tid = int(kernel32.GetCurrentThreadId())
+            with self._lock:
+                self._thread_id = tid
+
+            msg = _MSG()
+            # Make sure this thread has a message queue before registering.
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+
+            def register(hotkey_id: int, mods: int, vk: int) -> bool:
+                try:
+                    return bool(user32.RegisterHotKey(None, hotkey_id, mods, vk))
+                except Exception:
+                    return False
+
+            # Panel hotkey: Ctrl+Space, falling back to Ctrl+Shift+Space.
+            if register(
+                HOTKEY_PANEL_ID, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE
+            ):
+                registered.append((HOTKEY_PANEL_ID, "Ctrl+Space"))
+            elif register(
+                HOTKEY_PANEL_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE
+            ):
+                registered.append((HOTKEY_PANEL_ID, "Ctrl+Shift+Space"))
+
+            # Voice/typing toggle: Ctrl+D.
+            if register(HOTKEY_VOICE_ID, MOD_CONTROL | MOD_NOREPEAT, VK_D):
+                registered.append((HOTKEY_VOICE_ID, "Ctrl+D"))
+
+            self.available = [name for _, name in registered]
+            self._ready.set()
+
+            if self._stop_event.is_set():
+                return
+
+            while True:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                if msg.message != WM_HOTKEY:
+                    continue
+                hotkey_id = int(msg.wParam)
+                if hotkey_id == HOTKEY_PANEL_ID:
+                    # Ctrl+Alt+Space is push-to-talk, not the panel toggle:
+                    # ignore the panel hotkey while Alt is held.
+                    try:
+                        alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    except Exception:
+                        alt_down = False
+                    if not alt_down:
+                        self.toggle_panel.emit()
+                elif hotkey_id == HOTKEY_VOICE_ID:
+                    self.toggle_voice_mode.emit()
+                if self._stop_event.is_set():
+                    break
+        except Exception:
+            # Hotkeys are a convenience: never crash the app if registration
+            # or the message pump fails.
+            self._ready.set()
+        finally:
+            if user32 is not None:
+                for hotkey_id, _name in registered:
+                    try:
+                        user32.UnregisterHotKey(None, hotkey_id)
+                    except Exception:
+                        pass
+            with self._lock:
+                self._thread_id = 0
+            self._ready.set()
+
+    # -- push-to-talk polling ---------------------------------------------
+    def _run_ptt(self) -> None:
+        """Emit ptt_changed(True/False) while Ctrl+Alt+Space is held/released."""
+        if sys.platform != "win32":
+            return
+        down = False
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            user32.GetAsyncKeyState.restype = ctypes.c_short
+            while not self._stop_event.is_set():
+                ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                space = bool(user32.GetAsyncKeyState(VK_SPACE) & 0x8000)
+                now = ctrl and alt and space
+                if now != down:
+                    down = now
+                    try:
+                        self.ptt_changed.emit(down)
+                    except Exception:
+                        pass
+                self._stop_event.wait(0.02)
+            if down:
+                try:
+                    self.ptt_changed.emit(False)
+                except Exception:
+                    pass
+        except Exception:
+            return
+
+
+__all__ = ["GlobalHotkeys", "HOTKEY_PANEL_ID", "HOTKEY_VOICE_ID", "HOTKEY_PTT_ID", "PTT_MODS_LABEL"]

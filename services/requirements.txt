@@ -1,0 +1,8 @@
+# AirDrive local services venv (Python 3.12 via uv). Installed automatically
+# by install.ps1 into ~/airdrive-services/.venv.
+httpx==0.29.0
+sherpa-onnx==2.0.4
+huggingface-hub==2.8.0
+onnxruntime==1.32.0
+sentencepiece==0.2.3
+numpy==2.5.5

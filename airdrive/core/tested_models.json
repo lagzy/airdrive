@@ -1,0 +1,8 @@
+{
+  "about": "Models that passed the AirDrive benchmark. airdrive models marks them 'tested with AirDrive'. Add an id only after it passes the benchmark.",
+  "updated": "2026-12-15",
+  "models": {
+    "openrouter": [],
+    "vercel": []
+  }
+}

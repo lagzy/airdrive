@@ -1,0 +1,486 @@
+"""On-device OCR target grounding for AirDrive on Windows.
+
+Uses Windows' built-in WinRT OCR engine (`Windows.Media.Ocr`) on a dedicated
+worker thread. No model download and no cloud call: warm recognition is
+typically 5-30 ms for a 1280px frame on this laptop.
+
+Ported concepts from OpenSky's local pointing/numbers stack:
+  * exact, complete, unambiguous label matching (duplicate names are never
+    guessed),
+  * word-sequence matching inside short UI lines,
+  * numbered-control layout that avoids overlapping badges and skips
+    ambiguous overlapping controls,
+  * revalidation near the originally numbered control before a click.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import threading
+import time
+from dataclasses import dataclass, replace
+from typing import Iterable
+
+__all__ = [
+    "OcrWord",
+    "OcrLine",
+    "OcrResult",
+    "OcrTarget",
+    "WinOcr",
+    "norm_label",
+    "target_names",
+    "find_label",
+    "number_controls",
+    "layout_numbers",
+]
+
+_SENSITIVE = re.compile(
+    r"@|://|www\.|\b(?:password|passcode|secret|token|api[\s_-]?key|verification code|otp)\b"
+    r"|(?:\d[\s-]?){8,}",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class OcrWord:
+    text: str
+    x: float
+    y: float
+    w: float
+    h: float
+    line: int = 0
+    last: bool = False
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return self.x + self.w / 2.0, self.y + self.h / 2.0
+
+
+@dataclass(frozen=True)
+class OcrLine:
+    words: tuple[OcrWord, ...]
+
+    @property
+    def text(self) -> str:
+        return " ".join(w.text for w in self.words if w.text).strip()
+
+    @property
+    def rect(self) -> tuple[float, float, float, float]:
+        if not self.words:
+            return 0.0, 0.0, 0.0, 0.0
+        x1 = min(w.x for w in self.words)
+        y1 = min(w.y for w in self.words)
+        x2 = max(w.x + w.w for w in self.words)
+        y2 = max(w.y + w.h for w in self.words)
+        return x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)
+
+
+@dataclass
+class OcrResult:
+    lines: tuple[OcrLine, ...] = ()
+    width: int = 0
+    height: int = 0
+
+    @property
+    def empty(self) -> bool:
+        return not self.lines
+
+
+@dataclass(frozen=True)
+class OcrTarget:
+    """A located text/control in screenshot-pixel coordinates."""
+
+    text: str
+    x: float
+    y: float
+    w: float
+    h: float
+    number: int = 0
+    badge_x: float = 0.0
+    badge_y: float = 0.0
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return self.x + self.w / 2.0, self.y + self.h / 2.0
+
+    @property
+    def right(self) -> float:
+        return self.x + self.w
+
+    @property
+    def bottom(self) -> float:
+        return self.y + self.h
+
+
+def norm_label(text: str) -> str:
+    """Lowercase, punctuation-stripped, single-spaced label."""
+    s = str(text or "").casefold()
+    out = "".join(ch if ch.isalnum() else " " for ch in s)
+    return " ".join(out.split())
+
+
+def target_names(target: str) -> set[str]:
+    """Accepted normalized names: exact label, optional leading `the`, optional
+    trailing role word (button/tab/link)."""
+    full = norm_label(target)
+    if full.startswith("the "):
+        full = full[4:].strip()
+    names = {full} if full else set()
+    short = re.sub(r" (?:button|tab|link)$", "", full).strip()
+    if len(short) >= 2:
+        names.add(short)
+    return names
+
+
+def _union(words: Iterable[OcrWord]) -> tuple[float, float, float, float]:
+    items = list(words)
+    if not items:
+        return 0.0, 0.0, 0.0, 0.0
+    x1 = min(w.x for w in items)
+    y1 = min(w.y for w in items)
+    x2 = max(w.x + w.w for w in items)
+    y2 = max(w.y + w.h for w in items)
+    return x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)
+
+
+def find_label(
+    result: OcrResult | None,
+    target: str,
+    *,
+    near: tuple[float, float] | None = None,
+    max_dist: float | None = None,
+) -> OcrTarget | None:
+    """Find one unambiguous visible label, optionally only near `near`.
+
+    Matches whole short UI lines, or contiguous word sequences within a short
+    line (<= 6 words). Long prose lines are ignored for interior words so a
+    word inside a sentence is not mistaken for a button. Duplicate matches
+    return None unless `near` narrows them to exactly one.
+    """
+    if result is None or not result.lines:
+        return None
+    names = target_names(target)
+    if not names:
+        return None
+    max_tokens = max(len(n.split()) for n in names)
+    width = float(result.width or 0)
+    height = float(result.height or 0)
+    found: dict[tuple[int, int, int, int], OcrTarget] = {}
+
+    def add(text: str, x: float, y: float, w: float, h: float) -> None:
+        if w <= 0.5 or h <= 0.5:
+            return
+        if width > 0 and height > 0:
+            x = min(max(0.0, x), width)
+            y = min(max(0.0, y), height)
+            w = min(w, width - x)
+            h = min(h, height - y)
+        if w <= 0.5 or h <= 0.5:
+            return
+        key = (int(round(x / 2.0)), int(round(y / 2.0)), int(round(w / 2.0)), int(round(h / 2.0)))
+        found.setdefault(key, OcrTarget(text=text or target, x=x, y=y, w=w, h=h))
+
+    for line in result.lines:
+        words = list(line.words)
+        if not words:
+            continue
+        full = norm_label(line.text)
+        if full in names:
+            add(line.text, *line.rect)
+        if len(words) <= 6:
+            tokens = [norm_label(w.text) for w in words]
+            for i in range(len(words)):
+                if not tokens[i]:
+                    continue
+                for j in range(i, min(len(words), i + max_tokens)):
+                    if not tokens[j]:
+                        break
+                    joined = " ".join(t for t in tokens[i : j + 1] if t)
+                    if joined in names:
+                        span = words[i : j + 1]
+                        add(" ".join(w.text for w in span), *_union(span))
+
+    if not found:
+        return None
+    cands = list(found.values())
+    if near is not None:
+        nx, ny = float(near[0]), float(near[1])
+        limit = float(max_dist if max_dist is not None else 90.0)
+        cands = [
+            c for c in cands
+            if math.hypot(c.center[0] - nx, c.center[1] - ny) <= limit
+        ]
+        if len(cands) != 1:
+            return None
+        return cands[0]
+    if len(cands) != 1:
+        return None
+    return cands[0]
+
+
+def number_controls(result: OcrResult | None, *, limit: int = 64) -> list[OcrTarget]:
+    """Readable control-like lines that are safe to badge with numbers."""
+    if result is None or not result.lines:
+        return []
+    width = max(1.0, float(result.width or 0))
+    height = max(1.0, float(result.height or 0))
+    out: list[OcrTarget] = []
+    for line in result.lines:
+        words = list(line.words)
+        if not words or len(words) > 5:
+            continue
+        text = " ".join(w.text for w in words).strip()
+        text = re.sub(r"\s+", " ", text)
+        if len(text) < 2 or len(text) > 48:
+            continue
+        if _SENSITIVE.search(text):
+            continue
+        x, y, w, h = line.rect
+        if w < 14 or h < 10:
+            continue
+        if w > width * 0.72 or h > height * 0.2:
+            continue
+        # Skip a line that is essentially only punctuation/digits of a long number.
+        if not norm_label(text):
+            continue
+        cand = OcrTarget(text=text, x=x, y=y, w=w, h=h)
+        keep = True
+        for other in out:
+            ix1 = max(cand.x, other.x)
+            iy1 = max(cand.y, other.y)
+            ix2 = min(cand.right, other.right)
+            iy2 = min(cand.bottom, other.bottom)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            union = cand.w * cand.h + other.w * other.h - inter
+            if union > 0 and inter / union > 0.72:
+                keep = False
+                break
+        if keep:
+            out.append(cand)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def layout_numbers(
+    items: list[OcrTarget],
+    width: int,
+    height: int,
+    *,
+    limit: int = 48,
+) -> list[OcrTarget]:
+    """Assign 1..N badges and non-overlapping badge positions (pixels).
+
+    Mirrors OpenSky's placement rules: skip controls whose centre is covered
+    by another control (ambiguous hit), place badges beside the control when
+    free, otherwise on its corner; skip crowded positions rather than draw a
+    confusing pile.
+    """
+    if width <= 0 or height <= 0 or not items:
+        return []
+    ordered = sorted(items, key=lambda c: (c.y, c.x))
+    half = 14.0
+    points: list[tuple[float, float]] = []
+    rects = [(c.x, c.y, c.right, c.bottom) for c in ordered]
+
+    def hit_unique(item: OcrTarget) -> bool:
+        cx, cy = item.center
+        hits = 0
+        for r in rects:
+            if r[0] <= cx < r[2] and r[1] <= cy < r[3]:
+                hits += 1
+        return hits == 1
+
+    def crowded(x: float, y: float) -> bool:
+        return any(abs(px - x) < 33.0 and abs(py - y) < 32.0 for px, py in points)
+
+    def free(x: float, y: float) -> bool:
+        if x < half + 2 or y < half + 2 or x > width - half - 2 or y > height - half - 2:
+            return False
+        if crowded(x, y):
+            return False
+        for left, top, right, bottom in rects:
+            if x + half > left and x - half < right and y + half > top and y - half < bottom:
+                return False
+        return True
+
+    out: list[OcrTarget] = []
+    for item in ordered:
+        if not hit_unique(item):
+            continue
+        left, top, right, bottom = item.x, item.y, item.right, item.bottom
+        mid_y = (top + bottom) / 2.0
+        mid_x = (left + right) / 2.0
+        beside = [
+            (left - half - 5.0, mid_y),
+            (right + half + 5.0, mid_y),
+            (mid_x, bottom + half + 3.0),
+            (mid_x, top - half - 3.0),
+        ]
+        pos = next(((x, y) for x, y in beside if free(x, y)), None)
+        if pos is None:
+            pos = (
+                max(half + 2.0, min(width - half - 2.0, left)),
+                max(half + 2.0, min(height - half - 2.0, top)),
+            )
+            if crowded(*pos):
+                continue
+        points.append(pos)
+        out.append(replace(item, number=len(out) + 1, badge_x=pos[0], badge_y=pos[1]))
+        if len(out) >= limit:
+            break
+    return out
+
+
+class WinOcr:
+    """Persistent WinRT OCR worker (dedicated thread + asyncio loop)."""
+
+    def __init__(self, *, language: str = "en-US", timeout: float = 2.5) -> None:
+        self.language = language
+        self.timeout = float(timeout)
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ready = threading.Event()
+        self._engine = None
+        self._error: str | None = None
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return self._engine is not None and self._error is None
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    def start(self, timeout: float = 4.0) -> None:
+        with self._lock:
+            if self._thread is not None:
+                return
+            self._ready.clear()
+            self._thread = threading.Thread(target=self._run, daemon=True, name="airdrive-ocr")
+            self._thread.start()
+        self._ready.wait(timeout)
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            from winrt.windows.globalization import Language
+            from winrt.windows.media.ocr import OcrEngine
+
+            engine = None
+            if self.language:
+                try:
+                    engine = OcrEngine.try_create_from_language(Language(self.language))
+                except Exception:
+                    engine = None
+            if engine is None:
+                try:
+                    engine = OcrEngine.try_create_from_user_profile_languages()
+                except Exception:
+                    engine = None
+            if engine is None:
+                self._error = "Windows OCR has no installed language pack."
+                return
+            self._engine = engine
+        except Exception as exc:
+            self._error = f"{type(exc).__name__}: {exc}"
+            return
+        finally:
+            self._ready.set()
+
+        try:
+            loop.run_forever()
+        finally:
+            try:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.close()
+            except Exception:
+                pass
+            self._loop = None
+
+    def stop(self) -> None:
+        self._closed = True
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    async def _recognize_bytes(self, data: bytes):
+        from winrt.windows.graphics.imaging import BitmapDecoder
+        from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+
+        stream = InMemoryRandomAccessStream()
+        writer = DataWriter(stream)
+        writer.write_bytes(data)
+        await writer.store_async()
+        await writer.flush_async()
+        stream.seek(0)
+        decoder = await BitmapDecoder.create_async(stream)
+        bitmap = await decoder.get_software_bitmap_async()
+        return await self._engine.recognize_async(bitmap)
+
+    async def read(self, jpeg: bytes, width: int, height: int) -> OcrResult:
+        """Recognize a JPEG frame into lines/words (pixel coordinates)."""
+        if not jpeg:
+            return OcrResult(width=width, height=height)
+        self.start()
+        loop = self._loop
+        if self._closed or self._error is not None or self._engine is None or loop is None:
+            return OcrResult(width=width, height=height)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._recognize_bytes(jpeg), loop)
+            raw = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=self.timeout)
+        except Exception:
+            return OcrResult(width=width, height=height)
+        return _extract(raw, width, height)
+
+
+def _extract(raw, width: int, height: int) -> OcrResult:
+    lines: list[OcrLine] = []
+    try:
+        raw_lines = list(raw.lines) if raw is not None else []
+    except Exception:
+        return OcrResult(width=width, height=height)
+    for li, line in enumerate(raw_lines):
+        try:
+            raw_words = list(line.words)
+        except Exception:
+            continue
+        words: list[OcrWord] = []
+        for w in raw_words:
+            try:
+                text = str(w.text or "").strip()
+                if not text:
+                    continue
+                r = w.bounding_rect
+                words.append(
+                    OcrWord(
+                        text=text,
+                        x=float(r.x),
+                        y=float(r.y),
+                        w=float(r.width),
+                        h=float(r.height),
+                        line=li,
+                        last=False,
+                    )
+                )
+            except Exception:
+                continue
+        if not words:
+            continue
+        words[-1] = replace(words[-1], last=True)
+        lines.append(OcrLine(tuple(words)))
+    return OcrResult(lines=tuple(lines), width=int(width), height=int(height))
