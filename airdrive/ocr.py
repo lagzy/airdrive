@@ -1,8 +1,9 @@
-"""On-device OCR target grounding for AirDrive on Windows.
+"""On-device OCR target grounding for AirDrive on Windows and Linux.
 
-Uses Windows' built-in WinRT OCR engine (`Windows.Media.Ocr`) on a dedicated
-worker thread. No model download and no cloud call: warm recognition is
-typically 5-30 ms for a 1280px frame on this laptop.
+Windows uses the built-in WinRT OCR engine (`Windows.Media.Ocr`) on a dedicated
+worker thread (5-30 ms warm per 1280px frame). Linux uses the local Tesseract
+CLI (`tesseract-ocr` + language pack), returning the same word/line geometry.
+No cloud call is made on either platform.
 
 Ported concepts from OpenSky's local pointing/numbers stack:
   * exact, complete, unambiguous label matching (duplicate names are never
@@ -16,7 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import re
+import shutil
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -28,6 +32,10 @@ __all__ = [
     "OcrResult",
     "OcrTarget",
     "WinOcr",
+    "LinuxOcr",
+    "parse_tesseract_tsv",
+    "tesseract_language",
+    "make_ocr",
     "norm_label",
     "target_names",
     "find_label",
@@ -484,3 +492,175 @@ def _extract(raw, width: int, height: int) -> OcrResult:
         words[-1] = replace(words[-1], last=True)
         lines.append(OcrLine(tuple(words)))
     return OcrResult(lines=tuple(lines), width=int(width), height=int(height))
+
+
+# ---------------------------------------------------------------------------
+# Linux (Tesseract CLI)
+# ---------------------------------------------------------------------------
+_TESSERACT_LANGS = {
+    "en": "eng",
+    "en-us": "eng",
+    "en-gb": "eng",
+    "ru": "rus",
+    "ru-ru": "rus",
+    "de": "deu",
+    "fr": "fra",
+    "es": "spa",
+    "it": "ita",
+    "pt": "por",
+    "nl": "nld",
+    "pl": "pol",
+    "uk": "ukr",
+    "tr": "tur",
+}
+
+
+def tesseract_language(language: str = "en-US") -> str:
+    """Map AirDrive's BCP-47 language tag to a Tesseract traineddata code."""
+    override = os.environ.get("AIRDRIVE_TESSERACT_LANG")
+    if override and override.strip():
+        return override.strip()
+    low = str(language or "en").strip().lower()
+    if low in _TESSERACT_LANGS:
+        return _TESSERACT_LANGS[low]
+    base = low.split("-", 1)[0]
+    return _TESSERACT_LANGS.get(base, "eng")
+
+
+def parse_tesseract_tsv(tsv: str, width: int, height: int) -> OcrResult:
+    """Parse `tesseract ... tsv` output into AirDrive OCR lines/words."""
+    lines: list[OcrLine] = []
+    words: list[OcrWord] = []
+    current_key: tuple[str, str, str] | None = None
+
+    def flush() -> None:
+        nonlocal words
+        if words:
+            words[-1] = replace(words[-1], last=True)
+            lines.append(OcrLine(tuple(words)))
+            words = []
+
+    for raw_line in str(tsv or "").splitlines():
+        parts = raw_line.split("\t")
+        if len(parts) < 12 or parts[0] == "level":
+            continue
+        try:
+            level = int(parts[0])
+            left = float(parts[6])
+            top = float(parts[7])
+            word_w = float(parts[8])
+            word_h = float(parts[9])
+            conf = float(parts[10])
+        except (TypeError, ValueError):
+            continue
+        if level != 5 or conf < 0:
+            continue
+        text = parts[11].strip()
+        if not text:
+            continue
+        key = (parts[2], parts[3], parts[4])
+        if current_key is not None and key != current_key:
+            flush()
+        current_key = key
+        words.append(
+            OcrWord(
+                text=text,
+                x=left,
+                y=top,
+                w=word_w,
+                h=word_h,
+                line=len(lines),
+                last=False,
+            )
+        )
+    flush()
+    return OcrResult(lines=tuple(lines), width=int(width), height=int(height))
+
+
+class LinuxOcr:
+    """Local Tesseract OCR for Linux X11; same async interface as WinOcr."""
+
+    def __init__(self, *, language: str = "en-US", timeout: float = 2.5) -> None:
+        self.language = language
+        self.timeout = float(timeout)
+        self._tesseract: str | None = None
+        self._error: str | None = None
+        self._started = False
+        self.last_error: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self._tesseract and self._error is None)
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    def start(self, timeout: float = 4.0) -> None:
+        if self._started:
+            return
+        self._started = True
+        exe = os.environ.get("AIRDRIVE_TESSERACT") or shutil.which("tesseract")
+        if not exe:
+            self._error = (
+                "Tesseract OCR was not found. Install tesseract-ocr (and the "
+                "English language pack) to enable Linux OCR grounding."
+            )
+            return
+        self._tesseract = exe
+
+    def stop(self) -> None:
+        return
+
+    async def read(self, jpeg: bytes, width: int, height: int) -> OcrResult:
+        empty = OcrResult(width=int(width), height=int(height))
+        if not jpeg:
+            return empty
+        self.start()
+        if not self.available or not self._tesseract:
+            return empty
+        lang = tesseract_language(self.language)
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._tesseract,
+                "stdin",
+                "stdout",
+                "-l",
+                lang,
+                "--psm",
+                "3",
+                "tsv",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(jpeg), timeout=self.timeout)
+        except asyncio.TimeoutError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            return empty
+        except FileNotFoundError:
+            self._error = "Tesseract executable was not found (install tesseract-ocr)."
+            return empty
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return empty
+        if proc.returncode != 0:
+            self.last_error = (err or b"").decode("utf-8", "replace").strip()[:300]
+            return empty
+        return parse_tesseract_tsv((out or b"").decode("utf-8", "replace"), width, height)
+
+
+def make_ocr(*, language: str = "en-US", timeout: float = 2.5):
+    """Create the platform OCR worker (WinRT on Windows, Tesseract on Linux)."""
+    if sys.platform == "win32":
+        return WinOcr(language=language, timeout=timeout)
+    return LinuxOcr(language=language, timeout=timeout)

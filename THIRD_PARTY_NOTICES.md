@@ -47,9 +47,10 @@ appears in `LICENSE`.
 
 AirDrive uses the **Pi** coding-agent SDK packages
 `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`, and `typebox`
-(installed from npm by `install.ps1` into `airdrive/pi_runtime/node_modules`,
-not vendored in this repository). All three packages declare the MIT License;
-their full license texts ship with their npm packages.
+(installed from npm by `install.ps1` on Windows or `install.sh` on Linux into
+`airdrive/pi_runtime/node_modules`, not vendored in this repository). All
+three packages declare the MIT License; their full license texts ship with
+their npm packages.
 
 ## Speech models
 
@@ -68,9 +69,14 @@ downloads them on request from Hugging Face:
 - **Silero VAD** (`services/silero_vad.onnx`): MIT License, Silero Team
   (https://github.com/snakers4/silero-vad).
 
-## Python and Windows components
+## Python, Windows, and Linux components
 
-AirDrive depends on PySide6 (LGPLv3), WinRT Python projections, UI Automation
-via `uiautomation`, Pillow, mss, numpy, sherpa-onnx, sounddevice, httpx, and
-their transitive dependencies. Their licenses ship with the installed
-packages; see `requirements.txt`.
+AirDrive depends on PySide6 (LGPLv3), Pillow, mss, numpy, sherpa-onnx,
+sounddevice, httpx, and their transitive dependencies. On Windows it uses the
+WinRT Python projections and UI Automation via `uiautomation`. On Linux it uses
+`python-xlib` (LGPL-2.1), `pynput` (LGPLv3), and optional system components:
+Tesseract OCR (Apache-2.0, invoked locally as a CLI), AT-SPI2/`pyatspi`
+(LGPL-2.1, optional accessibility bridge), PortAudio (MIT, via sounddevice),
+and X11/xcb libraries. Their licenses ship with the installed packages or
+distribution packages; see `requirements.txt` and the Linux package list in
+`install.sh`.

@@ -29,9 +29,35 @@ PROXY_PORT = 8179
 KEY_NAMES = ("OPENAI_COMPATIBLE_API_KEY", "TYPESAFE_API_KEY", "OPENCODE_GO_API_KEY")
 
 
+def _load_env_file(path: Path) -> None:
+    """Read KEY=VALUE / export KEY='VALUE' lines for known key names only."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        if name not in KEY_NAMES or os.environ.get(name):
+            continue
+        val = value.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if val:
+            os.environ[name] = val
+
+
 def load_user_env() -> None:
-    """Fill API key env vars from the user's registry environment if absent."""
+    """Fill API key env vars from registry (Windows) or ~/.config/airdrive/env."""
     if sys.platform != "win32":
+        _load_env_file(Path.home() / ".config" / "airdrive" / "env")
         return
     try:
         import winreg
@@ -169,7 +195,10 @@ def ensure_services(log=None, wait_s: float = 50.0,
 
     load_user_env()
     server = SERVICES_DIR / "server.py"
-    py = SERVICES_DIR / ".venv" / "Scripts" / "python.exe"
+    if sys.platform == "win32":
+        py = SERVICES_DIR / ".venv" / "Scripts" / "python.exe"
+    else:
+        py = SERVICES_DIR / ".venv" / "bin" / "python"
     if not server.is_file() or not py.is_file():
         raise RuntimeError(f"local services missing at {SERVICES_DIR}")
 
@@ -193,11 +222,15 @@ def ensure_services(log=None, wait_s: float = 50.0,
     err_path = SERVICES_DIR / "services.log.err"
     out = open(out_path, "ab", buffering=0)
     err = open(err_path, "ab", buffering=0)
-    flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
     say(f"starting local speech + proxy services ({engine}/{model})…")
+    popen_kwargs: dict = {}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    else:
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         [str(py), str(server)], cwd=str(SERVICES_DIR), env=env,
-        stdout=out, stderr=err, stdin=subprocess.DEVNULL, creationflags=flags,
+        stdout=out, stderr=err, stdin=subprocess.DEVNULL, **popen_kwargs,
     )
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:

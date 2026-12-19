@@ -2,12 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/airdrive-logo-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/airdrive-logo-light.png">
-    <img src="assets/airdrive-logo-light.png" alt="AirDrive for Windows" width="420">
+    <img src="assets/airdrive-logo-light.png" alt="AirDrive for Windows and Linux" width="420">
   </picture>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Linux-X11%20%7C%20Xorg-FCC624?logo=linux&logoColor=black" alt="Linux X11/Xorg">
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" alt="Python 3.12">
   <img src="https://img.shields.io/badge/Node.js-22.19%2B-339933?logo=nodedotjs&logoColor=white" alt="Node.js 22.19 or newer">
   <img src="https://img.shields.io/badge/Pi%20harness-1.10.0-FF6A3D" alt="Pi coding-agent harness 1.10.0">
@@ -15,17 +16,19 @@
 </p>
 
 <p align="center"><b>Describe it once. Watch it happen.</b><br>
-A voice-first desktop agent for Windows with a coding-agent brain, local speech, and a calm Porcelain Light shell.</p>
+A voice-first desktop agent for Windows and Linux with a coding-agent brain, local speech, and a calm Porcelain Light shell.</p>
 
 <p align="center">
-  <img src="assets/airdrive-hero.png" alt="AirDrive: Describe it once. Watch it happen. Your Windows desktop, on voice command." width="1000">
+  <img src="assets/airdrive-hero.png" alt="AirDrive: Describe it once. Watch it happen. Your desktop, on voice command." width="1000">
 </p>
 
-AirDrive is a standalone Windows desktop agent. Talk or type what you want done; its brain — **Pi's coding-agent harness**, running locally as a Node sidecar — observes your screen, finds controls through Windows UI Automation and on-device OCR, and acts through a safety gate. Speech is transcribed on this PC by default, and exact everyday commands plus saved workflows never call a model at all.
+AirDrive is a standalone desktop agent for **Windows 10/11 x64** and **Linux X11/Xorg**. Talk or type what you want done; its brain — **Pi's coding-agent harness**, running locally as a Node sidecar — observes your screen, finds controls through Windows UI Automation or Linux AT-SPI (falling back to on-device OCR: WinRT on Windows, Tesseract on Linux), and acts through a safety gate. Speech is transcribed on this PC by default, and exact everyday commands plus saved workflows never call a model at all.
 
 ## Install
 
-AirDrive runs on **Windows 10/11 x64**. The installer sets up Python, Node.js, the Pi runtime, loopback speech and model-proxy services, a local speech model, your API key, and a desktop shortcut. Run it in a normal PowerShell window:
+### Windows 10/11 x64
+
+The installer sets up Python, Node.js, the Pi runtime, loopback speech and model-proxy services, a local speech model, your API key, and a desktop shortcut. On Windows it runs in a normal PowerShell window:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/lagzy/airdrive/main/install.ps1 | iex"
@@ -72,6 +75,42 @@ Optional installer flags:
 > [!NOTE]
 > The default Parakeet model keeps the first install light and fast. Cohere Transcribe 2.0 is the most accurate local option; the installer and the in-app model switch both handle the download for you.
 
+### Linux (X11/Xorg)
+
+AirDrive supports Linux desktops logged into an **X11/Xorg session** (x86_64 or arm64). Native Wayland does not expose global screen capture, absolute pointer injection, or global hotkeys to ordinary apps; XWayland only covers X11 apps and is not enough for reliable full-desktop control. The Linux backend uses `mss` + X11, XTEST via `python-xlib`, global hotkeys via `pynput`, Tesseract OCR, and optional AT-SPI2 accessibility.
+
+Clone and run the installer from source:
+
+```bash
+git clone https://github.com/lagzy/airdrive.git
+cd airdrive
+./install.sh
+```
+
+The Linux installer installs missing system packages through `apt`, `dnf`, or `pacman` (Python 3, Tesseract + `eng` data, PortAudio, `python3-pyatspi`, X11/xcb/xkb libraries, `xdg-utils`), installs `uv` and Python 3.12, installs Node.js 22.19+ (official binary under `~/.local/share/airdrive/node` when the system Node is missing or older), creates the app and Pi runtimes, sets up `~/airdrive-services`, downloads Parakeet (~631 MB) by default, seeds config files only when absent, prompts for the OpenCode Go key without echoing and stores it in `~/.config/airdrive/env` with mode `600`, and creates an application-menu launcher plus a desktop shortcut.
+
+If you use a different package manager than the ones handled automatically, install `python3`, `tesseract-ocr` with English data, PortAudio (`libportaudio2`), `xdg-utils`, and the standard X11/xcb/xkb libraries first, then rerun `./install.sh`.
+
+Linux installer flags:
+
+```bash
+# Most accurate local speech model (~2.1 GB)
+./install.sh --stt cohere
+
+# Other choices: parakeet (default), gigaam (ru+en, ~244 MB), mimo (cloud)
+./install.sh --stt gigaam
+
+# Skip model download, Node setup, shortcut, or key prompt
+./install.sh --skip-models
+./install.sh --skip-node --skip-shortcut --no-prompt
+
+# Rebuild app/service venvs from scratch, or launch when done
+./install.sh --force
+./install.sh --launch
+```
+
+Linux OCR uses the local `tesseract` CLI if installed; `python3-pyatspi` supplies accessible controls for the active window when available. If AT-SPI is unavailable, AirDrive falls back to Tesseract OCR. Tesseract traineddata can be overridden with `AIRDRIVE_TESSERACT_LANG` (for example `eng+rus`) and the binary with `AIRDRIVE_TESSERACT`.
+
 ### Set your model key
 
 AirDrive uses an **OpenCode Go** API key for planning and the loopback model proxy. If the installer did not prompt you, or you want to set it later:
@@ -80,21 +119,37 @@ AirDrive uses an **OpenCode Go** API key for planning and the loopback model pro
 [Environment]::SetEnvironmentVariable("OPENCODE_GO_API_KEY", "YOUR_KEY", "User")
 ```
 
-The installer also writes the key to `OPENAI_COMPATIBLE_API_KEY` and `TYPESAFE_API_KEY` in your User environment, matching the three aliases the app reads. Keys never enter this repository, the Pi sidecar process, or its logs: Node receives a dummy `local-proxy` key and all real key variables are scrubbed from its environment. Exact local commands, numbered targets, and workflows work without a key.
+The installer also writes the key to `OPENAI_COMPATIBLE_API_KEY` and `TYPESAFE_API_KEY` in your User environment, matching the three aliases the app reads. On Linux, rerun `./install.sh` to enter the key at the hidden prompt, or edit `~/.config/airdrive/env` (mode `600`) with all three lines:
+
+```bash
+export OPENCODE_GO_API_KEY='YOUR_KEY'
+export OPENAI_COMPATIBLE_API_KEY='YOUR_KEY'
+export TYPESAFE_API_KEY='YOUR_KEY'
+```
+
+`start-airdrive.sh` loads that file automatically; `airdrive/services.py` also reads it when the app is launched directly. Keys never enter this repository, the Pi sidecar process, or its logs: Node receives a dummy `local-proxy` key and all real key variables are scrubbed from its environment. Exact local commands, numbered targets, and workflows work without a key.
 
 ### First run
 
 Launch **AirDrive** from the desktop shortcut, or:
 
 ```powershell
+# Windows
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start-airdrive.ps1
 ```
+
+```bash
+# Linux
+./start-airdrive.sh
+```
+
+On Linux, set `AIRDRIVE_FOREGROUND=1 ./start-airdrive.sh` to keep the process attached to the terminal while debugging; launcher stderr goes to `~/.airdrive/launch.log`.
 
 The orb appears at the top centre. Hotkeys work from any window:
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl + Space` | Open or hide the AirDrive panel (`Ctrl + Shift + Space` if taken) |
+| `Ctrl + Space` | Open or hide the AirDrive panel (Windows falls back to `Ctrl + Shift + Space` if taken) |
 | `Ctrl + D` | Toggle voice / typing mode |
 | `Ctrl + Alt + Space` | Push-to-talk (hold to speak) in Push-to-talk mode |
 | `Esc` twice | Stop the active task and release the mouse |
@@ -104,13 +159,23 @@ Start in **Dry-run** or **Guide** if you want to watch how AirDrive plans before
 
 ### Install with an AI agent
 
-You can hand this README to a coding agent. It can clone the repo and run `install.ps1 -NoPrompt -SkipShortcut`; only you should enter the API key:
+You can hand this README to a coding agent. It can clone the repo and run the installer non-interactively; only you should enter the API key:
 
 ```powershell
+# Windows
 git clone https://github.com/lagzy/airdrive.git
 cd airdrive
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -NoPrompt
 ```
+
+```bash
+# Linux (X11/Xorg)
+git clone https://github.com/lagzy/airdrive.git
+cd airdrive
+./install.sh --no-prompt
+```
+
+After the Linux install, run `./install.sh` once interactively to enter the OpenCode Go key, or create `~/.config/airdrive/env` as shown above.
 
 ## Meet the orb
 
@@ -118,12 +183,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -NoPrompt
   <img src="assets/airdrive-orb-states.png" alt="Seven AirDrive orb states: Idle, Listening, Processing, Thinking, Working, Done, and Error." width="960">
 </p>
 
-One quiet status light tells you what AirDrive is doing before you read a word: idle drift, listening ripples, a processing arc, a thinking pulse, a working comet, a green check, or a red error pulse. The orb is draggable, always on top, and excluded from screen capture.
+One quiet status light tells you what AirDrive is doing before you read a word: idle drift, listening ripples, a processing arc, a thinking pulse, a working comet, a green check, or a red error pulse. The orb is draggable, always on top, and on Windows excluded from screen capture.
 
 ## How it works
 
 <p align="center">
-  <img src="assets/airdrive-how-it-works.png" alt="Five steps: You ask, Pi plans, Grounded with UIA + OCR, Safety gate, Acts." width="1000">
+  <img src="assets/airdrive-how-it-works.png" alt="Five steps: You ask, Pi plans, Grounded with controls + OCR, Safety gate, Acts." width="1000">
 </p>
 
 ```mermaid
@@ -132,15 +197,15 @@ flowchart LR
     L -->|yes| F[Fast path<br/>no model call]
     L -->|no| V[Local speech-to-text<br/>127.0.0.1:8178]
     V --> P[Pi sidecar · Node<br/>createAgentSession]
-    P -->|desktop_* tools<br/>UIA first, then OCR| G[Safety gate<br/>deny · confirm · risk]
+    P -->|desktop_* tools<br/>Accessibility first, then OCR| G[Safety gate<br/>deny · confirm · risk]
     G --> E[Executor + overlay<br/>Drive · Dry-run · Guide]
-    E --> S[Your Windows desktop]
+    E --> S[Your desktop]
     S -->|fresh frame| P
     P -.->|loopback proxy 127.0.0.1:8179| C[OpenCode Go<br/>planner model]
     U[You, mid-run] -.->|speak to steer · Esc ×2 stops| P
 ```
 
-Pi owns the model loop: native tool calls, a persistent session per app launch, mid-run steering, and automatic context compaction. Python owns the hands: screen capture, Windows input, UI Automation, OCR, the overlay, and the safety gate. The two talk through a local JSONL bridge; the real API key stays in the Python proxy.
+Pi owns the model loop: native tool calls, a persistent session per app launch, mid-run steering, and automatic context compaction. Python owns the hands: screen capture, native input (Win32 SendInput or Linux XTEST), accessibility grounding (UI Automation on Windows, AT-SPI2 on Linux), OCR (WinRT or Tesseract), the overlay, and the safety gate. The two talk through a local JSONL bridge; the real API key stays in the Python proxy.
 
 ## Features
 
@@ -151,7 +216,7 @@ Pi's `createAgentSession` drives AirDrive with **13 native desktop tools** execu
 | Tool | What it does |
 | --- | --- |
 | `desktop_observe` | Capture the screen and return active app, window, cursor, frame size, and a fresh screenshot to the model |
-| `desktop_find_control` | Rank visible controls by Windows UI Automation, then OCR; return candidates with IDs and boxes |
+| `desktop_find_control` | Rank visible controls by the accessibility tree (UIA or AT-SPI), then OCR; return candidates with IDs and boxes |
 | `desktop_point` | Draw an arrow or highlight at a target without clicking |
 | `desktop_click` | Click a grounded target (single, double, right/middle) |
 | `desktop_drag` | Drag from one target or point to another |
@@ -168,7 +233,7 @@ Because the session persists across tasks, follow-ups such as *“now at the edg
 
 ### Grounded targets, not guesses
 
-`desktop_find_control` ranks Windows UI Automation controls first and falls back to WinRT OCR text. Candidates carry boxes and `control_id`s; action tools revalidate a chosen ID right before acting and **fail closed** if the screen changed or two matches are equally likely. Duplicate matches are refused rather than guessed.
+On Windows, `desktop_find_control` ranks UI Automation controls first and falls back to WinRT OCR text; on Linux it queries AT-SPI2 when available (`pyatspi`, active-window controls) and falls back to Tesseract OCR. Candidates carry boxes and `control_id`s; action tools revalidate a chosen ID right before acting and **fail closed** if the screen changed or two matches are equally likely. Duplicate matches are refused rather than guessed.
 
 `show numbers` badges up to 48 readable on-screen controls for 20 seconds; `click 3` revalidates the target before clicking. Pointing and drawing tools never post mouse or keyboard input.
 
@@ -196,7 +261,7 @@ There is no hidden or background mode: in Drive mode AirDrive uses the real mous
   <img src="assets/airdrive-feature-overlay.png" alt="AirDrive overlay highlighting a Save button with a Click Save arrow." width="1000">
 </p>
 
-A transparent, click-through overlay draws highlights, numbered targets, arrows, labels, answer cards, and a distinct agent cursor. The overlay is **excluded from screen capture**, so AirDrive's own drawings never feed back into the model's screenshot and confuse visual tasks. Hover a drawing to dismiss it; answer and highlight tasks are verified from recorded overlay state rather than a screenshot that cannot see them.
+A transparent, click-through overlay draws highlights, numbered targets, arrows, labels, answer cards, and a distinct agent cursor. On Windows the overlay and AirDrive chrome are **excluded from screen capture** (`WDA_EXCLUDEFROMCAPTURE`), so drawings never feed back into the model's screenshot and confuse visual tasks. On Linux X11, plain root-window capture includes the overlay and orb; this is a known X11 limitation, and AirDrive still verifies answer/highlight tasks from recorded overlay state. Hover a drawing to dismiss it.
 
 ### Local speech-to-text, on loopback
 
@@ -267,7 +332,13 @@ Choose the engine in **Settings → Speech-to-text model (local)**. The installe
 Download a local model later with:
 
 ```powershell
+# Windows
 & "$HOME\airdrive-services\.venv\Scripts\python.exe" "$HOME\airdrive-services\download_models.py" --model cohere
+```
+
+```bash
+# Linux
+"$HOME/airdrive-services/.venv/bin/python" "$HOME/airdrive-services/download_models.py" --model cohere
 ```
 
 Setup uses `AIRDRIVE_STT_ENGINE`, `AIRDRIVE_STT_MODEL`, `AIRDRIVE_STT_LANGUAGE`, `AIRDRIVE_STT_PORT`, `AIRDRIVE_STT_THREADS`, and `AIRDRIVE_PROXY_PORT` under the hood.
@@ -294,33 +365,40 @@ Pi switches model and thinking level per task; the planner connects through an O
 | --- | --- |
 | `~/.config/airdrive/airdrive.json` | App settings (mode, speech model, planner, effort, confirmations) |
 | `~/.config/airdrive/config.toml` | Planner/decider endpoints and defaults |
+| `~/.config/airdrive/env` | Linux API key aliases (mode `600`; sourced by `start-airdrive.sh`) |
 | `~/.config/airdrive/pi-agent/` | Pi `models.json` (dummy local proxy key only) |
 | `~/.airdrive/pi-sessions/` | Persistent Pi task sessions |
 | `~/.airdrive/airdrive.log` | App log |
+| `~/.airdrive/launch.log` | Linux launcher stdout/stderr when started in the background |
 | `~/airdrive-services/` | Loopback service source, `.venv`, models, and `services.log` / `services.log.err` |
 
 ## Troubleshooting
 
 | Symptom | Check | Fix |
 | --- | --- | --- |
-| Voice or planner fails at startup | `~/airdrive-services` missing, ports 8178/8179 closed, or model files missing | Re-run `install.ps1`; check `~/airdrive-services/services.log.err`; ensure the selected speech model was downloaded (or pick MiMo/none). |
-| Log says *Pi harness unavailable; using built-in planner* | Node missing, `airdrive/pi_runtime/node_modules` missing, or `AIRDRIVE_DISABLE_PI=1` set | Install Node.js 22.19+ and re-run `install.ps1`; the built-in planner still works as a fallback. |
-| `Ctrl + Space` does nothing | Another app owns the shortcut | Use `Ctrl + Shift + Space`; AirDrive falls back automatically. |
+| Voice or planner fails at startup | `~/airdrive-services` missing, ports 8178/8179 closed, or model files missing | Re-run `install.ps1` (Windows) or `./install.sh` (Linux); check `~/airdrive-services/services.log.err`; ensure the selected speech model was downloaded (or pick MiMo/none). |
+| Log says *Pi harness unavailable; using built-in planner* | Node missing, `airdrive/pi_runtime/node_modules` missing, or `AIRDRIVE_DISABLE_PI=1` set | Install Node.js 22.19+ and re-run the installer; the built-in planner still works as a fallback. |
+| `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for a `pynput`/X11 error and confirm you are in an Xorg session. |
 | Model switch seems ignored mid-task | Speech service restarts are queued | It applies after the current task finishes; Cohere takes longer to reload. |
 | Agent refuses a click or says it could not locate a control | Duplicate or changed screen targets fail closed by design | Use `show numbers` and `click N`, or restate the exact visible label. |
 | Keyboard action skipped with a focus warning | AirDrive's own panel had focus | Click the target app first, then retry. |
 | Wrong clicks after a dialog moved | Control IDs expire when the screen changes | Let AirDrive observe/find the control again, or start a fresh request. |
-| Installer fails on Node or uv | `winget` unavailable or PATH stale | Install [uv](https://docs.astral.sh/uv/) and [Node.js 22.19+](https://nodejs.org/) manually, open a new terminal, and re-run `install.ps1`. |
+| Installer fails on Node or uv | `winget` unavailable or PATH stale (Windows); curl/tar/network issue (Linux) | Install [uv](https://docs.astral.sh/uv/) and [Node.js 22.19+](https://nodejs.org/) manually, open a new terminal, and re-run the installer. |
+| Linux: hotkeys, clicks, or capture do nothing | Logged into native Wayland or `DISPLAY` is unset | Log into an **X11/Xorg** session; Wayland/XWayland cannot provide reliable global capture, absolute input, and hotkeys. |
+| Linux: no accessible controls; only OCR works | System Python lacks `pyatspi` or the AT-SPI bus is unavailable | Install `python3-pyatspi` (Debian/Ubuntu) or the equivalent, or accept OCR fallback; check `python3 -c 'import pyatspi'`. |
+| Linux: OCR finds nothing | `tesseract` or English traineddata missing | Install `tesseract-ocr` and `tesseract-ocr-eng`; verify `tesseract --list-langs`; optional override `AIRDRIVE_TESSERACT_LANG`. |
+| Linux: Qt aborts with an `xcb` plugin error | Missing xcb/xkb runtime libraries | Re-run `./install.sh` to install `libxcb-cursor0`, `libxkbcommon-x11-0`, and friends, then log in again. |
+| Linux: shortcut launches but planning has no key | `~/.config/airdrive/env` missing or unreadable | Re-run `./install.sh` at the hidden key prompt, or create the file with mode `600` as shown above. |
 
 Logs: `~/.airdrive/airdrive.log` and `~/airdrive-services/services.log(.err)`.
 
 ## FAQ
 
 **Do I need an API key?**
-For model-backed tasks, yes — an OpenCode Go key in your User environment. The installer can prompt for it once without echoing or logging it. Exact local commands, `show numbers`, and saved workflows work with no key and no model call.
+For model-backed tasks, yes — an OpenCode Go key in your Windows User environment or in `~/.config/airdrive/env` on Linux (mode `600`). The installer can prompt for it once without echoing or logging it. Exact local commands, `show numbers`, and saved workflows work with no key and no model call.
 
 **Does AirDrive work on macOS or Linux?**
-No. AirDrive is a Windows 10/11 desktop app: its UI, WinRT OCR, UI Automation, input executor, installer, and shortcuts target Windows. The vendored engine core keeps some cross-platform modules for shared logic, but only Windows is supported here.
+macOS is not supported. AirDrive supports **Windows 10/11 x64** and **Linux X11/Xorg** (x86_64 or arm64). The Linux port has native XTEST input, X11 capture/display handling, `pynput` global hotkeys, Tesseract OCR, optional AT-SPI2 grounding, a Linux installer/launcher, and a matching UI. Native Wayland is not supported because it blocks global capture, absolute pointer injection, and global hotkeys for ordinary apps; use an Xorg/X11 session.
 
 **What leaves my PC?**
 Mic audio stays in the loopback speech service unless you pick MiMo STT. Model tasks send task text and screenshots through the local proxy to OpenCode Go; Ask-when-risky checks may send action context to TypeSafe/Jev through Go. Real keys never enter the Pi sidecar process. See [What leaves your computer](#what-leaves-your-computer).
@@ -332,32 +410,36 @@ Only in **Drive** mode, and every action passes through the safety gate. **Dry-r
 Grounding is fail-closed. If two controls match equally, a `control_id` is stale, or the target is off-screen, AirDrive returns an error instead of guessing. Re-observe or use numbered targets.
 
 **Can I use it without a local speech model?**
-Yes. Pick **MiMo** in Settings (cloud transcription through your OpenCode Go key) or run `install.ps1 -SkipModels`, then choose a model later. The local fast-path commands don't need speech-to-text either.
+Yes. Pick **MiMo** in Settings (cloud transcription through your OpenCode Go key), or run `install.ps1 -SkipModels` (Windows) / `./install.sh --skip-models` (Linux), then choose a model later. The local fast-path commands don't need speech-to-text either.
 
 **Can I run multi-step routines without a model?**
 Yes. Save a workflow (for example `save workflow find-text [...]`) and replay it locally; placeholders are typed separately and cannot become commands.
 
 **Where are my settings, sessions, and logs?**
-`~/.config/airdrive/airdrive.json`, `~/.config/airdrive/config.toml`, `~/.airdrive/pi-sessions/`, `~/.airdrive/airdrive.log`, and `~/airdrive-services/services.log`.
+`~/.config/airdrive/airdrive.json`, `~/.config/airdrive/config.toml`, `~/.config/airdrive/env` (Linux keys), `~/.airdrive/pi-sessions/`, `~/.airdrive/airdrive.log`, `~/.airdrive/launch.log` (Linux), and `~/airdrive-services/services.log`.
 
 ## Development
 
 The app package lives in `airdrive/` with the engine core in `airdrive/core/` and the Pi sidecar in `airdrive/pi_runtime/`. Loopback service sources live in `services/`. Run the installer once to create `.venv` and the Pi runtime before developing.
 
 ```powershell
-# add the test runner
+# Windows
 uv pip install --python .venv\Scripts\python.exe -r requirements-dev.txt
-
-# run the tests
 .\.venv\Scripts\python.exe -m pytest -q
 
-# regenerate the README/social images
+# regenerate the README/social images (Windows fonts)
 $env:QT_QPA_PLATFORM = "offscreen"
 $env:QT_QPA_FONTDIR = "C:\Windows\Fonts"
 .\.venv\Scripts\python.exe scripts\make_readme_assets.py
 ```
 
-Test suite: `tests/test_airdrive_fastpath.py` and `tests/test_airdrive_pi.py` cover local parsing, workflows, OCR/UIA matching, settings, safety-gate behavior, Pi models config, secret scrubbing, grounding tools, and steering/stop helpers.
+```bash
+# Linux
+uv pip install --python .venv/bin/python -r requirements-dev.txt
+./.venv/bin/python -m pytest -q
+```
+
+Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_pi.py`, and `tests/test_airdrive_linux.py` cover local parsing, workflows, OCR/UIA matching and tesseract parsing, settings, safety-gate behavior, Pi models config, secret scrubbing, grounding tools, steering/stop helpers, and Linux platform/X11 helpers.
 
 ## Credits and license
 

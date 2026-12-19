@@ -216,7 +216,7 @@ def make_logo(dark: bool = False) -> Image.Image:
     sub_x = divider_x + 32
     sub_font = font(44, "semibold")
     for_font = font(32, "regular")
-    sub_w = max(pd.textlength("for", font=for_font), pd.textlength("Windows", font=sub_font))
+    sub_w = max(pd.textlength("for", font=for_font), pd.textlength("Windows & Linux", font=sub_font))
     w = int(sub_x + sub_w + 36)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     img = draw_mark(img, (26, 20), 200, upper=fg, lower=CORAL)
@@ -225,7 +225,7 @@ def make_logo(dark: bool = False) -> Image.Image:
     d.text((260 - head_bbox[0], ty), "AirDrive", font=head_font, fill=fg, anchor="la")
     d.line((divider_x, 58, divider_x, 184), fill=(255, 255, 255, 36) if dark else (27, 28, 32, 32), width=2)
     d.text((sub_x, 88), "for", font=for_font, fill=sub, anchor="lm")
-    d.text((sub_x, 136), "Windows", font=sub_font, fill=fg, anchor="lm")
+    d.text((sub_x, 136), "Windows & Linux", font=sub_font, fill=fg, anchor="lm")
     return img
 
 
@@ -257,7 +257,7 @@ def make_hero() -> None:
     f_head = font(92, "semibold")
     d.text((94, 188), "Describe it once.", font=f_head, fill=INK)
     headline_with_period(d, 94, 296, "Watch it happen", f_head)
-    d.text((98, 444), "Your Windows desktop, on voice command.", font=font(34), fill=INK_SOFT)
+    d.text((98, 444), "Your desktop, on voice command.", font=font(34), fill=INK_SOFT)
 
     orb = orb_img("working", size=360, t=2.0, state_age=0.8)
     img.alpha_composite(orb, dest=(1048, 200))
@@ -386,7 +386,7 @@ def make_how_it_works() -> None:
     steps = [
         ("1", "You ask", "Voice or text", CORAL),
         ("2", "Pi plans", "Persistent session", VIOLET),
-        ("3", "Grounded", "UIA + OCR", CYAN),
+        ("3", "Grounded", "Controls + OCR", CYAN),
         ("4", "Safety gate", "Checks every step", AMBER),
         ("5", "Acts", "Clicks, types, draws", MINT),
     ]
@@ -418,7 +418,7 @@ def make_social() -> None:
     d.text((556, 138), "AirDrive", font=font(60, "semibold"), fill=INK, anchor="lm")
     d.text((478, 226), "Describe it once.", font=font(70, "semibold"), fill=INK)
     headline_with_period(d, 478, 310, "Watch it happen", font(70, "semibold"))
-    d.text((480, 420), "Voice-first desktop agent for Windows.", font=font(28), fill=INK_SOFT)
+    d.text((480, 420), "Voice-first desktop agent for Windows & Linux.", font=font(28), fill=INK_SOFT)
     img.convert("RGB").save(OUT / "airdrive-social-preview.png", optimize=True)
     print("wrote airdrive-social-preview.png")
 

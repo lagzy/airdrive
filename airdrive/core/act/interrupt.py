@@ -1,9 +1,11 @@
 """Listen-only OS input monitor: real user input interrupts the agent, Esc x2 kills.
 
 macOS uses a CGEvent tap (kCGEventTapOptionListenOnly); Windows uses
-WH_KEYBOARD_LL / WH_MOUSE_LL hooks. Neither modifies or blocks events. Our own
-injected events carry OUR_TAG and are ignored. On macOS the tap needs Input
-Monitoring permission; without it the tap cannot be created and we warn instead.
+WH_KEYBOARD_LL / WH_MOUSE_LL hooks; Linux X11 uses pynput listeners. None of
+them modify or block events. Agent-injected events are ignored (tagged on
+macOS/Windows; recent XTEST timestamps are ignored on Linux). On macOS the
+tap needs Input Monitoring permission; without it the tap cannot be created
+and we warn instead.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from typing import Callable
 from ..safety.killswitch import KillSwitch
 from .quartz import OUR_TAG
 
-ESC_KEYCODE = 0x1B if sys.platform == "win32" else 53
+ESC_KEYCODE = 0x1B if (sys.platform == "win32" or sys.platform.startswith("linux")) else 53
 
 
 class UserInputMonitor:
@@ -36,6 +38,8 @@ class UserInputMonitor:
         self._loop = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+        self._linux_listeners: list = []
+        self._linux_stop = threading.Event()
 
     # Exposed for tests: feed a synthetic event description.
     def handle(self, kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:
@@ -70,7 +74,88 @@ class UserInputMonitor:
                     self.killswitch.trigger(self.error)
                 self._ready.set()
             return
+        if sys.platform.startswith("linux"):
+            self._run_linux()
+            return
         self._run_quartz()
+
+    def _run_linux(self) -> None:
+        """Listen on X11 through pynput; ignore our own recent XTEST events."""
+        try:
+            from pynput import keyboard, mouse
+            from . import linux as linux_act
+        except Exception as exc:
+            self.error = f"pynput unavailable for Linux input monitoring: {exc}"
+            self._ready.set()
+            return
+
+        last_move = [0.0]
+
+        def injected() -> bool:
+            try:
+                return linux_act.is_recent_injection()
+            except Exception:
+                return False
+
+        def on_press(key) -> None:
+            if injected():
+                return
+            try:
+                if key == keyboard.Key.esc:
+                    self.handle("key_down", ESC_KEYCODE, False)
+                else:
+                    self.handle("key_down", None, False)
+            except Exception:
+                pass
+
+        def on_move(_x, _y) -> None:
+            if injected():
+                return
+            now = time.monotonic()
+            if now - last_move[0] < 0.05:
+                return
+            last_move[0] = now
+            try:
+                self.handle("mouse_move", None, False)
+            except Exception:
+                pass
+
+        def on_click(_x, _y, _button, pressed) -> None:
+            if not pressed or injected():
+                return
+            try:
+                self.handle("mouse_down", None, False)
+            except Exception:
+                pass
+
+        def on_scroll(_x, _y, _dx, _dy) -> None:
+            if injected():
+                return
+            try:
+                self.handle("scroll", None, False)
+            except Exception:
+                pass
+
+        try:
+            kb = keyboard.Listener(on_press=on_press)
+            ms = mouse.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll)
+            kb.start()
+            ms.start()
+            self._linux_listeners = [kb, ms]
+            self._ready.set()
+            self._linux_stop.wait()
+        except Exception as exc:
+            self.error = f"Linux input monitor failed: {exc}"
+            if self._ready.is_set():
+                self.killswitch.trigger(self.error)
+            self._ready.set()
+        finally:
+            for listener in list(self._linux_listeners):
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
+            self._linux_listeners = []
 
     def _run_quartz(self) -> None:
         try:
@@ -137,6 +222,17 @@ class UserInputMonitor:
             from .interrupt_win import stop_hook
 
             stop_hook(self)
+            return
+        if sys.platform.startswith("linux"):
+            self._linux_stop.set()
+            for listener in list(self._linux_listeners):
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
+            t = self._thread
+            if t is not None and t.is_alive():
+                t.join(timeout=1.5)
             return
         if self._loop is not None:
             import Quartz as Q

@@ -1,4 +1,4 @@
-"""Safe local `open` actions for AirDrive on Windows.
+"""Safe local `open` actions for AirDrive on Windows and Linux X11.
 
 Adapted from OpenSky's allow-listed app/folder launcher:
   * known folders resolve through Windows Known Folders (OneDrive-safe),
@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import uuid
@@ -214,6 +215,31 @@ _ALIASES = {
     "office word": "word",
     "office excel": "excel",
     "notepad++": None,  # explicitly not aliased to Notepad
+    "nautilus": "files",
+    "dolphin": "files",
+    "thunar": "files",
+    "nemo": "files",
+    "text editor": "notes",
+    "gnome calculator": "calculator",
+    "kcalc": "calculator",
+    "code": "vscode",
+}
+
+# Executable names tried on Linux before the application desktop index.
+_LINUX_APP_EXES: dict[str, tuple[str, ...]] = {
+    "Google Chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+    "Microsoft Edge": ("microsoft-edge", "microsoft-edge-stable"),
+    "Mozilla Firefox": ("firefox", "firefox-esr"),
+    "File Explorer": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "io.elementary.files"),
+    "Calculator": ("gnome-calculator", "kcalc", "galculator", "mate-calc", "qalculate-gtk"),
+    "Notepad": ("gedit", "gnome-text-editor", "kate", "mousepad", "xed"),
+    "Settings": ("gnome-control-center", "systemsettings", "xfce4-settings-manager"),
+    "Camera": ("cheese", "kamoso", "guvcview"),
+    "Spotify": ("spotify",),
+    "Slack": ("slack",),
+    "Visual Studio Code": ("code", "codium", "code-insiders"),
+    "Microsoft Teams": ("teams-for-linux", "microsoft-teams", "teams"),
+    "WhatsApp": ("whatsapp-desktop", "whatsapp-for-linux"),
 }
 
 
@@ -227,25 +253,45 @@ def _normalize_stem(text: str) -> str:
 
 @lru_cache(maxsize=1)
 def _start_menu_index() -> dict[str, tuple[str, ...]]:
-    """Map normalized shortcut name -> matching .lnk paths (bounded, exact)."""
-    roots = [
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-    ]
+    """Map normalized shortcut/desktop name -> matching paths (bounded, exact)."""
+    if sys.platform.startswith("linux"):
+        roots = [
+            Path("/usr/share/applications"),
+            Path("/usr/local/share/applications"),
+            Path("/var/lib/flatpak/exports/share/applications"),
+            Path("/var/lib/snapd/desktop/applications"),
+            Path.home() / ".local" / "share" / "applications",
+            Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+        ]
+        suffix = "*.desktop"
+    else:
+        roots = [
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        suffix = "*.lnk"
     found: dict[str, list[str]] = {}
     count = 0
     for root in roots:
         try:
             if not root.is_dir():
                 continue
-            for path in root.rglob("*.lnk"):
+            for path in root.rglob(suffix):
                 count += 1
                 if count > 4000:
                     break
                 try:
-                    key = _normalize_stem(path.stem)
-                    if key:
-                        found.setdefault(key, []).append(str(path))
+                    keys = {_normalize_stem(path.stem)}
+                    if suffix == "*.desktop":
+                        try:
+                            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[:80]:
+                                if line.startswith("Name=") and line[5:].strip():
+                                    keys.add(_normalize_stem(line[5:].strip()))
+                        except OSError:
+                            pass
+                    for key in keys:
+                        if key:
+                            found.setdefault(key, []).append(str(path))
                 except OSError:
                     continue
         except OSError:
@@ -286,6 +332,13 @@ def _existing_file(path: Path) -> bool:
 
 
 def _find_exe(defn: _AppDef) -> str | None:
+    if sys.platform.startswith("linux"):
+        for exe_name in _LINUX_APP_EXES.get(defn.label, ()):
+            hit = shutil.which(exe_name)
+            if hit:
+                return hit
+        lnk = _start_menu_match((*defn.lnk_names, defn.label)) if defn.lnk_names else None
+        return lnk
     roots = _env_roots()
     for root_key, rel in defn.exes:
         root = roots.get(root_key)
@@ -367,6 +420,8 @@ def _spawn_detached(args: list[str]) -> None:
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         )
+    elif sys.platform.startswith("linux"):
+        kwargs["start_new_session"] = True
     subprocess.Popen(args, **kwargs)
 
 
@@ -375,6 +430,20 @@ def _shell_open(target: str) -> None:
         os.startfile(target)  # noqa: S606 - allow-listed target, ShellExecute
     else:
         _spawn_detached(["xdg-open", target])
+
+
+def _launch_desktop(path: str) -> None:
+    """Launch an indexed .desktop entry on Linux (gio, gtk-launch, or xdg-open)."""
+    desktop = Path(path)
+    gio = shutil.which("gio")
+    if gio:
+        _spawn_detached([gio, "launch", str(desktop)])
+        return
+    gtk = shutil.which("gtk-launch")
+    if gtk:
+        _spawn_detached([gtk, desktop.name])
+        return
+    _spawn_detached(["xdg-open", str(desktop)])
 
 
 def _folder_target(name: str) -> tuple[str, Path] | None:
@@ -444,12 +513,16 @@ def resolve_target(text: str) -> LaunchSpec:
         if defn.shell:
             if defn.shell.startswith(("http://", "https://")):
                 return LaunchSpec("url", defn.label, defn.shell)
-            if defn.shell.endswith(":"):
-                return LaunchSpec("app", defn.label, f"shell:{defn.shell}")
-            return LaunchSpec("app", defn.label, defn.shell)
+            if sys.platform == "win32":
+                if defn.shell.endswith(":"):
+                    return LaunchSpec("app", defn.label, f"shell:{defn.shell}")
+                return LaunchSpec("app", defn.label, defn.shell)
+            if defn.shell.startswith("mailto:"):
+                return LaunchSpec("draft", defn.label, defn.shell)
+        system_name = "Linux desktop" if sys.platform.startswith("linux") else "Windows"
         raise OpenTargetError(
-            f'{defn.label} was not found in a standard Windows installation. '
-            "Install it, or open the app from the Start menu and try again."
+            f'{defn.label} was not found in a standard {system_name} installation. '
+            "Install it, or open the app from the application menu and try again."
         )
 
     # Exact Start Menu shortcut by name: safe fallback for other installed apps.
@@ -463,7 +536,9 @@ def open_target(text: str) -> LaunchSpec:
     """Launch an allow-listed app/folder or validated URL/draft."""
     spec = resolve_target(text)
     try:
-        if spec.kind in ("folder", "url", "draft"):
+        if sys.platform.startswith("linux") and spec.kind == "app" and spec.target.endswith(".desktop"):
+            _launch_desktop(spec.target)
+        elif spec.kind in ("folder", "url", "draft"):
             _shell_open(spec.target)
         elif spec.target.startswith("uwp:"):
             app_id = spec.target[4:]
@@ -486,7 +561,43 @@ def open_target(text: str) -> LaunchSpec:
 
 
 def foreground_app_name() -> str | None:
-    """Lowercase process name of the foreground window (no `.exe`), or None."""
+    """Lowercase process/class name of the foreground window, or None."""
+    if sys.platform.startswith("linux"):
+        try:
+            from Xlib import X, display as xdisplay
+            from Xlib import error as xerror
+
+            disp = xdisplay.Display()
+            try:
+                root = disp.screen().root
+                prop = root.get_full_property(disp.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+                wid = int(prop.value[0]) if prop is not None and prop.value else 0
+                if not wid:
+                    return None
+                try:
+                    win = disp.create_resource_object("window", wid)
+                    wm_class = win.get_wm_class()
+                    if wm_class:
+                        text = str(wm_class[0] or wm_class[1] or "").strip().lower()
+                        if text:
+                            return text
+                    pid_prop = win.get_full_property(disp.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
+                    if pid_prop is not None and pid_prop.value:
+                        comm = Path(f"/proc/{int(pid_prop.value[0])}/comm").read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip().lower()
+                        if comm:
+                            return comm
+                except (xerror.XError, OSError, ValueError):
+                    return None
+                return None
+            finally:
+                try:
+                    disp.close()
+                except Exception:
+                    pass
+        except Exception:
+            return None
     if sys.platform != "win32":
         return None
     try:

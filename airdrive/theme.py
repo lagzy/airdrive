@@ -1,4 +1,4 @@
-"""Shared look and platform helpers for the AirDrive Windows app."""
+"""Shared look and platform helpers for the AirDrive desktop app (Windows/Linux)."""
 from __future__ import annotations
 
 import ctypes
@@ -32,14 +32,24 @@ PINK = "#ff5f9e"
 ORB_COLORS = ("#ff8a3d", "#ff5f6d", "#9b5cff", "#4cc9ff")
 ORB_BG = QColor(16, 17, 24, 220)
 
-FONT_FAMILY = "Segoe UI Variable Text"
-FONT_FALLBACK = "Segoe UI"
+if sys.platform == "win32":
+    FONT_FAMILY = "Segoe UI Variable Text"
+    FONT_FALLBACK = "Segoe UI"
+elif sys.platform == "darwin":
+    FONT_FAMILY = "SF Pro Text"
+    FONT_FALLBACK = "Helvetica Neue"
+else:
+    FONT_FAMILY = "Inter"
+    FONT_FALLBACK = "Noto Sans"
 
 
 def font(size: int = 10, weight: QFont.Weight = QFont.Weight.Normal, family: str | None = None) -> QFont:
-    f = QFont(family or FONT_FAMILY, size)
-    if f.family().lower() not in (FONT_FAMILY.lower(), "segoe ui variable text", "segoe ui"):
-        f = QFont(family or FONT_FALLBACK, size)
+    if family:
+        f = QFont(family, size)
+    else:
+        f = QFont(FONT_FAMILY, size)
+        if f.family().lower() != FONT_FAMILY.lower():
+            f = QFont(FONT_FALLBACK, size)
     f.setWeight(weight)
     f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     return f

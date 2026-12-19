@@ -1,25 +1,35 @@
-"""Windows UI Automation control lookup for deterministic pointing.
+"""Accessibility control lookup for deterministic pointing (Windows + Linux).
 
 AirDrive's OCR can read painted labels, but taskbar icons and some app
 controls have no on-screen text (for example Chrome's pinned taskbar button,
 whose UIA name is localized while its AutomationId is ``Appid: Chrome``).
-This module runs `uiautomation` on a dedicated daemon thread, inspects the
-Windows taskbar and the foreground window, and returns one unambiguous
+This module runs `uiautomation` on a dedicated daemon thread on Windows,
+inspects the taskbar and foreground window, and returns one unambiguous
 control in capture-frame pixels. Matching follows OpenSky's rule: exact name
 or AutomationId first; duplicate matches are refused rather than guessed.
+
+On Linux, `LinuxAtspiResolver` queries the active window through AT-SPI2 via
+the system Python helper (`linux_atspi.py`) when `pyatspi` is installed, and
+callers fall back to Tesseract OCR when it is not.
 """
 from __future__ import annotations
 
 import asyncio
 import difflib
+import json
+import os
 import queue
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-__all__ = ["UiaTarget", "UiaResolver", "match_controls"]
+__all__ = ["UiaTarget", "UiaResolver", "LinuxAtspiResolver", "make_resolver", "match_controls"]
 
 _SUPPORTED_TYPES = {
     "ButtonControl",
@@ -479,3 +489,202 @@ class UiaResolver:
             return list(result or [])
         except Exception:
             return []
+
+
+class LinuxAtspiResolver:
+    """AT-SPI2 accessibility bridge for Linux via the system Python + pyatspi.
+
+    The uv-managed app venv does not include distro `pyatspi`, so a small
+    helper runs under `/usr/bin/python3`. If AT-SPI is missing, `available` is
+    false and callers simply fall back to OCR.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._probed = False
+        self._available = False
+        self._error: str | None = None
+        self._closed = False
+        self._python: str | None = None
+        self._helper = Path(__file__).with_name("linux_atspi.py")
+        self._cache_at = 0.0
+        self._cache: list[dict[str, Any]] = []
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    @property
+    def available(self) -> bool:
+        return bool(self._available and not self._closed)
+
+    def _python_candidates(self) -> list[str]:
+        out: list[str] = []
+        for candidate in ("/usr/bin/python3", shutil.which("python3")):
+            if candidate and candidate not in out and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                out.append(candidate)
+        return out
+
+    def start(self, timeout: float = 4.0) -> None:
+        with self._lock:
+            if self._probed or self._closed:
+                return
+            self._probed = True
+            if not self._helper.is_file():
+                self._error = f"AT-SPI helper missing: {self._helper}"
+                return
+            candidates = self._python_candidates()
+            if not candidates:
+                self._error = "system python3 not found for AT-SPI helper"
+                return
+            errors: list[str] = []
+            for py in candidates:
+                try:
+                    proc = subprocess.run(
+                        [py, str(self._helper), "--probe"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=max(0.5, min(3.0, float(timeout))),
+                        check=False,
+                    )
+                except Exception as exc:
+                    errors.append(f"{py}: {type(exc).__name__}: {exc}")
+                    continue
+                if proc.returncode == 0:
+                    self._python = py
+                    self._available = True
+                    self._error = None
+                    return
+                errors.append((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:180])
+            self._error = "; ".join(errors)[:300] or "AT-SPI unavailable"
+            self._available = False
+
+    def close(self) -> None:
+        self._closed = True
+
+    async def _controls(self, timeout: float = 2.2) -> list[dict[str, Any]]:
+        self.start()
+        if not self.available or not self._python:
+            return []
+        now = time.monotonic()
+        if now - self._cache_at < 0.45 and self._cache:
+            return list(self._cache)
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._python,
+                str(self._helper),
+                "--limit",
+                "400",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            return list(self._cache) if now - self._cache_at < 1.0 else []
+        if proc.returncode != 0:
+            return []
+        try:
+            data = json.loads((out or b"").decode("utf-8", "replace"))
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        rows: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            try:
+                rows.append({
+                    "name": str(item.get("name") or ""),
+                    "role": str(item.get("role") or ""),
+                    "x": float(item.get("x", 0.0)),
+                    "y": float(item.get("y", 0.0)),
+                    "w": float(item.get("w", 0.0)),
+                    "h": float(item.get("h", 0.0)),
+                })
+            except (TypeError, ValueError):
+                continue
+        self._cache = rows
+        self._cache_at = now
+        return list(rows)
+
+    @staticmethod
+    def _rows(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": c.get("name", ""),
+                "automation_id": "",
+                "control_type": c.get("role", ""),
+                "x": c.get("x", 0.0),
+                "y": c.get("y", 0.0),
+                "w": c.get("w", 0.0),
+                "h": c.get("h", 0.0),
+                "offscreen": False,
+            }
+            for c in controls
+        ]
+
+    async def find(
+        self,
+        target: str,
+        *,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+        timeout: float = 2.2,
+    ) -> UiaTarget | None:
+        if not str(target or "").strip():
+            return None
+        controls = await self._controls(timeout=timeout)
+        if not controls:
+            return None
+        return match_controls(
+            self._rows(controls),
+            target,
+            display=tuple(display),
+            frame_w=int(frame_w),
+            frame_h=int(frame_h),
+        )
+
+    async def candidates(
+        self,
+        target: str,
+        *,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+        timeout: float = 2.2,
+    ) -> list[UiaTarget]:
+        if not str(target or "").strip():
+            return []
+        controls = await self._controls(timeout=timeout)
+        if not controls:
+            return []
+        ranked = rank_controls(
+            self._rows(controls),
+            target,
+            display=tuple(display),
+            frame_w=int(frame_w),
+            frame_h=int(frame_h),
+        )
+        return [item for _, item in ranked[:16]]
+
+
+def make_resolver():
+    """Create the platform accessibility resolver (Windows UIA or Linux AT-SPI)."""
+    if sys.platform == "win32":
+        return UiaResolver()
+    return LinuxAtspiResolver()

@@ -1,0 +1,73 @@
+"""Display enumeration and cursor position for Linux X11.
+
+Uses mss for monitor geometry and python-xlib for the pointer. AirDrive's
+Linux target is an X11/Xorg session: native Wayland does not expose global
+screen capture or absolute pointer injection to ordinary applications.
+"""
+
+from __future__ import annotations
+
+import os
+
+from ..types import DisplayGeometry
+
+
+def _x11_display():
+    if not os.environ.get("DISPLAY"):
+        raise RuntimeError(
+            "No X11 display found (DISPLAY is not set). AirDrive Linux support "
+            "currently requires an X11/Xorg session."
+        )
+    try:
+        from Xlib import display as xdisplay
+    except Exception as exc:  # pragma: no cover - dependency installed by installer
+        raise RuntimeError("python-xlib is required for Linux display access") from exc
+    try:
+        return xdisplay.Display()
+    except Exception as exc:
+        raise RuntimeError(f"Could not open X11 display {os.environ.get('DISPLAY')!r}: {exc}") from exc
+
+
+def list_displays() -> list[DisplayGeometry]:
+    try:
+        import mss
+    except Exception as exc:  # pragma: no cover
+        raise RuntimeError("mss is required for screen capture") from exc
+    try:
+        with mss.MSS() as sct:
+            monitors = list(sct.monitors)
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not enumerate X11 monitors (is this a native Wayland session? "
+            "log into an X11/Xorg session)"
+        ) from exc
+    if len(monitors) < 2:
+        raise RuntimeError("No active X11 display found.")
+    out: list[DisplayGeometry] = []
+    # mss.monitors[0] is the virtual bounding box; 1.. are physical outputs.
+    for index, mon in enumerate(monitors[1:], start=1):
+        out.append(
+            DisplayGeometry(
+                display_id=index,
+                x=float(mon["left"]),
+                y=float(mon["top"]),
+                width_pt=float(mon["width"]),
+                height_pt=float(mon["height"]),
+                scale=1.0,
+                is_main=index == 1,
+            )
+        )
+    out.sort(key=lambda d: (not d.is_main, d.x, d.y))
+    return out
+
+
+def cursor_position() -> tuple[float, float]:
+    disp = _x11_display()
+    try:
+        pointer = disp.screen().root.query_pointer()
+        return float(pointer.root_x), float(pointer.root_y)
+    finally:
+        try:
+            disp.close()
+        except Exception:
+            pass

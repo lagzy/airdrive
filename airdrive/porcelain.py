@@ -115,7 +115,13 @@ def _ui_family() -> str:
     global _UI_FAMILY
     if _UI_FAMILY is None:
         fams = _families()
-        _UI_FAMILY = "Segoe UI Variable Text" if "Segoe UI Variable Text" in fams else "Segoe UI"
+        for name in ("Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI",
+                     "Inter", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans"):
+            if name in fams:
+                _UI_FAMILY = name
+                break
+        else:
+            _UI_FAMILY = "Sans Serif"
     return _UI_FAMILY
 
 
@@ -123,7 +129,8 @@ def _display_family() -> str:
     global _DISPLAY_FAMILY
     if _DISPLAY_FAMILY is None:
         fams = _families()
-        for name in ("Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI"):
+        for name in ("Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI",
+                     "Inter", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans"):
             if name in fams:
                 _DISPLAY_FAMILY = name
                 break
@@ -136,12 +143,13 @@ def _mono_family() -> str:
     global _MONO_FAMILY
     if _MONO_FAMILY is None:
         fams = _families()
-        for name in ("Cascadia Mono", "Consolas", "Courier New"):
+        for name in ("Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono",
+                     "DejaVu Sans Mono", "Liberation Mono", "Courier New"):
             if name in fams:
                 _MONO_FAMILY = name
                 break
         else:
-            _MONO_FAMILY = "Consolas"
+            _MONO_FAMILY = "Monospace"
     return _MONO_FAMILY
 
 
@@ -2415,6 +2423,7 @@ class SubtitleWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setWindowFlags(flags)

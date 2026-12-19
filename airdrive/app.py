@@ -1,6 +1,6 @@
-"""AirDrive for Windows — application entry point.
+"""AirDrive desktop — application entry point (Windows and Linux).
 
-Run with:  python -m airdrive.app  (or the desktop shortcut / start-airdrive.ps1)
+Run with:  python -m airdrive.app  (or the desktop shortcut / start-airdrive script)
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
+from .core.platforms import local_platform
 from .llm import (
     DEFAULT_EFFORT,
     DEFAULT_PLANNER_MODEL,
@@ -38,7 +39,7 @@ DEFAULTS = {
     "planner_model": DEFAULT_PLANNER_MODEL,
     "reasoning_effort": DEFAULT_EFFORT,
 }
-SINGLE_NAME = "airdrive-windows-single"
+SINGLE_NAME = f"airdrive-{local_platform()}-single"
 
 
 def log_error(text: str) -> None:
@@ -93,7 +94,7 @@ def save_settings(data: dict) -> None:
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(prog="airdrive", description="AirDrive for Windows (Pi harness + local speech)")
+    p = argparse.ArgumentParser(prog="airdrive", description="AirDrive desktop (Pi harness + local speech)")
     p.add_argument("--text", help="start with this task")
     p.add_argument("--voice-file", help="feed a WAV file into the voice pipeline (testing)")
     p.add_argument("--mode", choices=["drive", "dry-run", "guide"])

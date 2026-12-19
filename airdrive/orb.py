@@ -126,7 +126,13 @@ def _ui_family() -> str:
             fams = set(QFontDatabase.families())
         except Exception:
             fams = set()
-        _UI_FAMILY = "Segoe UI Variable" if "Segoe UI Variable" in fams else "Segoe UI"
+        for name in ("Segoe UI Variable", "Segoe UI Variable Text", "Segoe UI",
+                     "Inter", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans"):
+            if name in fams:
+                _UI_FAMILY = name
+                break
+        else:
+            _UI_FAMILY = "Sans Serif"
     return _UI_FAMILY
 
 
@@ -137,7 +143,13 @@ def _mono_family() -> str:
             fams = set(QFontDatabase.families())
         except Exception:
             fams = set()
-        _MONO_FAMILY = "Cascadia Mono" if "Cascadia Mono" in fams else "Consolas"
+        for name in ("Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono",
+                     "DejaVu Sans Mono", "Liberation Mono", "Courier New"):
+            if name in fams:
+                _MONO_FAMILY = name
+                break
+        else:
+            _MONO_FAMILY = "Monospace"
     return _MONO_FAMILY
 
 
@@ -3159,6 +3171,7 @@ class SubtitleWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setWindowFlags(flags)

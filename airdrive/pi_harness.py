@@ -103,12 +103,21 @@ def pi_node_path() -> str | None:
     found = shutil.which("node")
     if found:
         return found
-    candidates = [
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe",
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "nodejs" / "node.exe",
-        Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-        / "Programs" / "nodejs" / "node.exe",
-    ]
+    if sys.platform.startswith("linux"):
+        candidates = [
+            Path.home() / ".local" / "bin" / "node",
+            Path.home() / ".local" / "share" / "airdrive" / "node" / "bin" / "node",
+            Path("/usr/local/bin/node"),
+            Path("/usr/bin/node"),
+            Path("/snap/bin/node"),
+        ]
+    else:
+        candidates = [
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "nodejs" / "node.exe",
+            Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+            / "Programs" / "nodejs" / "node.exe",
+        ]
     for path in candidates:
         try:
             if path.is_file():

@@ -1,4 +1,4 @@
-"""Global hotkeys for AirDrive on Windows (Win32 RegisterHotKey).
+"""Global hotkeys for AirDrive (Win32 RegisterHotKey; pynput on Linux X11).
 
 Ctrl+Space toggles the ask panel (falls back to Ctrl+Shift+Space when
 Ctrl+Space is already taken by another app); Ctrl+D toggles the voice/typing
@@ -71,6 +71,10 @@ class GlobalHotkeys(QObject):
         self._thread_id: int = 0
         self._ptt_thread: threading.Thread | None = None
         self._ptt_hotkey_ok = False
+        self._ptt_enabled = False
+        self._ptt_active = False
+        self._linux_listener = None
+        self.error: str | None = None
         self._stop_event = threading.Event()
         self._ready = threading.Event()
         self._lock = threading.Lock()
@@ -86,11 +90,17 @@ class GlobalHotkeys(QObject):
             self.available = []
             self._ready.clear()
             self._stop_event.clear()
-            if sys.platform != "win32":
+            if sys.platform == "win32":
+                target = self._run
+                name = "airdrive-hotkeys"
+            elif sys.platform.startswith("linux"):
+                target = self._run_linux
+                name = "airdrive-hotkeys-linux"
+            else:
                 self._ready.set()
                 return
             self._thread = threading.Thread(
-                target=self._run, name="airdrive-hotkeys", daemon=True
+                target=target, name=name, daemon=True
             )
             self._thread.start()
         # Wait briefly so ``available`` is populated before the caller reads it.
@@ -108,6 +118,13 @@ class GlobalHotkeys(QObject):
     def stop(self) -> None:
         """Unregister both hotkeys and stop the message pump."""
         self._stop_event.set()
+        if sys.platform.startswith("linux"):
+            listener = self._linux_listener
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
         try:
             if self._ptt_hotkey_ok and sys.platform == "win32":
                 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -154,6 +171,15 @@ class GlobalHotkeys(QObject):
         thread (RegisterHotKey has no key-up notification). Call from the
         same thread as stop() (the Qt main thread in AirDrive).
         """
+        if sys.platform.startswith("linux"):
+            self._ptt_enabled = bool(enabled)
+            if not self._ptt_enabled and self._ptt_active:
+                self._ptt_active = False
+                try:
+                    self.ptt_changed.emit(False)
+                except Exception:
+                    pass
+            return
         if sys.platform != "win32":
             return
         want = bool(enabled)
@@ -181,6 +207,117 @@ class GlobalHotkeys(QObject):
             self.stop()
         except Exception:
             pass
+
+    # -- Linux (pynput) worker --------------------------------------------
+    def _run_linux(self) -> None:
+        """Watch X11 global keys via pynput and emit the same Qt signals."""
+        try:
+            from pynput import keyboard
+        except Exception as exc:
+            self.error = f"pynput unavailable: {exc}"
+            self._ready.set()
+            return
+
+        mod_map = {}
+        for attr, name in (
+            ("ctrl", "ctrl"),
+            ("ctrl_l", "ctrl"),
+            ("ctrl_r", "ctrl"),
+            ("alt", "alt"),
+            ("alt_l", "alt"),
+            ("alt_r", "alt"),
+            ("alt_gr", "alt"),
+            ("cmd", "cmd"),
+            ("cmd_l", "cmd"),
+            ("cmd_r", "cmd"),
+            ("shift", "shift"),
+            ("shift_l", "shift"),
+            ("shift_r", "shift"),
+            ("space", "space"),
+        ):
+            key = getattr(keyboard.Key, attr, None)
+            if key is not None:
+                mod_map[key] = name
+
+        state: set[str] = set()
+
+        def norm(key) -> str | None:
+            if key in mod_map:
+                return mod_map[key]
+            ch = getattr(key, "char", None)
+            if isinstance(ch, str) and ch:
+                return ch.lower()
+            name = getattr(key, "name", None)
+            return name.lower() if isinstance(name, str) and name else None
+
+        def emit(sig, *args) -> None:
+            try:
+                sig.emit(*args)
+            except Exception:
+                pass
+
+        def on_press(key) -> None:
+            try:
+                k = norm(key)
+                if not k:
+                    return
+                before = set(state)
+                state.add(k)
+                if "ctrl" in state and "d" in state and "d" not in before:
+                    emit(self.toggle_voice_mode)
+                if (
+                    "ctrl" in state
+                    and "space" in state
+                    and "space" not in before
+                    and "alt" not in state
+                    and "shift" not in state
+                ):
+                    emit(self.toggle_panel)
+                held = "ctrl" in state and "alt" in state and "space" in state
+                if held and self._ptt_enabled and not self._ptt_active:
+                    self._ptt_active = True
+                    emit(self.ptt_changed, True)
+            except Exception:
+                pass
+
+        def on_release(key) -> None:
+            try:
+                k = norm(key)
+                if k:
+                    state.discard(k)
+                if self._ptt_active and not ("ctrl" in state and "alt" in state and "space" in state):
+                    self._ptt_active = False
+                    emit(self.ptt_changed, False)
+            except Exception:
+                pass
+
+        listener = None
+        try:
+            listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+            listener.start()
+            self._linux_listener = listener
+            self._ptt_hotkey_ok = True
+            self.available = ["Ctrl+Space", "Ctrl+D"]
+            self._ready.set()
+            self._stop_event.wait()
+        except Exception as exc:
+            self.error = f"Linux global hotkeys unavailable: {exc}"
+            self._ready.set()
+        finally:
+            self._ptt_hotkey_ok = False
+            if self._ptt_active:
+                self._ptt_active = False
+                try:
+                    self.ptt_changed.emit(False)
+                except Exception:
+                    pass
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
+            if self._linux_listener is listener:
+                self._linux_listener = None
 
     # -- Win32 worker ------------------------------------------------------
     def _run(self) -> None:

@@ -147,6 +147,13 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
             prefer = "mss"
+    elif sys.platform.startswith("linux"):
+        if exclude_bundle_ids:
+            raise CaptureError("--exclude-app requires macOS. Linux captures the entire selected display.")
+        if prefer in ("sck", "screencapturekit"):
+            raise CaptureError("sck is macOS-only; use --capture-backend mss on Linux")
+        if prefer == "auto":
+            prefer = "mss"
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)

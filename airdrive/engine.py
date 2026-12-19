@@ -40,6 +40,7 @@ from airdrive.core.clock import SessionClock
 from airdrive.core.commands import Command, parse_line, quote
 from airdrive.core.config import load_config
 from airdrive.core.decide import get_decider
+from airdrive.core.platforms import local_platform
 from airdrive.core.instant import InstantError
 from airdrive.core.providers import get_provider
 from airdrive.core.providers._http import aclose_all
@@ -100,6 +101,27 @@ def _debug(msg: str) -> None:
 
 
 def _foreground_pid() -> int:
+    if sys.platform.startswith("linux"):
+        try:
+            from Xlib import X, display as xdisplay
+
+            disp = xdisplay.Display()
+            try:
+                root = disp.screen().root
+                prop = root.get_full_property(disp.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+                wid = int(prop.value[0]) if prop is not None and prop.value else 0
+                if not wid:
+                    return 0
+                win = disp.create_resource_object("window", wid)
+                pid_prop = win.get_full_property(disp.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
+                return int(pid_prop.value[0]) if pid_prop is not None and pid_prop.value else 0
+            finally:
+                try:
+                    disp.close()
+                except Exception:
+                    pass
+        except Exception:
+            return 0
     if sys.platform != "win32":
         return 0
     try:
@@ -450,8 +472,8 @@ class AirDriveEngine:
         self.reasoning_effort = normalize_effort(self.planner_model, reasoning_effort)
         self.confirm_mode = confirm_mode if confirm_mode in ("yolo", "risky") else "yolo"
         self._last_scroll: tuple[float, int, int] | None = None
-        self._ocr: ocr.WinOcr | None = None
-        self._uia: uia.UiaResolver | None = None
+        self._ocr: ocr.WinOcr | ocr.LinuxOcr | None = None
+        self._uia: uia.UiaResolver | uia.LinuxAtspiResolver | None = None
         self._numbers_targets: list[ocr.OcrTarget] = []
         self._numbers_expires: float = 0.0
         self._numbers_task: asyncio.Task | None = None
@@ -1233,9 +1255,9 @@ class AirDriveEngine:
             pass
         return None
 
-    def _ocr_service(self) -> ocr.WinOcr:
+    def _ocr_service(self) -> ocr.WinOcr | ocr.LinuxOcr:
         if self._ocr is None:
-            self._ocr = ocr.WinOcr()
+            self._ocr = ocr.make_ocr()
             self._ocr.start()
         return self._ocr
 
@@ -1249,9 +1271,9 @@ class AirDriveEngine:
             return ocr.OcrResult(width=int(getattr(frame, "width", 0) or 0),
                                   height=int(getattr(frame, "height", 0) or 0))
 
-    def _uia_service(self) -> uia.UiaResolver:
+    def _uia_service(self) -> uia.UiaResolver | uia.LinuxAtspiResolver:
         if self._uia is None:
-            self._uia = uia.UiaResolver()
+            self._uia = uia.make_resolver()
             self._uia.start()
         return self._uia
 
@@ -1364,7 +1386,7 @@ class AirDriveEngine:
             text,
             last_scroll=self._last_scroll,
             now=time.monotonic(),
-            platform="windows",
+            platform=local_platform(),
             app=front,
         )
         if intent is None:
@@ -1829,7 +1851,7 @@ class AirDriveEngine:
             task_text,
             mode=mode,
             voice=from_voice,
-            platform="windows",
+            platform=local_platform(),
             last_scroll=self._last_scroll,
             now=time.monotonic(),
             numbers_active=self._numbers_active(),
@@ -1947,7 +1969,7 @@ class AirDriveEngine:
                     True if self.confirm_mode == "risky" else (self.cfg.confirmations and not live)
                 ),
                 fast_path=self.cfg.risk_fast_path,
-                platform="windows",
+                platform=local_platform(),
             )
             host = PiToolHost(
                 self,
@@ -2175,7 +2197,7 @@ class AirDriveEngine:
                 # "risky" turns on the safety gate's real confirmations in Drive.
                 confirmations=(True if self.confirm_mode == "risky" else (self.cfg.confirmations and not live)),
                 fast_path=self.cfg.risk_fast_path,
-                platform="windows",
+                platform=local_platform(),
             )
             input_backend = make_input_backend(live and not guide)
             executor = AirDriveExecutor(
@@ -2198,7 +2220,7 @@ class AirDriveEngine:
                 guide=guide,
                 draw=True,
                 draw_visible=False,
-                platform="windows",
+                platform=local_platform(),
                 show_events=False,
             )
             brain = AirDriveBrain(

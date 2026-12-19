@@ -1,3 +1,3 @@
-"""AirDrive engine core: capture, input, safety, local speech and provider runtime for Windows."""
+"""AirDrive engine core: capture, input, safety, local speech and provider runtime (Windows, macOS, Linux)."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

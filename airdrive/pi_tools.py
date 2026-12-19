@@ -2,8 +2,9 @@
 
 Pi (Node sidecar) owns the model loop and native tool calling. This module is
 the Python "hands" side of each custom tool: it observes the screen, grounds
-controls through WinRT OCR and Windows UI Automation, and executes validated
-AirDrive commands through the existing ``AirDriveExecutor`` and ``SafetyGate``.
+controls through WinRT OCR + UIA on Windows (Tesseract + AT-SPI on Linux), and
+executes validated AirDrive commands through the existing ``AirDriveExecutor``
+and ``SafetyGate``.
 """
 from __future__ import annotations
 
@@ -50,6 +51,38 @@ def _short(text: str, n: int = 36) -> str:
     return t if len(t) <= n else t[: max(1, n - 1)] + "…"
 
 
+def _linux_window_title() -> str:
+    """Title of the active X11 window (`_NET_WM_NAME`, then WM_NAME)."""
+    try:
+        from Xlib import X, display as xdisplay
+
+        disp = xdisplay.Display()
+        try:
+            root = disp.screen().root
+            prop = root.get_full_property(disp.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+            wid = int(prop.value[0]) if prop is not None and prop.value else 0
+            if not wid:
+                return ""
+            win = disp.create_resource_object("window", wid)
+            name_prop = win.get_full_property(disp.intern_atom("_NET_WM_NAME"), X.AnyPropertyType)
+            if name_prop is not None and name_prop.value:
+                val = name_prop.value
+                if isinstance(val, bytes):
+                    return val.decode("utf-8", "replace")
+                return str(val)
+            wm_name = win.get_wm_name()
+            if isinstance(wm_name, bytes):
+                return wm_name.decode("utf-8", "replace")
+            return str(wm_name or "")
+        finally:
+            try:
+                disp.close()
+            except Exception:
+                pass
+    except Exception:
+        return ""
+
+
 def foreground_window_info() -> dict[str, Any]:
     """Foreground app process name and window title (best effort)."""
     app = None
@@ -58,6 +91,8 @@ def foreground_window_info() -> dict[str, Any]:
         app = open_targets.foreground_app_name()
     except Exception:
         pass
+    if sys.platform.startswith("linux"):
+        title = _linux_window_title()
     if sys.platform == "win32":
         try:
             user32 = ctypes.windll.user32
