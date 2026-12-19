@@ -74,6 +74,7 @@ class GlobalHotkeys(QObject):
         self._ptt_enabled = False
         self._ptt_active = False
         self._linux_listener = None
+        self._linux_wake_w: int | None = None
         self.error: str | None = None
         self._stop_event = threading.Event()
         self._ready = threading.Event()
@@ -119,6 +120,7 @@ class GlobalHotkeys(QObject):
         """Unregister both hotkeys and stop the message pump."""
         self._stop_event.set()
         if sys.platform.startswith("linux"):
+            self._wake_linux()
             listener = self._linux_listener
             if listener is not None:
                 try:
@@ -179,6 +181,7 @@ class GlobalHotkeys(QObject):
                     self.ptt_changed.emit(False)
                 except Exception:
                     pass
+            self._wake_linux()
             return
         if sys.platform != "win32":
             return
@@ -208,9 +211,286 @@ class GlobalHotkeys(QObject):
         except Exception:
             pass
 
-    # -- Linux (pynput) worker --------------------------------------------
+    # -- Linux (active X11 grabs) ------------------------------------------
+    def _wake_linux(self) -> None:
+        fd = getattr(self, "_linux_wake_w", None)
+        if fd is None:
+            return
+        try:
+            import os
+            os.write(fd, b"x")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _emit_linux(sig, *args) -> None:
+        try:
+            sig.emit(*args)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _linux_injected() -> bool:
+        try:
+            from .core.act import linux as linux_act
+            return linux_act.is_recent_injection()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _x11_numlock_mask(disp, X, XK) -> int:
+        try:
+            key = int(disp.keysym_to_keycode(XK.string_to_keysym("Num_Lock")) or 0)
+            if not key:
+                return 0
+            for index, keycodes in enumerate(disp.get_modifier_mapping()):
+                if key in tuple(keycodes):
+                    return 1 << index
+        except Exception:
+            pass
+        return 0
+
     def _run_linux(self) -> None:
-        """Watch X11 global keys via pynput and emit the same Qt signals."""
+        """Grab hotkeys with XGrabKey on X11 so the focused app never sees them.
+
+        Falls back to the passive pynput listener if X11 grabs cannot be set up.
+        Ctrl+Alt+Space is grabbed only while push-to-talk mode is enabled.
+        """
+        import os
+        import select
+        import time as _time
+
+        try:
+            from Xlib import X, XK
+            from Xlib import display as xdisplay
+        except Exception:
+            self._run_linux_pynput()
+            return
+        try:
+            disp = xdisplay.Display()
+        except Exception:
+            self._run_linux_pynput()
+            return
+
+        root = disp.screen().root
+        lock_mask = int(X.LockMask)
+        numlock_mask = self._x11_numlock_mask(disp, X, XK)
+        variants = tuple(dict.fromkeys((0, lock_mask, numlock_mask, lock_mask | numlock_mask)))
+        try:
+            space_code = int(disp.keysym_to_keycode(XK.string_to_keysym("space")) or 0)
+            d_code = int(disp.keysym_to_keycode(XK.string_to_keysym("d")) or 0)
+        except Exception:
+            space_code = d_code = 0
+        if not space_code or not d_code:
+            try:
+                disp.close()
+            except Exception:
+                pass
+            self._run_linux_pynput()
+            return
+
+        grabs: dict[tuple[int, int], str] = {}
+        bound: dict[str, list[tuple[int, int]]] = {}
+
+        def grab(action: str, keycode: int, base: int) -> bool:
+            done: list[tuple[int, int]] = []
+            for extra in variants:
+                mask = int(base) | int(extra)
+                errs: list[object] = []
+                try:
+                    root.grab_key(
+                        keycode,
+                        mask,
+                        False,
+                        X.GrabModeAsync,
+                        X.GrabModeAsync,
+                        onerror=lambda err, req, e=errs: e.append(err),
+                    )
+                    disp.sync()
+                except Exception:
+                    errs.append(True)
+                if errs:
+                    for kc, m in done:
+                        try:
+                            root.ungrab_key(kc, m)
+                            disp.sync()
+                        except Exception:
+                            pass
+                    return False
+                done.append((keycode, mask))
+            grabs[(int(keycode), int(base))] = action
+            bound[action] = done
+            return True
+
+        def ungrab(action: str) -> None:
+            for kc, mask in bound.pop(action, []):
+                try:
+                    root.ungrab_key(kc, mask)
+                except Exception:
+                    pass
+            for key in [k for k, v in grabs.items() if v == action]:
+                grabs.pop(key, None)
+            try:
+                disp.sync()
+            except Exception:
+                pass
+
+        panel_ok = grab("toggle_panel", space_code, X.ControlMask)
+        panel_label = "Ctrl+Space"
+        if not panel_ok:
+            panel_ok = grab("toggle_panel", space_code, X.ControlMask | X.ShiftMask)
+            panel_label = "Ctrl+Shift+Space"
+        voice_ok = grab("toggle_voice", d_code, X.ControlMask)
+        if not panel_ok and not voice_ok:
+            try:
+                disp.close()
+            except Exception:
+                pass
+            self._run_linux_pynput()
+            return
+
+        try:
+            root.change_attributes(event_mask=X.KeyPressMask | X.KeyReleaseMask)
+            disp.sync()
+        except Exception:
+            for action in list(bound):
+                ungrab(action)
+            try:
+                disp.close()
+            except Exception:
+                pass
+            self._run_linux_pynput()
+            return
+
+        wake_r: int | None = None
+        wake_w: int | None = None
+        try:
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+        except Exception:
+            wake_r = wake_w = None
+        self._linux_wake_w = wake_w
+        self.available = [n for ok, n in ((panel_ok, panel_label), (voice_ok, "Ctrl+D")) if ok]
+        self.error = None
+        self._ready.set()
+
+        active: dict[int, str] = {}
+        pending_release: dict[int, tuple[str, float]] = {}
+        ptt_grabbed = False
+        ptt_last: bool | None = None
+
+        def finalize_releases(force: bool = False) -> None:
+            now = _time.monotonic()
+            for kc in list(pending_release):
+                action, at = pending_release[kc]
+                if not force and now - at < 0.035:
+                    continue
+                pending_release.pop(kc, None)
+                if active.get(kc) == action:
+                    active.pop(kc, None)
+                if action == "ptt" and self._ptt_active:
+                    self._ptt_active = False
+                    self._emit_linux(self.ptt_changed, False)
+
+        try:
+            while not self._stop_event.is_set():
+                want = bool(self._ptt_enabled)
+                if want != ptt_last:
+                    ptt_last = want
+                    if want and not ptt_grabbed:
+                        ptt_grabbed = grab("ptt", space_code, X.ControlMask | X.Mod1Mask)
+                    elif not want and ptt_grabbed:
+                        ungrab("ptt")
+                        ptt_grabbed = False
+                    if not want:
+                        for kc in [k for k, v in active.items() if v == "ptt"]:
+                            active.pop(kc, None)
+                            pending_release.pop(kc, None)
+                    self._ptt_hotkey_ok = bool(ptt_grabbed and want)
+
+                finalize_releases()
+                fds = [disp.fileno()]
+                if wake_r is not None:
+                    fds.append(wake_r)
+                wait = 0.03 if pending_release else 0.25
+                try:
+                    ready, _, _ = select.select(fds, [], [], wait)
+                except Exception:
+                    _time.sleep(0.05)
+                    continue
+                if wake_r is not None and wake_r in ready:
+                    try:
+                        while os.read(wake_r, 64):
+                            pass
+                    except Exception:
+                        pass
+                    if not disp.pending_events():
+                        continue
+                if disp.fileno() not in ready and not disp.pending_events():
+                    continue
+                while disp.pending_events():
+                    ev = disp.next_event()
+                    if ev.type == X.MappingNotify:
+                        try:
+                            disp.refresh_keyboard_mapping(ev)
+                        except Exception:
+                            pass
+                        continue
+                    if ev.type not in (X.KeyPress, X.KeyRelease):
+                        continue
+                    if self._linux_injected():
+                        continue
+                    keycode = int(getattr(ev, "detail", 0) or 0)
+                    state = int(getattr(ev, "state", 0) or 0) & ~(lock_mask | numlock_mask)
+                    if ev.type == X.KeyPress:
+                        if keycode in pending_release:
+                            # X11 auto-repeat sends Release+Press: keep the
+                            # action held and do not fire it again.
+                            pending_release.pop(keycode, None)
+                            continue
+                        if keycode in active:
+                            continue
+                        action = grabs.get((keycode, state))
+                        if action is None:
+                            continue
+                        active[keycode] = action
+                        if action == "toggle_panel":
+                            self._emit_linux(self.toggle_panel)
+                        elif action == "toggle_voice":
+                            self._emit_linux(self.toggle_voice_mode)
+                        elif action == "ptt" and self._ptt_enabled:
+                            self._ptt_active = True
+                            self._emit_linux(self.ptt_changed, True)
+                    else:
+                        if keycode in active:
+                            pending_release[keycode] = (active[keycode], _time.monotonic())
+        except Exception as exc:
+            self.error = f"Linux X11 hotkey loop failed: {exc}"
+            self._ready.set()
+        finally:
+            self._ptt_hotkey_ok = False
+            if self._ptt_active:
+                self._ptt_active = False
+                self._emit_linux(self.ptt_changed, False)
+            for action in list(bound):
+                ungrab(action)
+            self._linux_wake_w = None
+            for fd in (wake_r, wake_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+            try:
+                disp.close()
+            except Exception:
+                pass
+            self._ready.set()
+
+    # -- Linux fallback (pynput passive listener) --------------------------
+    def _run_linux_pynput(self) -> None:
+        """Fallback: watch X11 global keys passively via pynput."""
         try:
             from pynput import keyboard
         except Exception as exc:

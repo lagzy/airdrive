@@ -1,0 +1,64 @@
+name: Debian Linux verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "airdrive/**"
+      - "tests/**"
+      - "services/**"
+      - "scripts/**"
+      - "requirements*.txt"
+      - "install.sh"
+      - "start-airdrive.sh"
+      - "make-shortcuts.sh"
+      - ".github/workflows/linux-debian.yml"
+  pull_request:
+    paths:
+      - "airdrive/**"
+      - "tests/**"
+      - "services/**"
+      - "requirements*.txt"
+      - "install.sh"
+      - "start-airdrive.sh"
+      - ".github/workflows/linux-debian.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debian-12:
+    name: Debian 12 install + Xvfb tests
+    runs-on: ubuntu-latest
+    container: debian:12
+    timeout-minutes: 45
+    steps:
+      - name: Bootstrap git and Xvfb
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl xvfb xdotool x11-utils dbus
+      - uses: actions/checkout@v4
+
+      - name: Install AirDrive with install.sh (no models)
+        run: |
+          ./install.sh --skip-models --skip-shortcut --no-prompt
+
+      - name: Verify AT-SPI helper
+        run: |
+          dbus-run-session -- sh -c 'at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 & sleep 1; python3 airdrive/linux_atspi.py --probe' || {
+            echo "AT-SPI probe unavailable in this headless container; OCR fallback will be used.";
+            cat /tmp/atspi.log 2>/dev/null || true;
+          }
+
+      - name: Run full test suite under Xvfb
+        env:
+          QT_QPA_PLATFORM: xcb
+        run: |
+          xvfb-run -a -s "-screen 0 1280x720x24" .venv/bin/python -m pytest -q
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          tail -80 "$HOME/.airdrive/launch.log" 2>/dev/null || true
+          tail -80 "$HOME/airdrive-services/services.log.err" 2>/dev/null || true

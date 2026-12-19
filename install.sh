@@ -87,8 +87,10 @@ fi
 step "Checking system packages"
 install_system_packages() {
   if have apt-get; then
-    local core=(python3 python3-venv python3-pyatspi libportaudio2 tesseract-ocr tesseract-ocr-eng libx11-6 libxtst6 xdg-utils git curl ca-certificates)
-    local extra=(libxcb-cursor0 libxkbcommon-x11-0 libegl1 libfontconfig1 libdbus-1-3 libxcb-xinerama0 xz-utils)
+    local core=(python3 python3-venv python3-pyatspi at-spi2-core libportaudio2 tesseract-ocr tesseract-ocr-eng libx11-6 libxtst6 xdg-utils git curl ca-certificates)
+    local extra=(libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libfontconfig1 libdbus-1-3
+      libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0
+      libxcb-shape0 libxcb-xkb1 libxcb-randr0 libxcb-sync1 libxcb-xinput0 xz-utils)
     local missing=() p
     for p in "${core[@]}" "${extra[@]}"; do
       dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p")
@@ -101,15 +103,15 @@ install_system_packages() {
       dpkg -s "$p" >/dev/null 2>&1 || as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" >/dev/null 2>&1 || true
     done
   elif have dnf; then
-    local core=(python3 python3-pip python3-pyatspi portaudio tesseract tesseract-langpack-eng libX11 libXtst xdg-utils git curl ca-certificates)
-    local extra=(xcb-util-cursor libxkbcommon-x11 mesa-libEGL fontconfig dbus-libs xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil)
+    local core=(python3 python3-pip python3-pyatspi at-spi2-core portaudio tesseract tesseract-langpack-eng libX11 libXtst xdg-utils git curl ca-certificates)
+    local extra=(xcb-util-cursor libxkbcommon-x11 mesa-libEGL mesa-libGL fontconfig dbus-libs xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxcb xcb-util)
     step "Installing system packages with dnf"
     as_root dnf install -y "${core[@]}" || warn "Some dnf packages could not be installed"
     local p
     for p in "${extra[@]}"; do as_root dnf install -y "$p" >/dev/null 2>&1 || true; done
   elif have pacman; then
     local core=(python python-pyatspi at-spi2-core portaudio tesseract tesseract-data-eng libx11 libxtst xdg-utils git curl ca-certificates)
-    local extra=(xcb-util-cursor libxkbcommon-x11 libegl fontconfig dbus xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil)
+    local extra=(xcb-util-cursor libxkbcommon-x11 libegl mesa fontconfig dbus xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxcb xcb-util)
     step "Installing system packages with pacman"
     as_root pacman -S --needed --noconfirm "${core[@]}" || warn "Some pacman packages could not be installed"
     local p
