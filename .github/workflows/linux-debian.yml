@@ -48,6 +48,10 @@ jobs:
         run: |
           dbus-run-session -- python3 airdrive/linux_atspi.py --probe
 
+      - name: Install test runner
+        run: |
+          "$HOME/.local/bin/uv" pip install --python .venv/bin/python -r requirements-dev.txt
+
       - name: Run full test suite under Xvfb
         env:
           QT_QPA_PLATFORM: xcb
