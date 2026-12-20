@@ -375,5 +375,8 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
         )
-    lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    if max_turns and max_turns > 0:
+        lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    else:
+        lines.append(f"Turn {turn}. Reply with command lines only.")
     return "\n".join(lines)

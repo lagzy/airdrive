@@ -760,7 +760,7 @@ def test_non_looping_turns_still_finish_done():
     assert service.aborts == 0
 
 
-def test_turn_budget_fallbacks_are_generous():
+def test_turn_budget_defaults_to_unlimited():
     drive = PiHarness(
         _LiveService(), engine=_HarnessEngine(), host=_Host(), model="muse-ember-1.1",
         effort="low", mode="drive",
@@ -769,8 +769,37 @@ def test_turn_budget_fallbacks_are_generous():
         _LiveService(), engine=_HarnessEngine(), host=_Host(), model="muse-ember-1.1",
         effort="low", mode="guide",
     )
-    assert drive._turn_budget() == 30
-    assert guide._turn_budget() == 20
+    assert drive._turn_budget() == 0
+    assert guide._turn_budget() == 0
+    assert PiHarness(
+        _LiveService(), engine=_HarnessEngine(_Cfg(0)), host=_Host(), model="muse-ember-1.1",
+        effort="low", mode="drive",
+    )._turn_budget() == 0
+    assert PiHarness(
+        _LiveService(), engine=_HarnessEngine(_Cfg(7)), host=_Host(), model="muse-ember-1.1",
+        effort="low", mode="drive",
+    )._turn_budget() == 7
+
+
+def test_unlimited_turn_budget_never_aborts():
+    events = [
+        {"kind": "tool_start", "tool": "desktop_wait", "args": {"ms": i % 2}}
+        for i in range(40)
+    ]
+    result, service, _ = asyncio.run(_run_with_events(0, events, done_text="Done"))
+    assert result.status == "done"
+    assert result.turns == 40
+    assert service.aborts == 0
+
+
+def test_config_and_legacy_brain_default_to_unlimited_turns():
+    from airdrive.core.brain.loop import BrainConfig
+    from airdrive.core.config import Config
+
+    assert Config().turns_for("drive") == 0
+    assert Config().turns_for("dry-run") == 0
+    assert Config(max_turns=12).turns_for("drive") == 12
+    assert BrainConfig().max_turns == 0
 
 
 def test_pi_service_restart_cleans_state_and_restarts():

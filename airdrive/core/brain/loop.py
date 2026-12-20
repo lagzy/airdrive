@@ -187,7 +187,7 @@ def sends_keys(cmd: Command) -> bool:
 
 @dataclass
 class BrainConfig:
-    max_turns: int = 6
+    max_turns: int = 0  # 0 = unlimited; positive = hard cap
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
@@ -2522,7 +2522,8 @@ class Brain:
         blip_retried = False  # this turn was already planned again after a model blip
         self._scroll_streak = 0
         self._done_rejected = 0
-        while turn < self.cfg.max_turns:
+        max_turns = int(self.cfg.max_turns or 0)
+        while max_turns <= 0 or turn < max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -2675,7 +2676,7 @@ class Brain:
                     )
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if max_turns <= 0 or turn < max_turns:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -2698,7 +2699,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and (max_turns <= 0 or turn < max_turns):
                         if self._done_rejected >= 1 and p >= DONE_INSIST_FLOOR:
                             # The planner claimed done again after hearing the
                             # verifier's doubt, and the verifier is only unsure

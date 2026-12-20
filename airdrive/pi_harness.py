@@ -1186,18 +1186,20 @@ class PiHarness:
         return frame, images
 
     def _turn_budget(self) -> int:
-        """Tool-turn budget from the engine config, else a generous default."""
+        """Tool-turn cap from the engine config; 0 means unlimited."""
         cfg = getattr(self.engine, "cfg", None)
         turns_for = getattr(cfg, "turns_for", None)
         if callable(turns_for):
             try:
                 limit = int(turns_for(self.mode))
-                if limit > 0:
+                if limit >= 0:
                     return limit
             except Exception:
                 pass
-        mode = str(self.mode or "drive").strip().lower()
-        return 30 if mode == "drive" else 20
+        max_turns = getattr(cfg, "max_turns", None)
+        if isinstance(max_turns, int) and not isinstance(max_turns, bool) and max_turns >= 0:
+            return max_turns
+        return 0
 
     def _command_count(self) -> int:
         try:

@@ -178,11 +178,8 @@ def check_base_url(vendor: str, url: str) -> None:
         )
 
 
-# Turn limits when the user has not set max_turns. Drive tasks often need
-# more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
-# The repeat detector and Esc twice still stop a run that goes nowhere.
-DEFAULT_MAX_TURNS = 6
-DRIVE_MAX_TURNS = 10
+# The repeat detector, the time budget and Esc twice still stop a run that
+# goes nowhere; turns themselves are unlimited unless max_turns is positive.
 
 # Common password managers / credential stores masked out of captured frames by
 # default (matched case-insensitively against process, WM_CLASS and app names).
@@ -226,9 +223,8 @@ class Config:
     sensitive_window_apps: list[str] = field(default_factory=lambda: list(DEFAULT_SENSITIVE_WINDOW_APPS))
 
     # brain
-    # 0: the mode's default, DRIVE_MAX_TURNS in Drive (and a live terminal
-    # run), DEFAULT_MAX_TURNS otherwise. Any other value, from the config
-    # file, AIRDRIVE_MAX_TURNS or --max-turns, is used in every mode.
+    # 0: unlimited turns (default). A positive value from the config file,
+    # AIRDRIVE_MAX_TURNS or --max-turns caps every mode.
     max_turns: int = 0
     max_seconds: float = 120.0
     max_tokens: int = 600
@@ -382,11 +378,9 @@ class Config:
 
     def turns_for(self, mode: str) -> int:
         """The turn limit for a run in `mode` (dry-run, background, drive,
-        guide). The user's own max_turns wins; otherwise Drive gets more
-        turns than the other modes."""
-        if self.max_turns > 0:
-            return self.max_turns
-        return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS
+        guide). 0 means unlimited; a positive max_turns from the config
+        file, AIRDRIVE_MAX_TURNS or --max-turns caps every mode."""
+        return self.max_turns
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
@@ -636,7 +630,7 @@ def load_config(
         )
     if cfg.max_turns < 0:
         raise ConfigError(
-            "max_turns must be 0 (the mode's default) or more "
+            "max_turns must be 0 (unlimited) or more "
             "(check --max-turns, AIRDRIVE_MAX_TURNS or the config file)"
         )
     if cfg.frames_per_turn < 1:
