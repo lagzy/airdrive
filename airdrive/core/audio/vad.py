@@ -49,6 +49,7 @@ class EnergyVAD:
     noise_steady_db: float = 6.0  # and within this range of levels the whole time
     max_utterance_s: float = 20.0
     noise_db: float = -60.0
+    base_hangover_ms: int = 0  # endpoint reset value (0 -> hangover_ms)
     _voiced_samples: int = 0
     _silent_samples: int = 0
     _steady_samples: int = 0  # how long the sound has been steady and quiet
@@ -60,9 +61,20 @@ class EnergyVAD:
     _pre: list[bytes] = field(default_factory=list)
     _total_samples: int = 0
 
+    def __post_init__(self) -> None:
+        if not self.base_hangover_ms:
+            self.base_hangover_ms = int(self.hangover_ms)
+        self.hangover_ms = self.base_hangover_ms
+
     @property
     def _t(self) -> float:
         return self._total_samples / self.rate
+
+    def set_hangover_ms(self, ms: int) -> None:
+        """Tune how long the current pause may last (e.g. a thinking pause
+        after an unfinished phrase vs. a completed request)."""
+        limit = max(150, int(self.max_utterance_s * 1000))
+        self.hangover_ms = max(150, min(int(ms), limit))
 
     def feed(self, pcm: bytes, *, emit_speech: bool = True) -> list[VADEvent]:
         """Process every sample. Callers can skip the growing speech snapshot between partials."""
@@ -86,12 +98,25 @@ class EnergyVAD:
                 self._active = True
                 self._silent_samples = 0
                 self._steady_samples = 0
+                self.hangover_ms = self.base_hangover_ms
                 self._buf = bytearray(b"".join(self._pre))
                 out.append(VADEvent("start", t=self._t))
             return out
         self._buf.extend(pcm)
+        resumed = self._silent_samples > 0
         if voiced:
-            self._peak_db = max(self._peak_db, db)
+            if resumed:
+                # Speech resumed during a pause: start the endpoint wait
+                # over from the normal base value; a new partial can tune
+                # it again for the rest of this utterance. Also treat the
+                # resumed voice as the new peak so a softer continuation is
+                # not mistaken for steady room noise by the noise escape.
+                self.hangover_ms = self.base_hangover_ms
+                self._steady_samples = 0
+                self._steady_lo = self._steady_hi = db
+                self._peak_db = db
+            else:
+                self._peak_db = max(self._peak_db, db)
         self._silent_samples = 0 if voiced else self._silent_samples + samples
         self._steady(db, voiced, samples)
         if emit_speech:
@@ -112,6 +137,7 @@ class EnergyVAD:
             self._peak_db = -120.0
             self._buf = bytearray()
             self._pre = []
+            self.hangover_ms = self.base_hangover_ms
         return out
 
     def utterance(self) -> bytes:
@@ -147,6 +173,7 @@ class EnergyVAD:
         self._steady_samples = 0
         self._peak_db = -120.0
         self._pre = []
+        self.hangover_ms = self.base_hangover_ms
         return out
 
 
@@ -168,6 +195,10 @@ class HoldVAD:
     @property
     def _t(self) -> float:
         return self._total / self.rate
+
+    def set_hangover_ms(self, _ms: int) -> None:
+        """HoldVAD ends only on the explicit flush, never on silence."""
+        return None
 
     def feed(self, pcm: bytes, *, emit_speech: bool = True) -> list[VADEvent]:
         if not pcm:
@@ -216,10 +247,12 @@ class SileroVAD:
     """sherpa-onnx Silero VAD, same events/interface as :class:`EnergyVAD`.
 
     The sherpa-onnx vad-microphone-simulated-streaming-asr pattern for a
-    non-streaming recognizer: Silero VAD cuts the microphone stream into
-    speech segments; while speech is ongoing the current segment so far is
-    returned for partial ("simulated streaming") transcription, and each
-    completed segment becomes an ``end`` event (the final utterance).
+    non-streaming recognizer: Silero VAD flags speech while the current
+    utterance so far is returned for partial ("simulated streaming")
+    transcription. Its internal silence segments are drained, not used as
+    the endpoint: the endpoint is the adaptive hangover below, so a thinking
+    pause does not cut the request and resumed speech stays in the same
+    utterance.
     Requires the optional ``sherpa_onnx`` + ``numpy`` (silero fallback:
     :func:`make_vad` returns EnergyVAD when they are missing).
     """
@@ -233,6 +266,7 @@ class SileroVAD:
         min_speech_s: float = 0.25,
         max_speech_s: float = 20.0,
         num_threads: int = 1,
+        hangover_ms: int | None = None,
     ):
         import sherpa_onnx
 
@@ -265,7 +299,8 @@ class SileroVAD:
         self._peak_db = -120.0
         self.margin_db = 12.0
         self.min_db = -45.0
-        self.hangover_ms = int(min_silence_s * 1000) or 500
+        self.base_hangover_ms = int(hangover_ms) if hangover_ms else (int(min_silence_s * 1000) or 500)
+        self.hangover_ms = self.base_hangover_ms
         self.noise_escape_ms = 750
         self.noise_escape_db = 10.0
         self.noise_steady_db = 6.0
@@ -279,6 +314,11 @@ class SileroVAD:
     @property
     def _t(self) -> float:
         return self._total / self.rate
+
+    def set_hangover_ms(self, ms: int) -> None:
+        """Tune how long the current pause may last (thinking vs. done)."""
+        limit = max(150, int(self.max_utterance_s * 1000))
+        self.hangover_ms = max(150, min(int(ms), limit))
 
     @staticmethod
     def _pcm16(samples) -> bytes:
@@ -310,6 +350,7 @@ class SileroVAD:
         self._silent_samples = 0
         self._steady_samples = 0
         self._peak_db = -120.0
+        self.hangover_ms = self.base_hangover_ms
         try:
             self._vad.reset()
         except Exception:
@@ -355,14 +396,22 @@ class SileroVAD:
                 self._silent_samples = 0
                 self._steady_samples = 0
                 self._peak_db = db if voiced else -120.0
+                self.hangover_ms = self.base_hangover_ms
                 out.append(VADEvent("start", t=self._t))
                 if emit_speech and self._cur_pcm:
                     out.append(VADEvent("speech", self._cur_pcm, self._t))
             return out
 
         self._cur_pcm += pcm_f
+        resumed = self._silent_samples > 0
         if voiced:
-            self._peak_db = max(self._peak_db, db)
+            if resumed:
+                self.hangover_ms = self.base_hangover_ms
+                self._steady_samples = 0
+                self._steady_lo = self._steady_hi = db
+                self._peak_db = db
+            else:
+                self._peak_db = max(self._peak_db, db)
         self._silent_samples = 0 if voiced else self._silent_samples + n
         self._track_steady(db, voiced, n)
         if emit_speech and speech_now:
@@ -375,15 +424,16 @@ class SileroVAD:
         if escaped:
             self.noise_db = max(self.noise_db, self._steady_hi)
 
-        silero_done = False
+        # Silero ends an internal segment after its own short silence timer
+        # (or when speech flickers on a noisy mic). Drain those segments so
+        # the detector can flag resumed speech, but never let them end the
+        # user's utterance: only the adaptive hangover / max length does.
         while not self._vad.empty():
             self._vad.pop()
-            silero_done = True
 
         if (
             self._silent_samples * 1000 >= self.hangover_ms * self.rate
             or escaped
-            or silero_done
             or len(self._cur_pcm) / 2 / self.rate >= self.max_utterance_s
         ):
             out.append(VADEvent("end", self._cur_pcm, self._t))
@@ -407,14 +457,17 @@ class SileroVAD:
         return out
 
 
-def make_vad(kind: str = "energy", rate: int = 16000):
+def make_vad(kind: str = "energy", rate: int = 16000, *, hangover_ms: int | None = None):
     """VAD for VoicePipeline: "energy" (RMS), "silero" (sherpa-onnx Silero)
     or "auto" (Silero when available, else energy). Unknown kinds and a
-    missing sherpa_onnx/model fall back to EnergyVAD."""
+    missing sherpa_onnx/model fall back to EnergyVAD. `hangover_ms` sets the
+    base auto-talk pause before finalizing."""
     k = (kind or "energy").strip().lower()
     if k in ("silero", "auto"):
         try:
-            return SileroVAD(rate=rate)
+            return SileroVAD(rate=rate, hangover_ms=hangover_ms)
         except Exception:
             pass
+    if hangover_ms:
+        return EnergyVAD(rate=rate, hangover_ms=int(hangover_ms))
     return EnergyVAD(rate=rate)

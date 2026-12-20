@@ -13,7 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 from airdrive.core.audio import sources, vad
-from airdrive.core.audio.voice import VoicePipeline
+from airdrive.core.audio.voice import (
+    VoicePipeline,
+    endpoint_hangover_ms,
+    transcript_looks_incomplete,
+)
 from airdrive.voice import VoiceController
 
 RATE = 16000
@@ -55,6 +59,25 @@ class FakeSTT:
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         self.calls.append((len(pcm), rate))
         return self.reply
+
+
+class FakeDecider:
+    name = "fake:decider"
+
+    def __init__(self, *, addressed: float = 0.9, complete: float = 0.9) -> None:
+        self.addressed = addressed
+        self.complete = complete
+        self.calls: list[str] = []
+
+    async def decide(self, questions, *, text: str = "", images=(), state=None):
+        from airdrive.core.decide.base import Answer
+
+        self.calls.append(text)
+        out = []
+        for q in questions:
+            p = self.addressed if q.name == "addressed_to_agent" else self.complete
+            out.append(Answer(name=q.name, kind=q.kind, probability=p))
+        return out
 
 
 def test_hold_vad_never_auto_ends_and_flushes_everything():
@@ -130,12 +153,118 @@ def test_pipeline_auto_mode_still_auto_ends_on_silence():
         partial_every_s=999.0,
         early=False,
         vad_kind="energy",
+        auto_silence_ms=500,
         manual=lambda: False,
         on_final=lambda text: finals.append(text),
     )
     asyncio.run(pipe.run(source()))
     assert len(stt.calls) == 1
     assert finals == ["hello"]
+
+
+def test_transcript_incomplete_heuristic_and_endpoint_tuning():
+    assert transcript_looks_incomplete("Now draw a.")
+    assert transcript_looks_incomplete("open the")
+    assert transcript_looks_incomplete("I want to")
+    assert not transcript_looks_incomplete("open chrome")
+    assert not transcript_looks_incomplete("Please point at Krita.")
+
+    opts = {"auto_ms": 2200, "quick_ms": 650, "thinking_ms": 4500}
+    assert endpoint_hangover_ms(None, "Now draw a.", **opts) == 4500
+    assert endpoint_hangover_ms(None, "open chrome", **opts) == 2200
+    assert endpoint_hangover_ms(0.1, "Now draw a.", **opts) == 4500
+    assert endpoint_hangover_ms(0.9, "Now draw a.", **opts) == 650
+    assert endpoint_hangover_ms(0.55, "Now draw", **opts) == 2200
+
+
+def test_auto_mode_waits_through_thinking_pause_and_merges_resumed_speech():
+    stt = FakeSTT("draw a smiley")
+    finals: list[str] = []
+
+    async def source():
+        yield _chunk(0.30), RATE
+        yield _silence(1.2), RATE
+        assert finals == [], "1.2 s thinking pause must not finalize at the old 0.5 s cutoff"
+        yield _chunk(0.30), RATE
+        yield _silence(0.40), RATE
+
+    pipe = VoicePipeline(
+        stt,
+        None,
+        partial_every_s=999.0,
+        early=False,
+        vad_kind="energy",
+        manual=lambda: False,
+        on_final=lambda text: finals.append(text),
+    )
+    asyncio.run(pipe.run(source()))
+    assert finals == ["draw a smiley"]
+    assert len(stt.calls) == 1
+    assert stt.calls[0][0] == 2 * int(RATE * 2.2)
+
+
+def test_resumed_softer_speech_is_not_mistaken_for_steady_noise():
+    v = vad.EnergyVAD(rate=RATE, hangover_ms=2200)
+    v.feed(_chunk(0.3, amp=12000))
+    events = v.feed(_silence(1.0))
+    assert all(e.kind != "end" for e in events)
+    soft = _chunk(1.0, amp=300)  # ~-41 dBFS: voiced, >10 dB under the first peak
+    events = []
+    for i in range(0, len(soft), 3200):
+        events += v.feed(soft[i : i + 3200])
+    assert all(e.kind != "end" for e in events)
+    assert v.utterance()
+
+
+def test_vad_dynamic_endpoint_tuning_extends_and_shortens_pause():
+    extended = vad.EnergyVAD(rate=RATE, hangover_ms=2200)
+    extended.feed(_chunk(0.2))
+    events = extended.feed(_silence(0.8))
+    assert all(e.kind != "end" for e in events)
+    extended.set_hangover_ms(4500)
+    events = extended.feed(_silence(2.5))  # 3.3 s total, under the extended 4.5 s
+    assert all(e.kind != "end" for e in events)
+    events = extended.feed(_silence(1.3))  # 4.6 s total -> end
+    assert [e.kind for e in events if e.kind == "end"] == ["end"]
+
+    quick = vad.EnergyVAD(rate=RATE, hangover_ms=2200)
+    quick.feed(_chunk(0.2))
+    events = quick.feed(_silence(0.3))
+    assert all(e.kind != "end" for e in events)
+    quick.set_hangover_ms(650)
+    events = quick.feed(_silence(0.4))  # 0.7 s total -> end
+    assert [e.kind for e in events if e.kind == "end"] == ["end"]
+
+
+def test_pipeline_incomplete_partial_extends_thinking_pause():
+    stt = FakeSTT("Now draw a")
+    decider = FakeDecider(addressed=0.9, complete=0.1)
+    finals: list[str] = []
+
+    async def source():
+        yield _chunk(0.3), RATE
+        # 2.8 s of silence is past the old base pause but under the extended
+        # thinking pause the partial's "unfinished" verdict selects.
+        for _ in range(28):
+            await asyncio.sleep(0.02)
+            yield _silence(0.1), RATE
+        assert finals == [], "incomplete partial should extend the pause to 4.5 s"
+        for _ in range(18):
+            await asyncio.sleep(0.02)
+            yield _silence(0.1), RATE
+
+    pipe = VoicePipeline(
+        stt,
+        decider,
+        partial_every_s=0.001,
+        early=False,
+        vad_kind="energy",
+        manual=lambda: False,
+        on_final=lambda text: finals.append(text),
+    )
+    asyncio.run(pipe.run(source()))
+    assert finals == ["Now draw a"]
+    assert any("Now draw a" in call for call in decider.calls)
 
 
 def test_pipeline_skips_stt_for_silence():

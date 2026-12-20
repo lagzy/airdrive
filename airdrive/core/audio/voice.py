@@ -6,6 +6,12 @@ audio so far every `partial_every_s`. As soon as a partial is judged
 addressed to the agent with p >= `act_threshold`, `on_intent(partial)` fires
 and the brain can start. The final transcript is delivered later through
 `on_final` so the brain can correct course.
+
+Auto-talk endpointing listens through thinking pauses: the base pause is
+`auto_silence_ms`; a partial transcript judged complete shortens it to
+`quick_silence_ms`, while a partial that still looks unfinished (or ends on
+an article/preposition) extends it to `thinking_silence_ms`. Speech resumed
+during the pause stays in the same utterance.
 """
 
 from __future__ import annotations
@@ -32,6 +38,45 @@ INTENT_COMPLETE = dq.Question(
         "assistant could start acting now without waiting for the rest?"
     ),
 )
+
+# Common function words / fillers that leave a spoken request unfinished when
+# they are the last word ("draw a", "go to", "open the", "and"). Used to keep
+# the listening window open through a thinking pause even before an LLM
+# completeness judgment arrives (or when no decider is configured).
+_INCOMPLETE_TAILS = frozenset({
+    "a", "an", "the", "and", "or", "but", "so", "then", "to", "of", "for",
+    "with", "from", "about", "into", "on", "in", "at", "by", "as", "like",
+    "um", "uh", "uhh", "hmm", "er", "erm", "maybe",
+})
+_WORD_RE = re.compile(r"[a-z0-9']+")
+
+
+def transcript_looks_incomplete(text: str) -> bool:
+    """Heuristic: does the transcript end on a word that expects more?"""
+    words = _WORD_RE.findall(str(text or "").casefold())
+    return bool(words) and words[-1] in _INCOMPLETE_TAILS
+
+
+def endpoint_hangover_ms(
+    complete_prob: float | None,
+    text: str,
+    *,
+    auto_ms: int,
+    quick_ms: int,
+    thinking_ms: int,
+) -> int:
+    """Pick the pause length for the current partial transcript.
+
+    A clearly complete request closes quickly; a clearly unfinished one gets
+    an extended thinking pause; unknown/in-between cases use the base pause.
+    """
+    if complete_prob is None:
+        return thinking_ms if transcript_looks_incomplete(text) else auto_ms
+    if complete_prob >= 0.6:
+        return quick_ms
+    if complete_prob < 0.5:
+        return thinking_ms
+    return auto_ms
 
 
 @dataclass
@@ -92,6 +137,12 @@ class VoicePipeline:
     # current segment while speaking, final when the segment ends). Missing
     # sherpa_onnx/model falls back to EnergyVAD.
     vad_kind: str = "energy"
+    # Auto-talk endpoints: normal pause before finalizing (thinking room),
+    # shorter pause when the partial already reads as a complete request, and
+    # longer pause when it reads as unfinished.
+    auto_silence_ms: int = 2200
+    quick_silence_ms: int = 650
+    thinking_silence_ms: int = 4500
     events: list[VoiceEvent] = field(default_factory=list)
     # Reasons of the final transcriptions that failed (stt_failure_reason).
     stt_failures: list[str] = field(default_factory=list)
@@ -113,23 +164,37 @@ class VoicePipeline:
     # explicit release sentinel (no silence auto-end).
     manual: Callable[[], bool] | None = None
 
-    async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
-        """P(addressed to agent). For partials, batch `intent_complete` in the
-        same call and return the smaller of the two probabilities, so we only
-        act early once the request itself is already clear."""
+    async def _addressed(self, text: str) -> tuple[float | None, float]:
+        """P(addressed to agent) for a final transcript."""
         if self.decider is None:
             return 1.0, 0.0
-        questions = [dq.addressed_to_agent()]
-        if partial:
-            questions.append(INTENT_COMPLETE)
         t0 = time.perf_counter()
         try:
             async with asyncio.timeout(5.0):
-                answers = await self.decider.decide(questions, text=text)
+                answers = await self.decider.decide([dq.addressed_to_agent()], text=text)
             probs = [a.probability for a in answers if a.probability is not None]
             return (min(probs) if probs else None), (time.perf_counter() - t0) * 1000
         except Exception:
             return None, (time.perf_counter() - t0) * 1000
+
+    async def _partial_verdict(self, text: str) -> tuple[float | None, float | None, float]:
+        """P(addressed) and P(intent_complete) for a partial transcript."""
+        if self.decider is None:
+            return 1.0, 1.0, 0.0
+        t0 = time.perf_counter()
+        try:
+            async with asyncio.timeout(5.0):
+                answers = await self.decider.decide(
+                    [dq.addressed_to_agent(), INTENT_COMPLETE], text=text
+                )
+            by_name = {a.name: a.probability for a in answers if a.probability is not None}
+            return (
+                by_name.get("addressed_to_agent"),
+                by_name.get("intent_complete"),
+                (time.perf_counter() - t0) * 1000,
+            )
+        except Exception:
+            return None, None, (time.perf_counter() - t0) * 1000
 
     async def _emit(self, cb, text: str) -> None:
         if cb is None:
@@ -191,14 +256,40 @@ class VoicePipeline:
             if text:
                 partial_seen += 1
                 await self._emit(self.on_partial, text)
-            if self._fired or len(text.split()) < self.min_words_for_intent:
+            if self._fired:
+                return
+            # Apply the cheap unfinished-phrase hint before any slow decider
+            # call so a phrase like "Now draw a..." keeps the window open
+            # immediately when its partial transcript arrives.
+            if (
+                text
+                and transcript_looks_incomplete(text)
+                and vad is not None
+                and not vad_manual
+                and pcm_seq == utterance_seq
+                and accept_partials
+            ):
+                vad.set_hangover_ms(self.thinking_silence_ms)
+            if len(text.split()) < self.min_words_for_intent:
                 return
             pending_stage = "judge"
             try:
-                p, dms = await self._addressed(text, partial=True)
+                p_addressed, p_complete, dms = await self._partial_verdict(text)
             finally:
                 if pcm_seq == utterance_seq and accept_partials:
                     pending_stage = ""
+            if accept_partials and pcm_seq == utterance_seq and vad is not None and not vad_manual:
+                vad.set_hangover_ms(
+                    endpoint_hangover_ms(
+                        p_complete,
+                        text,
+                        auto_ms=self.auto_silence_ms,
+                        quick_ms=self.quick_silence_ms,
+                        thinking_ms=self.thinking_silence_ms,
+                    )
+                )
+            probs = [x for x in (p_addressed, p_complete) if x is not None]
+            p = min(probs) if probs else None
             if (
                 accept_partials
                 and pcm_seq == utterance_seq
@@ -209,6 +300,8 @@ class VoicePipeline:
             ):
                 self._fired = True
                 pending_fired = True
+                if vad is not None and not vad_manual and pcm_seq == utterance_seq:
+                    vad.set_hangover_ms(self.quick_silence_ms)
                 self.events.append(VoiceEvent("intent", text, time.monotonic() - start, p, stt_ms, dms))
                 await self._emit(self.on_intent, text)
 
@@ -288,7 +381,11 @@ class VoicePipeline:
                         vad_manual = True
                     else:
                         kind = (self.vad_kind or "energy").strip().lower()
-                        vad = EnergyVAD(rate=rate) if kind == "energy" else make_vad(kind, rate)
+                        vad = (
+                            EnergyVAD(rate=rate, hangover_ms=self.auto_silence_ms)
+                            if kind == "energy"
+                            else make_vad(kind, rate, hangover_ms=self.auto_silence_ms)
+                        )
                         vad_manual = False
                 # Copy the utterance so far only when we can submit it.
                 partial_due = (
