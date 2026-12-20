@@ -20,8 +20,8 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from .early import EarlyTranscriber
 from .stt import STT
-from .utterance import clean_transcript
-from .vad import EnergyVAD, make_vad
+from .utterance import clean_transcript, heard_speech
+from .vad import EnergyVAD, HoldVAD, make_vad
 
 INTENT_COMPLETE = dq.Question(
     name="intent_complete",
@@ -109,6 +109,9 @@ class VoicePipeline:
     # local models (their partials are fast and a cancelled partial must
     # never surface).
     late_partials: bool = False
+    # Push-to-talk: True while the current hold should record until the
+    # explicit release sentinel (no silence auto-end).
+    manual: Callable[[], bool] | None = None
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -137,7 +140,8 @@ class VoicePipeline:
 
     async def run(self, chunks: AsyncIterator[tuple[bytes, int]]) -> list[VoiceEvent]:
         start = time.monotonic()
-        vad: EnergyVAD | None = None
+        vad: EnergyVAD | HoldVAD | None = None
+        vad_manual = False
         last_partial = 0.0
         self.had_final_decision_failure = False
         self._fired = False
@@ -270,10 +274,22 @@ class VoicePipeline:
                     if vad is not None:
                         for ev in vad.flush():
                             await finish_utterance(ev.pcm, rate, utterance_seq)
+                        if vad_manual:
+                            vad = None
                     continue
+                manual_now = bool(self.manual and self.manual())
+                if vad is not None and vad_manual != manual_now:
+                    for ev in vad.flush():
+                        await finish_utterance(ev.pcm, rate, utterance_seq)
+                    vad = None
                 if vad is None:
-                    kind = (self.vad_kind or "energy").strip().lower()
-                    vad = EnergyVAD(rate=rate) if kind == "energy" else make_vad(kind, rate)
+                    if manual_now:
+                        vad = HoldVAD(rate=rate)
+                        vad_manual = True
+                    else:
+                        kind = (self.vad_kind or "energy").strip().lower()
+                        vad = EnergyVAD(rate=rate) if kind == "energy" else make_vad(kind, rate)
+                        vad_manual = False
                 # Copy the utterance so far only when we can submit it.
                 partial_due = (
                     accept_partials
@@ -333,6 +349,8 @@ class VoicePipeline:
                 early.cancel()
 
     async def _final(self, pcm: bytes, rate: int, start: float, early: EarlyTranscriber | None = None) -> None:
+        if not pcm or not heard_speech(pcm, rate):
+            return
         t0 = time.perf_counter()
         try:
             text = await early.take() if early is not None else None

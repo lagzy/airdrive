@@ -150,6 +150,56 @@ class EnergyVAD:
         return out
 
 
+class HoldVAD:
+    """Manual push-to-talk recorder: opens on the first delivered chunk,
+    never auto-ends on silence, and returns everything on flush (release).
+
+    Chunks reaching the pipeline in hold mode are already gated by the
+    push-to-talk key; the utterance ends only on the explicit flush sentinel.
+    """
+
+    def __init__(self, rate: int = 16000):
+        self.rate = int(rate) or 16000
+        self.noise_db = -60.0
+        self._active = False
+        self._buf = bytearray()
+        self._total = 0
+
+    @property
+    def _t(self) -> float:
+        return self._total / self.rate
+
+    def feed(self, pcm: bytes, *, emit_speech: bool = True) -> list[VADEvent]:
+        if not pcm:
+            return []
+        n = len(pcm) // 2
+        if not n:
+            return []
+        self._total += n
+        out: list[VADEvent] = []
+        if not self._active:
+            self._active = True
+            self._buf = bytearray(pcm)
+            out.append(VADEvent("start", t=self._t))
+        else:
+            self._buf.extend(pcm)
+        if emit_speech:
+            out.append(VADEvent("speech", bytes(self._buf), self._t))
+        return out
+
+    def utterance(self) -> bytes:
+        return bytes(self._buf) if self._active else b""
+
+    def flush(self) -> list[VADEvent]:
+        out: list[VADEvent] = []
+        if self._active and self._buf:
+            out.append(VADEvent("end", bytes(self._buf), self._t))
+        self._active = False
+        self._buf = bytearray()
+        self._total = 0
+        return out
+
+
 def silero_model_path() -> str | None:
     """Path to the sherpa-onnx Silero VAD model (silero_vad.onnx), or None."""
     import os

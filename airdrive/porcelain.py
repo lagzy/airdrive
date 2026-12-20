@@ -1421,6 +1421,10 @@ class SettingsDialog(QDialog):
         )
         root.addWidget(self.talk_combo)
 
+        root.addWidget(self._caption("MICROPHONE"))
+        self.mic_combo = PorcelainCombo(_input_device_choices(), self)
+        root.addWidget(self.mic_combo)
+
         root.addWidget(self._caption("CONFIRMATIONS"))
         self.confirm_combo = PorcelainCombo(
             [
@@ -1431,7 +1435,7 @@ class SettingsDialog(QDialog):
         )
         root.addWidget(self.confirm_combo)
 
-        root.addWidget(self._caption("SPEECH-TO-TEXT MODEL (LOCAL)"))
+        root.addWidget(self._caption("SPEECH-TO-TEXT MODEL"))
         self.stt_combo = PorcelainCombo(
             [
                 ("Cohere Transcribe 2.0 · full 2B, most accurate", "cohere"),
@@ -1546,6 +1550,7 @@ class SettingsDialog(QDialog):
             "action_speed": self.speed_combo.value() or "balanced",
             "voice_mode": self.voice_combo.value() or "voice",
             "talk_mode": self.talk_combo.value() or "auto",
+            "mic_device": self.mic_combo.value() or "auto",
             "confirm_mode": self.confirm_combo.value() or "yolo",
             "stt_model": self.stt_combo.value() or "cohere",
             "planner_model": self.model_combo.value() or DEFAULT_PLANNER_MODEL,
@@ -1562,6 +1567,11 @@ class SettingsDialog(QDialog):
             self.voice_combo.set_value(_norm_voice_mode(s.get("voice_mode")))
         if "talk_mode" in s:
             self.talk_combo.set_value(_norm_talk_mode(s.get("talk_mode")))
+        if "mic_device" in s:
+            value = str(s.get("mic_device") or "auto").strip() or "auto"
+            if self.mic_combo.findData(value) < 0:
+                self.mic_combo.addItem(f"{value} (not connected)", value)
+            self.mic_combo.set_value(value)
         if "confirm_mode" in s:
             self.confirm_combo.set_value(_norm_confirm_mode(s.get("confirm_mode")))
         if "stt_model" in s:
@@ -1716,6 +1726,23 @@ def _norm_stt_model(value: Any) -> str:
     if v in ("mimo", "mimo-v2.6-flash", "mimo v2.6 flash", "mimo v2.6"):
         return "mimo"
     return "cohere"
+
+
+def _input_device_choices() -> list[tuple[str, str]]:
+    """Microphone picker entries; values are "auto" or a device name."""
+    choices = [("Auto — skip a silent input device", "auto")]
+    try:
+        from .core.audio.sources import list_input_devices
+
+        devices = list_input_devices()
+    except Exception:
+        return choices
+    for dev in devices[:12]:
+        label = f"{dev.name} · {dev.hostapi}" if dev.hostapi else dev.name
+        if len(label) > 58:
+            label = label[:55] + "…"
+        choices.append((label, dev.name))
+    return choices
 
 
 # ---------------------------------------------------------------------------
@@ -2615,6 +2642,7 @@ class AirDriveUi(QObject):
             "action_speed": "balanced",
             "voice_mode": "voice",
             "talk_mode": "auto",
+            "mic_device": "auto",
             "confirm_mode": "yolo",
             "stt_model": "cohere",
             "planner_model": DEFAULT_PLANNER_MODEL,
@@ -2753,6 +2781,8 @@ class AirDriveUi(QObject):
             self._settings["voice_mode"] = _norm_voice_mode(s.get("voice_mode"))
         if "talk_mode" in s:
             self._settings["talk_mode"] = _norm_talk_mode(s.get("talk_mode"))
+        if "mic_device" in s:
+            self._settings["mic_device"] = str(s.get("mic_device") or "auto").strip() or "auto"
         if "confirm_mode" in s:
             self._settings["confirm_mode"] = _norm_confirm_mode(s.get("confirm_mode"))
         if "stt_model" in s:

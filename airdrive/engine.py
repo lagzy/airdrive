@@ -448,6 +448,7 @@ class AirDriveEngine:
         action_speed: str = "balanced",
         voice_mode: str = "voice",
         talk_mode: str = "auto",
+        mic_device: str = "auto",
         muted: bool = False,
         voice_file: str | None = None,
         initial_text: str | None = None,
@@ -465,6 +466,7 @@ class AirDriveEngine:
         self.voice_mode = voice_mode if voice_mode in ("voice", "typing") else "voice"
         self.talk_mode = talk_mode if talk_mode in ("auto", "ptt") else "auto"
         self._ptt_held = False
+        self.mic_device = str(mic_device or "auto").strip() or "auto"
         self.muted_user = bool(muted)
         self.stt_model = stt_model if stt_model in STT_MODELS else "cohere"
         self._pending_stt_model: str | None = None
@@ -595,6 +597,45 @@ class AirDriveEngine:
         if mode in ("auto", "ptt"):
             self.talk_mode = mode
             self._call(self._apply_talk_mode)
+
+    def set_mic_device(self, device: str) -> None:
+        value = str(device or "auto").strip() or "auto"
+        self._call(self._set_mic_device_on_loop, value)
+
+    def _set_mic_device_on_loop(self, device: str) -> None:
+        if device == self.mic_device:
+            return
+        self.mic_device = device
+        if self.voice_file or self._shutdown_requested:
+            return
+        try:
+            asyncio.create_task(self._restart_voice_only())
+        except RuntimeError:
+            pass
+
+    async def _restart_voice_only(self) -> None:
+        """Reopen the microphone after a Settings device change (STT stays loaded)."""
+        old = self._voice_task
+        if self._voice is not None:
+            try:
+                self._voice.set_stop()
+            except Exception:
+                pass
+        if old is not None:
+            old.cancel()
+            try:
+                await asyncio.gather(old, return_exceptions=True)
+            except Exception:
+                pass
+        self._voice = None
+        self._voice_task = None
+        self._voice_processing_on = False
+        if self._shutdown_requested:
+            return
+        self._start_voice()
+        self._log(f"voice mic setting: {self.mic_device}")
+        if not self._task_active:
+            self._idle_state()
 
     def ptt_down(self) -> None:
         """Push-to-talk key pressed (hold to speak)."""
@@ -881,6 +922,9 @@ class AirDriveEngine:
             on_partial=self._voice_partial,
             on_processing=self._voice_processing,
             on_error=self._voice_error,
+            on_log=self._log,
+            mic_device=self.mic_device,
+            manual=lambda: self.talk_mode == "ptt",
             wav_path=wav_path or self.voice_file,
         )
         self._apply_mute()

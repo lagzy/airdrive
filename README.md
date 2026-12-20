@@ -267,7 +267,7 @@ A transparent, click-through overlay draws highlights, numbered targets, arrows,
 
 ### Local speech-to-text, on loopback
 
-Voice runs through a local loopback service on `127.0.0.1:8178`. Continuous audio is processed by VAD and streamed into partial and final transcripts; subtitles appear as a pill under the orb. Auto-talk listens hands-free; Push-to-talk waits for `Ctrl + Alt + Space`. Muted audio is discarded before VAD, so muted speech is never transcribed. Choosing a different speech model in Settings restarts the loopback service and queues the switch behind any active task.
+Voice runs through a local loopback service on `127.0.0.1:8178`. Continuous audio is processed by VAD and streamed into partial and final transcripts; subtitles appear as a pill under the orb. Auto-talk listens hands-free; Push-to-talk records continuously while `Ctrl + Alt + Space` is held and transcribes on release, even across pauses. Muted audio is discarded before VAD, so muted speech is never transcribed. Microphone **Auto** probes the default input and skips endpoints that return digital silence (common with Bluetooth headset mics), falling back to a working microphone; Settings → Microphone lets you pin a specific device. Silent recordings are dropped locally and never sent to MiMo. Choosing a different speech model in Settings restarts the loopback service and queues the switch behind any active task.
 
 ### Zero-AI fast path and saved workflows
 
@@ -382,6 +382,7 @@ Pi switches model and thinking level per task; the planner connects through an O
 | Log says *Pi harness unavailable; using built-in planner* | Node missing, `airdrive/pi_runtime/node_modules` missing, or `AIRDRIVE_DISABLE_PI=1` set | Install Node.js 22.19+ and re-run the installer; the built-in planner still works as a fallback. |
 | `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for an X11 `XGrabKey` error and confirm you are in an Xorg session. |
 | Model switch seems ignored mid-task | Speech service restarts are queued | It applies after the current task finishes; Cohere takes longer to reload. |
+| MiMo returns stray text or no transcript; PTT never finishes while held | Dead microphone endpoint delivering digital silence, or a stale build with silence auto-end | Settings → Microphone should be **Auto** (or pick a working input). AirDrive logs `voice mic: #…` to `~/.airdrive/airdrive.log`; PTT now holds until key release and silent audio is skipped before any cloud STT call. |
 | Agent refuses a click or says it could not locate a control | Duplicate or changed screen targets fail closed by design | Use `show numbers` and `click N`, or restate the exact visible label. |
 | Keyboard action skipped with a focus warning | AirDrive's own panel had focus | Click the target app first, then retry. |
 | Wrong clicks after a dialog moved | Control IDs expire when the screen changes | Let AirDrive observe/find the control again, or start a fresh request. |

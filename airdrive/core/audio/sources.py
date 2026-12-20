@@ -7,6 +7,7 @@ import array
 import asyncio
 import os
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -95,19 +96,224 @@ async def wav_chunks(
         yield pcm[i : i + step], rate
 
 
-async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterator[tuple[bytes, int]]:
-    """Live microphone via sounddevice (pip install 'airdrive[voice]')."""
+@dataclass(frozen=True)
+class InputDevice:
+    index: int
+    name: str
+    hostapi: str
+    max_channels: int
+    default_rate: int
+
+
+def _sounddevice():
     try:
         import sounddevice as sd
     except ImportError as exc:  # pragma: no cover - optional
         raise RuntimeError("live mic needs the voice extra: pip install 'airdrive[voice]'") from exc
+    return sd
+
+
+def _clean_device_name(name: object) -> str:
+    return " ".join(str(name or "").split())
+
+
+_VIRTUAL_INPUT_HINTS = (
+    "sound mapper",
+    "primary sound",
+    "переназначение",
+    "первичный драйвер",
+)
+
+
+def list_input_devices() -> list[InputDevice]:
+    """Input devices for the settings picker (virtual mappers skipped)."""
+    sd = _sounddevice()
+    try:
+        hostapis = list(sd.query_hostapis())
+    except Exception:
+        hostapis = []
+    try:
+        devices = list(sd.query_devices())
+    except Exception:
+        return []
+    out: list[InputDevice] = []
+    seen: set[str] = set()
+    for idx, info in enumerate(devices):
+        try:
+            channels = int(info.get("max_input_channels") or 0)
+        except Exception:
+            continue
+        if channels <= 0:
+            continue
+        name = _clean_device_name(info.get("name"))
+        if not name:
+            continue
+        low = name.casefold()
+        if any(tag in low for tag in _VIRTUAL_INPUT_HINTS):
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        host = ""
+        try:
+            host = _clean_device_name(hostapis[int(info.get("hostapi", 0))].get("name"))
+        except Exception:
+            pass
+        try:
+            default_rate = int(round(float(info.get("default_samplerate") or 0)))
+        except Exception:
+            default_rate = 0
+        out.append(InputDevice(idx, name, host, channels, default_rate))
+    return out
+
+
+def _probe_input_alive(sd, index: int, samplerate: int = 16000, seconds: float = 0.35) -> bool:
+    """True when a short recording contains real signal, not digital silence."""
+    try:
+        sd.check_input_settings(device=index, samplerate=samplerate, channels=1, dtype="int16")
+        frames = max(1, int(samplerate * seconds))
+        data = sd.rec(frames, samplerate=samplerate, channels=1, dtype="int16", device=index)
+        sd.wait()
+        arr = data.reshape(-1).astype("float32")
+        if arr.size == 0:
+            return False
+        rms = float(((arr * arr).mean()) ** 0.5)
+        return rms >= 1.5
+    except Exception:
+        return False
+
+
+def pick_input_device(preference: object = None) -> int | None:
+    """Resolve an explicit mic preference or auto-pick a working input.
+
+    Preference can be "auto", a device index, or a device name. Auto keeps
+    the OS default input only if it is delivering real signal; otherwise it
+    falls back to the first other input that passes a short probe. Falls back
+    to the OS default if no candidate passes.
+    """
+    sd = _sounddevice()
+    pref = str(
+        preference if preference is not None else os.environ.get("AIRDRIVE_MIC_DEVICE", "")
+    ).strip()
+    devices = list_input_devices()
+
+    if pref and pref.casefold() != "auto":
+        chosen: int | None = None
+        if pref.lstrip("-").isdigit():
+            idx = int(pref)
+            try:
+                info = sd.query_devices(idx)
+                if int(info.get("max_input_channels") or 0) > 0:
+                    chosen = idx
+            except Exception:
+                chosen = None
+        else:
+            want = _clean_device_name(pref).casefold()
+            for dev in devices:
+                if dev.name.casefold() == want or want in dev.name.casefold():
+                    chosen = dev.index
+                    break
+        if chosen is not None:
+            return chosen
+
+    default_idx: int | None = None
+    try:
+        raw = sd.default.device
+        if isinstance(raw, (tuple, list)) and raw:
+            if raw[0] is not None and int(raw[0]) >= 0:
+                default_idx = int(raw[0])
+        elif isinstance(raw, int) and raw >= 0:
+            default_idx = int(raw)
+    except Exception:
+        default_idx = None
+
+    if default_idx is not None and any(dev.index == default_idx for dev in devices):
+        if _probe_input_alive(sd, default_idx):
+            return default_idx
+
+    for dev in devices:
+        if dev.index == default_idx:
+            continue
+        if _probe_input_alive(sd, dev.index):
+            return dev.index
+
+    if default_idx is not None:
+        return default_idx
+    return devices[0].index if devices else None
+
+
+def input_device_label(index: int | None) -> str:
+    if index is None:
+        return "default input"
+    try:
+        sd = _sounddevice()
+        info = sd.query_devices(int(index))
+        name = _clean_device_name(info.get("name")) or f"device #{index}"
+        return f"#{int(index)} {name}"
+    except Exception:
+        return f"device #{int(index)}"
+
+
+async def mic_chunks(
+    rate: int = 16000,
+    chunk_ms: int = CHUNK_MS,
+    device: object = None,
+) -> AsyncIterator[tuple[bytes, int]]:
+    """Live microphone via sounddevice, auto-selecting a non-silent input."""
+    sd = _sounddevice()
+    if device is None:
+        chosen = await asyncio.to_thread(pick_input_device, None)
+    else:
+        try:
+            chosen = int(device)
+        except (TypeError, ValueError):
+            chosen = await asyncio.to_thread(pick_input_device, device)
+    try:
+        sd.stop()
+    except Exception:
+        pass
+
+    actual_rate = int(rate)
+    try:
+        sd.check_input_settings(device=chosen, samplerate=actual_rate, channels=1, dtype="int16")
+    except Exception:
+        try:
+            info = sd.query_devices(chosen) if chosen is not None else sd.query_devices(kind="input")
+            fallback_rate = int(round(float(info.get("default_samplerate") or 0)))
+            if fallback_rate <= 0:
+                raise RuntimeError("no supported sample rate")
+            sd.check_input_settings(device=chosen, samplerate=fallback_rate, channels=1, dtype="int16")
+            actual_rate = fallback_rate
+        except Exception as exc:
+            raise RuntimeError(
+                f"microphone unavailable ({input_device_label(chosen)}): {exc}"
+            ) from exc
+
     loop = asyncio.get_running_loop()
     q: asyncio.Queue[bytes] = asyncio.Queue()
 
     def cb(indata, frames, t, status):  # pragma: no cover - needs hardware
         loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
 
-    blocksize = rate * chunk_ms // 1000
-    with sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=blocksize, callback=cb):
+    blocksize = max(1, int(actual_rate * chunk_ms / 1000))
+    kwargs = dict(
+        samplerate=actual_rate,
+        channels=1,
+        dtype="int16",
+        blocksize=blocksize,
+        callback=cb,
+    )
+    if chosen is not None:
+        kwargs["device"] = chosen
+    try:
+        stream = sd.RawInputStream(**kwargs)
+    except Exception as exc:
+        raise RuntimeError(
+            f"microphone opening failed ({input_device_label(chosen)}): {exc}"
+        ) from exc
+    with stream:
         while True:
-            yield await q.get(), rate
+            raw = await q.get()
+            if actual_rate != int(rate) and raw:
+                raw = resample(raw, actual_rate, int(rate))
+            yield raw, int(rate)

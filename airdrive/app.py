@@ -32,6 +32,7 @@ DEFAULTS = {
     "action_speed": "fast",
     "voice_mode": "voice",
     "talk_mode": "auto",
+    "mic_device": "auto",
     "confirm_mode": "yolo",
     "muted": False,
     "mode": "drive",
@@ -69,6 +70,8 @@ def load_settings() -> dict:
         data["voice_mode"] = "voice"
     if data.get("talk_mode") not in ("auto", "ptt"):
         data["talk_mode"] = "auto"
+    if not isinstance(data.get("mic_device"), str) or not data["mic_device"].strip():
+        data["mic_device"] = "auto"
     if data.get("confirm_mode") not in ("yolo", "risky"):
         data["confirm_mode"] = "yolo"
     if data.get("mode") not in ("drive", "dry-run", "guide"):
@@ -228,6 +231,7 @@ def main(argv=None) -> int:
             "action_speed": settings["action_speed"],
             "voice_mode": settings["voice_mode"],
             "talk_mode": settings["talk_mode"],
+            "mic_device": settings["mic_device"],
             "confirm_mode": settings["confirm_mode"],
             "stt_model": settings["stt_model"],
             "planner_model": settings["planner_model"],
@@ -256,6 +260,7 @@ def main(argv=None) -> int:
         action_speed=settings["action_speed"],
         voice_mode=settings["voice_mode"],
         talk_mode=settings["talk_mode"],
+        mic_device=settings["mic_device"],
         muted=bool(settings["muted"]),
         voice_file=args.voice_file,
         initial_text=args.text,
@@ -274,6 +279,7 @@ def main(argv=None) -> int:
     bridge.confirm_request.connect(lambda cmd, reason, timeout: _safe(ui.show_confirm, cmd, reason, timeout))
     bridge.confirm_closed.connect(lambda: _safe(ui.close_confirm))
     bridge.error.connect(lambda msg: _safe(ui.show_error, msg))
+    bridge.log.connect(lambda msg: log_error(f"engine: {msg}"))
     # Agent replies (say/done summaries) read as "AirDrive: …" in the panel;
     # answer cards live on the overlay, not as a transcript prefix.
     bridge.say_text.connect(lambda text: _safe(ui.set_transcript, "final", text))
@@ -346,6 +352,13 @@ def main(argv=None) -> int:
         if data.get("voice_mode") in ("voice", "typing"):
             on_voice_mode(data["voice_mode"])
             ui.set_voice_mode(data["voice_mode"])
+        if "mic_device" in data:
+            new_mic = str(data.get("mic_device") or "auto").strip() or "auto"
+            if new_mic != settings.get("mic_device", "auto"):
+                settings["mic_device"] = new_mic
+                engine.set_mic_device(new_mic)
+            else:
+                settings["mic_device"] = new_mic
         if data.get("talk_mode") in ("auto", "ptt"):
             new_talk = data["talk_mode"]
             if new_talk != settings["talk_mode"]:

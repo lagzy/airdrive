@@ -13,7 +13,12 @@ import time
 from typing import AsyncIterator, Callable
 
 from airdrive.core.audio.early import early_enabled
-from airdrive.core.audio.sources import mic_chunks, wav_chunks
+from airdrive.core.audio.sources import (
+    input_device_label,
+    mic_chunks,
+    pick_input_device,
+    wav_chunks,
+)
 from airdrive.core.audio.stt import make_stt
 from airdrive.core.audio.vad import rms_dbfs
 from airdrive.core.audio.voice import VoicePipeline
@@ -43,6 +48,9 @@ class VoiceController:
         on_processing=None,
         on_error=None,
         on_level=None,
+        on_log=None,
+        mic_device=None,
+        manual=None,
         wav_path=None,
         stt=None,
     ):
@@ -54,8 +62,13 @@ class VoiceController:
         self.on_processing = on_processing
         self.on_error = on_error
         self.on_level = on_level
+        self.on_log = on_log
+        self.mic_device = str(mic_device or "auto")
+        self.manual = manual
         self.wav_path = wav_path
         self._stt = stt
+        self._mic_resolved = False
+        self._mic_index: int | None = None
         self.stop_event = asyncio.Event()
         self._stop_flag = threading.Event()
         self._muted = threading.Event()
@@ -182,6 +195,7 @@ class VoiceController:
             stt,
             self.decider,
             partial_every_s=getattr(self.cfg, "partial_every_s", 1.0),
+            manual=self.manual,
             min_words_for_intent=2,
             # Act on partials only after a second partial: one short first
             # partial can mishear a command ("Open the front." vs "open
@@ -206,7 +220,12 @@ class VoiceController:
         if self.wav_path:
             source = self._source(wav_chunks(str(self.wav_path), realtime=True))
         else:
-            source = self._source(mic_chunks())
+            if not self._mic_resolved:
+                self._mic_index = await asyncio.to_thread(pick_input_device, self.mic_device)
+                self._mic_resolved = True
+                if self.on_log is not None:
+                    await self._emit(self.on_log, f"voice mic: {input_device_label(self._mic_index)}")
+            source = self._source(mic_chunks(device=self._mic_index))
         await pipeline.run(source)
 
     async def run(self) -> None:
@@ -241,6 +260,7 @@ class VoiceController:
                 raise
             except Exception as exc:
                 await self._error(f"mic: {exc}")
+                self._mic_resolved = False
             if self._stopping():
                 return
             try:

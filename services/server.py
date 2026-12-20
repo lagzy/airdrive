@@ -205,6 +205,31 @@ class STTEngine:
         if not key:
             raise RuntimeError("mimo STT needs OPENCODE_GO_API_KEY")
         base = (os.environ.get("AIRDRIVE_MIMO_BASE_URL") or GO_BASE).rstrip("/")
+        # Same cleanup and silence gate as local recognizers: silent audio
+        # (e.g. a dead Bluetooth mic endpoint) must not be sent to the cloud,
+        # where audio models hallucinate random text from pure silence.
+        try:
+            import wave
+
+            import numpy as np
+
+            samples = self._wav_to_16k(wav_bytes)
+            x, info = self._preprocess(samples)
+            self.last_stats = info
+            if x is None:
+                return "", 0.0
+            pcm16 = (np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            out_wav = io.BytesIO()
+            with wave.open(out_wav, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(pcm16)
+            wav_bytes = out_wav.getvalue()
+        except Exception as exc:
+            self.last_stats = {"dur": 0.0, "rms": 0.0, "gain": 0.0, "trim": 0.0}
+            log(f"STT mimo audio prep failed: {type(exc).__name__}: {exc}")
+            return "", 0.0
         data_url = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
         payload = {
             "model": self.model_name or "mimo-v2.6-flash",
@@ -255,8 +280,6 @@ class STTEngine:
                     delta = (choices[0].get("delta") or {}).get("content") or ""
                     if delta:
                         parts.append(delta)
-        self.last_stats = {"dur": round(max(0.0, (len(wav_bytes) - 44) / 32000.0), 2),
-                           "rms": 0.0, "gain": 0.0, "trim": 0.0}
         return "".join(parts).strip(), time.perf_counter() - t0
 
     @staticmethod
