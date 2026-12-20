@@ -3,7 +3,7 @@
 Pure painting and layout in logical widget pixels: no window handling here.
 The overlay owns state, command parsing, timers and hover; this module turns
 drawings, ink, cards, the pointer target and the say bubble into pixels in the
-dark-glass look shared with the rest of the app.
+Porcelain Light look shared with the rest of the app.
 """
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -125,6 +124,40 @@ def readable_tint(color: QColor, factor: float = 0.2) -> QColor:
         c = c.darker(165)
     c.setAlpha(color.alpha())
     return c
+
+
+# ---- Porcelain Light palette (matches porcelain.ControlCapsule) ----
+PORCELAIN_SURFACE = "#ffffff"
+PORCELAIN_INK = "#1b1c20"
+PORCELAIN_INK_SOFT = "#4e5058"
+PORCELAIN_MUTED = "#6a6c74"
+PORCELAIN_CORAL = "#ff6a3d"
+PORCELAIN_MINT = "#2eb187"
+PORCELAIN_AMBER = "#d98a1f"
+PORCELAIN_RED = "#c4433a"
+PORCELAIN_CYAN = "#3aa9c9"
+PORCELAIN_BORDER = QColor(27, 28, 32, 26)
+PORCELAIN_SHADOW_RGB = (58, 38, 26)
+
+
+def porcelain_accent(color: QColor) -> QColor:
+    """Map a drawing colour onto the readable Porcelain accent palette."""
+    src = QColor(color)
+    src.setAlpha(255)
+    h, s, _v, _ = src.getHsvF()
+    if h < 0.0 or s < 0.18:
+        return QColor(PORCELAIN_INK if luminance(src) < 0.35 else PORCELAIN_INK_SOFT)
+    if h >= 0.94 or h < 0.025:
+        return QColor(PORCELAIN_RED)
+    if h < 0.095:
+        return QColor(PORCELAIN_CORAL)
+    if h < 0.23:
+        return QColor(PORCELAIN_AMBER)
+    if h < 0.46:
+        return QColor(PORCELAIN_MINT)
+    if h < 0.72:
+        return QColor(PORCELAIN_CYAN)
+    return QColor(PORCELAIN_CORAL)
 
 
 # ---- fonts ----
@@ -423,12 +456,30 @@ def pill_metrics(text: str, icon: str | None = None) -> tuple[float, float, floa
     return w, h, text_x
 
 
+_TEXT_PILL_PAD_L = 13.0
+_TEXT_PILL_DOT_D = 7.0
+_TEXT_PILL_GAP = 8.0
+_TEXT_PILL_PAD_R = 14.0
+
+
+def _text_pill_metrics(text: str) -> tuple[float, float, float, float]:
+    """(width, height, text x offset, dot centre x) for the `text` capsule."""
+    fm = QFontMetricsF(ui_font(11, QFont.Weight.DemiBold))
+    tw = max(1.0, fm.horizontalAdvance(text))
+    th = fm.height()
+    dot_x = _TEXT_PILL_PAD_L + _TEXT_PILL_DOT_D / 2.0
+    text_x = _TEXT_PILL_PAD_L + _TEXT_PILL_DOT_D + _TEXT_PILL_GAP
+    w = text_x + tw + _TEXT_PILL_PAD_R
+    h = max(30.0, math.ceil(th) + 10.0)
+    return w, h, text_x, dot_x
+
+
 def paint_icon(p: QPainter, name: str, center: QPointF, size: float, color: QColor) -> None:
     """A small vector stand-in for an SF Symbol name (labels, cards, steps)."""
     key = (name or "").lower()
     c = QColor(color)
     if luminance(c) < 0.12:
-        c = QColor(theme.INK)
+        c = QColor(PORCELAIN_INK)
     s = size / 2.0
     cx, cy = center.x(), center.y()
     p.save()
@@ -459,7 +510,7 @@ def paint_icon(p: QPainter, name: str, center: QPointF, size: float, color: QCol
         tri.lineTo(-s * 0.95, s * 0.78)
         tri.closeSubpath()
         p.drawPath(tri)
-        ink = QColor(theme.CARD_BG)
+        ink = QColor(PORCELAIN_SURFACE)
         p.setPen(_pen(ink, max(1.4, size * 0.13)))
         p.drawLine(QPointF(0, -s * 0.36), QPointF(0, s * 0.22))
         p.setPen(Qt.PenStyle.NoPen)
@@ -505,18 +556,48 @@ def paint_icon(p: QPainter, name: str, center: QPointF, size: float, color: QCol
     p.restore()
 
 
-def _soft_shadow_round(p: QPainter, rect: QRectF, radius: float, spread: float = 14.0, dy: float = 4.0,
-                       strength: float = 1.0) -> None:
-    """Layered shadows for a rounded rect (cheap, smooth enough at 30 Hz)."""
-    layers = 8
-    for i in range(layers):
-        t = i / float(layers - 1)          # 0 = far, thin; 1 = near, denser
-        grow = spread * (1.0 - t) ** 1.35
-        a = (0.024 + 0.034 * t) * strength
+def _porcelain_shadow(p: QPainter, rect: QRectF, radius: float, spread: float = 1.0,
+                      dy: float = 2.0, strength: float = 1.0) -> None:
+    """The Control Capsule shadow: four low-alpha warm layers, offset down."""
+    p.save()
+    p.setPen(Qt.PenStyle.NoPen)
+    for i in range(4, 0, -1):
+        alpha = int(clamp(round((3 + (4 - i) * 2) * strength), 0, 255))
+        p.setBrush(QColor(*PORCELAIN_SHADOW_RGB, alpha))
+        grow = i * 0.55 * spread
         r = rect.adjusted(-grow, -grow + dy, grow, grow + dy)
-        path = QPainterPath()
-        path.addRoundedRect(r, radius + grow, radius + grow)
-        p.fillPath(path, QColor(0, 0, 0, int(clamp(255 * a, 0, 255))))
+        p.drawRoundedRect(r, radius + i * 0.3 * spread, radius + i * 0.3 * spread)
+    p.restore()
+
+
+def _porcelain_shadow_path(p: QPainter, path: QPainterPath, spread: float = 1.0,
+                           dy: float = 2.0, strength: float = 1.0) -> None:
+    """Warm four-layer shadow for a non-rectangular porcelain surface."""
+    p.save()
+    p.translate(0.0, dy)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    for i in range(4, 0, -1):
+        alpha = int(clamp(round((3 + (4 - i) * 2) * strength), 0, 255))
+        p.setPen(_pen(QColor(*PORCELAIN_SHADOW_RGB, alpha), i * 1.1 * spread))
+        p.drawPath(path)
+    p.restore()
+
+
+def _porcelain_round_rect(p: QPainter, rect: QRectF, radius: float, *, shadow: bool = True,
+                          shadow_spread: float = 1.0, shadow_dy: float = 2.0,
+                          shadow_strength: float = 1.0, fill: str | QColor = PORCELAIN_SURFACE) -> QPainterPath:
+    """Capsule-style white surface: warm shadow, pure white fill, 1px hairline."""
+    if shadow:
+        _porcelain_shadow(p, rect, radius, spread=shadow_spread, dy=shadow_dy, strength=shadow_strength)
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    p.fillPath(path, QColor(fill))
+    p.save()
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(PORCELAIN_BORDER, 1.0))
+    p.drawPath(path)
+    p.restore()
+    return path
 
 
 def _draw_pill(p: QPainter, rect: QRectF, text: str, icon: str | None, color: QColor,
@@ -529,31 +610,23 @@ def _draw_pill(p: QPainter, rect: QRectF, text: str, icon: str | None, color: QC
         p.setOpacity(base * alpha)
     r = rect
     radius = r.height() / 2.0
-    _soft_shadow_round(p, r, radius, spread=6.0, dy=1.8, strength=0.42)
-    path = QPainterPath()
-    path.addRoundedRect(r, radius, radius)
-    p.fillPath(path, QColor("#fffdfa"))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(27, 28, 32, 28), 1.1))
-    p.drawPath(path)
+    _porcelain_round_rect(p, r, radius, shadow_spread=1.0, shadow_dy=2.0)
 
+    accent = porcelain_accent(color)
     cy = r.center().y()
     if icon:
-        paint_icon(p, icon, QPointF(r.left() + 11.0 + 6.0, cy), 12.0, readable_tint(color, 0.08))
+        paint_icon(p, icon, QPointF(r.left() + 11.0 + 6.0, cy), 12.0, accent)
     else:
-        # small glowing accent dot
         dot = QPointF(r.left() + 11.0 + 3.0, cy)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(color_with_alpha(color, 0.16)))
-        p.drawEllipse(dot, 5.6, 5.6)
-        p.setBrush(QBrush(readable_tint(color, 0.1)))
-        p.drawEllipse(dot, 3.1, 3.1)
+        p.setBrush(QBrush(accent))
+        p.drawEllipse(dot, 3.2, 3.2)
 
     fm = QFontMetricsF(ui_font(10, QFont.Weight.DemiBold))
     _, _, text_x = pill_metrics(text, icon)
     baseline = cy + (fm.ascent() - fm.descent()) / 2.0
     p.setFont(ui_font(10, QFont.Weight.DemiBold))
-    p.setPen(QColor("#1b1c20"))
+    p.setPen(QColor(PORCELAIN_INK))
     p.drawText(QPointF(r.left() + text_x, baseline), text)
     p.restore()
 
@@ -562,15 +635,15 @@ def _draw_pill(p: QPainter, rect: QRectF, text: str, icon: str | None, color: QC
 def _paint_stroke(p: QPainter, path: QPainterPath, color: QColor, width: float, halo: bool = True) -> None:
     p.save()
     p.setBrush(Qt.BrushStyle.NoBrush)
-    # soft outer glow
-    p.setPen(_pen(color_with_alpha(color, 0.08), width + 14.0))
+    # soft warm shadow under the stroke
+    p.save()
+    p.translate(0.0, 1.6)
+    p.setPen(_pen(QColor(*PORCELAIN_SHADOW_RGB, 34), width + 2.6))
     p.drawPath(path)
-    p.setPen(_pen(color_with_alpha(color, 0.14), width + 8.0))
-    p.drawPath(path)
-    p.setPen(_pen(color_with_alpha(color, 0.24), width + 3.0))
-    p.drawPath(path)
+    p.restore()
+    # crisp light casing keeps the accent readable on dark content
     if halo and width <= 10.0:
-        p.setPen(_pen(QColor(0, 0, 0, 86), width + 2.5))
+        p.setPen(_pen(QColor(255, 255, 255, 165), width + 2.4))
         p.drawPath(path)
     p.setPen(_pen(color, width))
     p.drawPath(path)
@@ -580,11 +653,12 @@ def _paint_stroke(p: QPainter, path: QPainterPath, color: QColor, width: float, 
 def _paint_marker(p: QPainter, path: QPainterPath, color: QColor, width: float) -> None:
     p.save()
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(color_with_alpha(color, 0.10), width + 9.0))
+    p.save()
+    p.translate(0.0, 1.5)
+    p.setPen(_pen(QColor(*PORCELAIN_SHADOW_RGB, 24), width + 1.5))
     p.drawPath(path)
-    p.setPen(_pen(color_with_alpha(color, 0.16), width + 3.0))
-    p.drawPath(path)
-    p.setPen(_pen(color_with_alpha(color, 0.34), width))
+    p.restore()
+    p.setPen(_pen(color_with_alpha(color, 0.42), width))
     p.drawPath(path)
     p.restore()
 
@@ -602,13 +676,20 @@ def _paint_arrow_head(p: QPainter, tip: QPointF, angle: float, width: float, col
     head.lineTo(rx, ry)
     head.closeSubpath()
     p.save()
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(color_with_alpha(color, 0.20), 8.0))
+    # subtle warm shadow, no black outline
+    p.save()
+    p.translate(0.0, 1.6)
+    p.setBrush(QColor(*PORCELAIN_SHADOW_RGB, 30))
+    p.setPen(_pen(QColor(*PORCELAIN_SHADOW_RGB, 22), 1.8))
     p.drawPath(head)
-    p.setPen(_pen(QColor(0, 0, 0, 96), 3.0))
+    p.restore()
+    # crisp light casing for contrast on dark content
+    p.setBrush(QColor(255, 255, 255, 185))
+    p.setPen(_pen(QColor(255, 255, 255, 185), 2.4))
     p.drawPath(head)
+    # filled accent arrowhead with clean edges
     p.setBrush(QBrush(color))
-    p.setPen(_pen(color, 1.3))
+    p.setPen(_pen(color, 1.0))
     p.drawPath(head)
     p.restore()
 
@@ -639,10 +720,11 @@ def build_answer_document(text: str, accent: QColor, width: float) -> QTextDocum
     doc.setMarkdown(text or "")
     doc.setTextWidth(width)
 
-    ink = QColor("#1b1c20")
-    ink_soft = QColor("#4e5058")
-    cyan = QColor("#b4451f")
-    warm = QColor("#a8411c")
+    ink = QColor(PORCELAIN_INK)
+    ink_soft = QColor(PORCELAIN_INK_SOFT)
+    link = QColor(PORCELAIN_CYAN)
+    warm = QColor("#c24720")  # Porcelain coral-deep for inline code
+    accent = porcelain_accent(accent)
 
     b = doc.begin()
     while b.isValid():
@@ -682,7 +764,7 @@ def build_answer_document(text: str, accent: QColor, width: float) -> QTextDocum
                 if cf.isAnchor() or cf.anchorHref():
                     cf.setAnchor(False)
                     cf.setAnchorHref("")
-                    cf.setForeground(cyan)
+                    cf.setForeground(link)
                     cf.setFontUnderline(True)
             cur = QTextCursor(b)
             cur.setPosition(fr.position())
@@ -909,15 +991,16 @@ def build_layout(item: DrawItem, sw: float, sh: float) -> ItemLayout:
         return ItemLayout(hit_rect=pill.adjusted(-4.0, -4.0, 4.0, 4.0), visual_rect=QRectF(pill), pill_rect=pill)
 
     if v == "text":
-        fm = QFontMetricsF(ui_font(14, QFont.Weight.DemiBold))
-        tw = max(1.0, fm.horizontalAdvance(item.text))
-        th = fm.height()
+        pw, ph, text_x, _ = _text_pill_metrics(item.text)
         p = item.anchor or QPointF()
-        tx = clamp(p.x(), 6.0, max(6.0, sw - tw - 6.0))
-        ty = clamp(p.y(), th / 2.0 + 6.0, max(th / 2.0 + 6.0, sh - th / 2.0 - 6.0))
-        pos = QPointF(tx, ty)
-        hit = QRectF(tx - 4.0, ty - th / 2.0 - 4.0, tw + 8.0, th + 8.0)
-        return ItemLayout(hit_rect=hit, visual_rect=QRectF(tx, ty - th / 2.0, tw, th), text_pos=pos)
+        # Keep text_pos as the text origin (left edge, vertical centre) while a
+        # compact white porcelain capsule backs it.
+        px = clamp(p.x() - text_x, 6.0, max(6.0, sw - pw - 6.0))
+        py = clamp(p.y() - ph / 2.0, 6.0, max(6.0, sh - ph - 6.0))
+        pill = QRectF(px, py, pw, ph)
+        pos = QPointF(px + text_x, py + ph / 2.0)
+        return ItemLayout(hit_rect=pill.adjusted(-4.0, -4.0, 4.0, 4.0), visual_rect=QRectF(pill),
+                          pill_rect=pill, text_pos=pos)
 
     if v == "card":
         text = item.text or ""
@@ -1076,50 +1159,25 @@ def _paint_step(p: QPainter, item: DrawItem, lay: ItemLayout, k: float, color: Q
         s = 1.08 - 0.08 * ((k - 0.7) / 0.3)
     d = BADGE_D * s
     r = d / 2.0
+    accent = porcelain_accent(color)
 
-    # soft coloured halo
-    glow = QRadialGradient(cx, cy, d * 1.45)
-    glow.setColorAt(0.0, color_with_alpha(color, 0.34))
-    glow.setColorAt(0.55, color_with_alpha(color, 0.16))
-    glow.setColorAt(1.0, color_with_alpha(color, 0.0))
+    # flat porcelain badge: white disc, accent ring, ink numeral
     p.save()
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(glow))
-    p.drawEllipse(QPointF(cx, cy), d * 1.45, d * 1.45)
-    # drop shadow
-    for grow, a in ((4.0, 26), (2.0, 42), (0.0, 56)):
-        p.setBrush(QColor(0, 0, 0, a))
-        p.drawEllipse(QPointF(cx, cy + 2.0), r + grow, r + grow)
-    # dark rim, gradient disc, white ring
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(0, 0, 0, 80), 2.2))
-    p.drawEllipse(QPointF(cx, cy), r + 0.4, r + 0.4)
-    disc = QLinearGradient(0.0, cy - r, 0.0, cy + r)
-    top = QColor(color)
-    top = top.lighter(116)
-    top.setAlpha(color.alpha())
-    bot = QColor(color)
-    bot = bot.darker(112)
-    bot.setAlpha(color.alpha())
-    disc.setColorAt(0.0, top)
-    disc.setColorAt(0.55, color)
-    disc.setColorAt(1.0, bot)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(disc))
+    badge = QRectF(cx - r, cy - r, d, d)
+    _porcelain_shadow(p, badge, r, spread=1.2, dy=1.8)
+    p.setPen(_pen(PORCELAIN_BORDER, 1.0))
+    p.setBrush(QColor(PORCELAIN_SURFACE))
     p.drawEllipse(QPointF(cx, cy), r, r)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(255, 255, 255, 235), max(1.4, 2.0 * s)))
-    p.drawEllipse(QPointF(cx, cy), max(1.0, r - 1.0), max(1.0, r - 1.0))
-    # number
+    p.setPen(_pen(accent, 1.8))
+    p.drawEllipse(QPointF(cx, cy), max(1.5, r - 2.6), max(1.5, r - 2.6))
     num = str(item.badge_n)
-    font = ui_font(11, QFont.Weight.Bold)
+    font = ui_font(10, QFont.Weight.DemiBold)
     fm = QFontMetricsF(font)
     nx = cx - fm.horizontalAdvance(num) / 2.0
     ny = cy + (fm.ascent() - fm.descent()) / 2.0
     p.setFont(font)
-    p.setPen(QColor(0, 0, 0, 120))
-    p.drawText(QPointF(nx, ny + 0.8), num)
-    p.setPen(QColor(255, 255, 255, 250))
+    p.setPen(QColor(PORCELAIN_INK))
     p.drawText(QPointF(nx, ny), num)
     p.restore()
 
@@ -1143,30 +1201,23 @@ def _paint_text(p: QPainter, item: DrawItem, lay: ItemLayout, k: float) -> None:
     pos = lay.text_pos
     if pos is None:
         return
-    font = ui_font(14, QFont.Weight.DemiBold)
+    font = ui_font(11, QFont.Weight.DemiBold)
     fm = QFontMetricsF(font)
-    baseline = pos.y() + (fm.ascent() - fm.descent()) / 2.0 + (1.0 - ease_out_cubic(k)) * 3.0
-    path = QPainterPath()
-    path.addText(QPointF(pos.x(), baseline), font, item.text)
+    pw, ph, text_x, dot_x = _text_pill_metrics(item.text)
+    pill = lay.pill_rect if lay.pill_rect is not None else QRectF(pos.x() - text_x, pos.y() - ph / 2.0, pw, ph)
+    dy = (1.0 - ease_out_cubic(k)) * 3.0
     p.save()
-    # soft shadow, then a dark halo, then the ink
+    p.translate(0.0, dy)
+    _porcelain_round_rect(p, pill, pill.height() / 2.0, shadow_spread=1.0, shadow_dy=2.0)
+    accent = porcelain_accent(item.color)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(0, 0, 0, 110))
-    p.translate(0.0, 2.0)
-    p.drawPath(path)
-    p.translate(0.0, -2.0)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(5, 6, 19, 105), 9.0))
-    p.drawPath(path)
-    p.setPen(_pen(QColor(7, 8, 14, 225), 4.6))
-    p.drawPath(path)
-    fill = QColor(item.color)
-    if luminance(fill) < 0.36:
-        fill = fill.lighter(122)
-    fill.setAlpha(item.color.alpha())
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(fill))
-    p.drawPath(path)
+    p.setBrush(QBrush(accent))
+    p.drawEllipse(QPointF(pill.left() + dot_x, pill.center().y()), _TEXT_PILL_DOT_D / 2.0,
+                  _TEXT_PILL_DOT_D / 2.0)
+    baseline = pos.y() + (fm.ascent() - fm.descent()) / 2.0
+    p.setFont(font)
+    p.setPen(QColor(PORCELAIN_INK))
+    p.drawText(QPointF(pos.x(), baseline), item.text)
     p.restore()
 
 
@@ -1176,6 +1227,7 @@ def _paint_card(p: QPainter, item: DrawItem, lay: ItemLayout, k: float) -> None:
     if rect is None or body is None:
         return
     color = item.color
+    accent = porcelain_accent(color)
     radius = 14.0
     scale = 0.97 + 0.03 * ease_out_cubic(k)
     if scale < 0.999:
@@ -1183,47 +1235,36 @@ def _paint_card(p: QPainter, item: DrawItem, lay: ItemLayout, k: float) -> None:
         p.translate(rect.left(), rect.top())
         p.scale(scale, scale)
         p.translate(-rect.left(), -rect.top())
-    _soft_shadow_round(p, rect, radius, spread=16.0, dy=6.0, strength=0.5)
-    path = QPainterPath()
-    path.addRoundedRect(rect, radius, radius)
-    p.fillPath(path, QColor("#fbfaf8"))
-    p.save()
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(27, 28, 32, 26), 1.0))
-    p.drawPath(path)
-    p.restore()
+    _porcelain_round_rect(p, rect, radius, shadow_spread=1.8, shadow_dy=2.0)
 
     # accent bar on the left edge
     bar = QRectF(rect.left() + 8.0, rect.top() + 11.0, 3.0, max(4.0, rect.height() - 22.0))
     bar_path = QPainterPath()
     bar_path.addRoundedRect(bar, 1.5, 1.5)
-    p.fillPath(bar_path, QBrush(readable_tint(color, 0.15)))
+    p.fillPath(bar_path, QBrush(accent))
 
-    # header: tinted icon square + "AirDrive"
+    # header: soft accent chip + muted "AirDrive"
     hx, hy = rect.left() + 20.0, rect.top() + 10.0 + lay.header_h / 2.0
     chip = QRectF(hx - 7.0, hy - 7.0, 14.0, 14.0)
     chip_path = QPainterPath()
-    chip_path.addRoundedRect(chip, 4.0, 4.0)
-    p.fillPath(chip_path, QBrush(color_with_alpha(color, 0.20)))
+    chip_path.addRoundedRect(chip, 4.5, 4.5)
+    p.fillPath(chip_path, QBrush(color_with_alpha(accent, 0.12)))
     p.save()
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(color_with_alpha(color, 0.62), 1.0))
+    p.setPen(_pen(color_with_alpha(accent, 0.30), 1.0))
     p.drawPath(chip_path)
     p.restore()
-    if item.icon:
-        paint_icon(p, item.icon, chip.center(), 9.0, readable_tint(color, 0.1))
-    else:
-        paint_icon(p, "note", chip.center(), 9.0, readable_tint(color, 0.1))
+    paint_icon(p, item.icon or "note", chip.center(), 9.0, accent)
     hfont = ui_font(9, QFont.Weight.DemiBold)
     p.setFont(hfont)
     fm_h = QFontMetricsF(hfont)
     hbase = hy + (fm_h.ascent() - fm_h.descent()) / 2.0
-    p.setPen(QColor("#6c6e76"))
+    p.setPen(QColor(PORCELAIN_MUTED))
     p.drawText(QPointF(hx + 14.0, hbase), "AirDrive")
 
     # body
     p.setFont(ui_font(10))
-    p.setPen(QColor("#1b1c20"))
+    p.setPen(QColor(PORCELAIN_INK))
     flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextExpandTabs)
     p.drawText(body, flags, item.text or "")
     if scale < 0.999:
@@ -1237,6 +1278,7 @@ def _paint_answer(p: QPainter, item: DrawItem, lay: ItemLayout, k: float, sw: fl
     if rect is None or body is None or doc is None:
         return
     color = item.color
+    accent = porcelain_accent(color)
     radius = 16.0
     scale = 0.975 + 0.025 * ease_out_cubic(k)
     if scale < 0.999:
@@ -1244,40 +1286,32 @@ def _paint_answer(p: QPainter, item: DrawItem, lay: ItemLayout, k: float, sw: fl
         p.translate(rect.left(), rect.top())
         p.scale(scale, scale)
         p.translate(-rect.left(), -rect.top())
-    _soft_shadow_round(p, rect, radius, spread=22.0, dy=8.0, strength=0.52)
-    path = QPainterPath()
-    path.addRoundedRect(rect, radius, radius)
-    p.fillPath(path, QColor("#fffdfa"))
-    p.save()
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(27, 28, 32, 28), 1.1))
-    p.drawPath(path)
-    p.restore()
+    _porcelain_round_rect(p, rect, radius, shadow_spread=2.0, shadow_dy=2.0)
 
     # header
     hx, hy = rect.left() + 18.0, rect.top() + 12.0 + 10.0
     chip = QRectF(hx, hy - 8.0, 16.0, 16.0)
     chip_path = QPainterPath()
     chip_path.addRoundedRect(chip, 5.0, 5.0)
-    p.fillPath(chip_path, QBrush(color_with_alpha(color, 0.16)))
+    p.fillPath(chip_path, QBrush(color_with_alpha(accent, 0.12)))
     p.save()
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(color_with_alpha(color, 0.46), 1.1))
+    p.setPen(_pen(color_with_alpha(accent, 0.30), 1.0))
     p.drawPath(chip_path)
     p.restore()
-    paint_icon(p, item.icon or "sparkle", chip.center(), 10.0, readable_tint(color, 0.1))
+    paint_icon(p, item.icon or "sparkle", chip.center(), 10.0, accent)
     hfont = ui_font(9, QFont.Weight.DemiBold)
     p.setFont(hfont)
     fm_h = QFontMetricsF(hfont)
     hbase = hy + (fm_h.ascent() - fm_h.descent()) / 2.0
     tx = hx + 16.0 + 8.0
-    p.setPen(QColor("#4e5058"))
+    p.setPen(QColor(PORCELAIN_INK_SOFT))
     p.drawText(QPointF(tx, hbase), "AirDrive")
     tx += fm_h.horizontalAdvance("AirDrive") + 8.0
     p.setPen(QColor("#a4a6ad"))
     p.drawText(QPointF(tx, hbase), "·")
     tx += fm_h.horizontalAdvance("·") + 8.0
-    p.setPen(QColor("#787a82"))
+    p.setPen(QColor(PORCELAIN_MUTED))
     p.drawText(QPointF(tx, hbase), "Answer")
     # separator
     sep_y = rect.top() + 38.0
@@ -1295,7 +1329,7 @@ def _paint_answer(p: QPainter, item: DrawItem, lay: ItemLayout, k: float, sw: fl
     if doc_h > lay.view_h + 0.5:
         fade_h = min(28.0, lay.view_h * 0.4)
         fg = QLinearGradient(0.0, body.bottom() - fade_h, 0.0, body.bottom())
-        bottom = QColor("#fffdfa")
+        bottom = QColor(PORCELAIN_SURFACE)
         fg.setColorAt(0.0, QColor(bottom.red(), bottom.green(), bottom.blue(), 0))
         fg.setColorAt(1.0, bottom)
         p.fillRect(QRectF(body.left(), body.bottom() - fade_h, body.width(), fade_h), QBrush(fg))
@@ -1312,8 +1346,8 @@ def paint_pointer(p: QPainter, now: float, state: dict, sw: float, sh: float) ->
         return
     k = clamp(t / dur, 0.0, 1.0)
     x, y = state["x"], state["y"]
-    accent = QColor(theme.DRAW_DEFAULT)
-    white = QColor("#ffffff")
+    accent = QColor(PORCELAIN_CORAL)
+    white = QColor(PORCELAIN_SURFACE)
     appear = ease_out_cubic(clamp(t / 0.08, 0.0, 1.0))
     env = appear * (1.0 - k ** 2.4)
     if env <= 0.004:
@@ -1321,46 +1355,36 @@ def paint_pointer(p: QPainter, now: float, state: dict, sw: float, sh: float) ->
 
     p.save()
     p.setOpacity(p.opacity() * env)
-    # soft radial glow
-    glow_r = 24.0
-    glow = QRadialGradient(x, y, glow_r)
-    glow.setColorAt(0.0, color_with_alpha(accent, 0.34))
-    glow.setColorAt(0.45, color_with_alpha(accent, 0.13))
-    glow.setColorAt(1.0, color_with_alpha(accent, 0.0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(glow))
-    p.drawEllipse(QPointF(x, y), glow_r, glow_r)
-
-    # expanding pulse ring
+    # expanding pulse ring: flat coral, no glow
     pulse_r = 6.5 + 9.5 * ease_out_cubic(k)
     pulse_a = clamp((1.0 - k) * 0.95, 0.0, 1.0)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(color_with_alpha(accent, pulse_a * 0.26), 4.4))
-    p.drawEllipse(QPointF(x, y), pulse_r, pulse_r)
-    p.setPen(_pen(color_with_alpha(accent, pulse_a), 1.9))
+    p.setPen(_pen(color_with_alpha(accent, pulse_a * 0.72), 1.8))
     p.drawEllipse(QPointF(x, y), pulse_r, pulse_r)
 
-    # four reticle arcs (steady target brackets)
+    # four quiet reticle arcs with a light casing so they read on any wallpaper
     ret_r = 9.8 + 1.2 * ease_out_cubic(k)
     ret_a = appear * clamp(1.0 - (k - 0.55) / 0.45, 0.0, 1.0)
     if ret_a > 0.01:
-        p.setPen(_pen(color_with_alpha(QColor("#1b1c20"), ret_a * 0.82), 1.6, cap=Qt.PenCapStyle.RoundCap))
         arc_rect = QRectF(x - ret_r, y - ret_r, 2.0 * ret_r, 2.0 * ret_r)
         for center in (45.0, 135.0, 225.0, 315.0):
-            p.drawArc(arc_rect, int((center - 19.0) * 16), int(38.0 * 16))
+            a0 = int((center - 19.0) * 16)
+            span = int(38.0 * 16)
+            p.setPen(_pen(QColor(255, 255, 255, int(150 * ret_a)), 2.4))
+            p.drawArc(arc_rect, a0, span)
+            p.setPen(_pen(QColor(78, 80, 88, int(205 * ret_a)), 1.4))
+            p.drawArc(arc_rect, a0, span)
 
-    # core dot with dark rim and accent ring
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(0, 0, 0, 64))
-    p.drawEllipse(QPointF(x, y + 0.4), 5.4, 5.4)
-    p.setBrush(QBrush(color_with_alpha(accent, 0.24)))
-    p.drawEllipse(QPointF(x, y), 7.4, 7.4)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(accent, 1.9))
-    p.drawEllipse(QPointF(x, y), 4.6, 4.6)
-    p.setPen(Qt.PenStyle.NoPen)
+    # white porcelain disc, thin border, subtle warm shadow, coral accent ring
+    disc_r = 7.0
+    disc = QRectF(x - disc_r, y - disc_r, disc_r * 2.0, disc_r * 2.0)
+    _porcelain_shadow(p, disc, disc_r, spread=1.5, dy=1.6)
+    p.setPen(_pen(PORCELAIN_BORDER, 1.0))
     p.setBrush(QBrush(white))
-    p.drawEllipse(QPointF(x, y), 2.7, 2.7)
+    p.drawEllipse(QPointF(x, y), disc_r, disc_r)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(accent, 2.0))
+    p.drawEllipse(QPointF(x, y), 4.0, 4.0)
     p.restore()
 
     label = state.get("label")
@@ -1502,28 +1526,19 @@ def paint_say(
         SAY_TAIL_H,
         "bottom" if tail_down else "top",
     )
-    accent = QColor(theme.DRAW_DEFAULT)
+    accent = QColor(PORCELAIN_CORAL)
 
     p.save()
     p.setOpacity(p.opacity() * alpha)
-    # soft shadow
-    for i in range(6):
-        tt = i / 5.0
-        grow = 10.0 * (1.0 - tt) ** 1.25
-        a = int(255 * (0.018 + 0.028 * tt))
-        p.save()
-        p.translate(0.0, 3.5 + grow * 0.2)
-        p.fillPath(path, QColor(0, 0, 0, a))
-        if grow > 0.4:
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(_pen(QColor(0, 0, 0, a), grow * 2.0))
-            p.drawPath(path)
-        p.restore()
-    # porcelain bubble fill + hairline border
-    p.fillPath(path, QColor("#fffdfa"))
+    # Control Capsule shadow: four low-alpha warm layers, +2px down
+    _porcelain_shadow_path(p, path, spread=1.5, dy=2.0)
+    # pure white porcelain bubble + 1px hairline border
+    p.fillPath(path, QColor(PORCELAIN_SURFACE))
+    p.save()
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(_pen(QColor(27, 28, 32, 28), 1.1))
+    p.setPen(_pen(PORCELAIN_BORDER, 1.0))
     p.drawPath(path)
+    p.restore()
 
     # little speaking-bars glyph
     cy = body.center().y()
@@ -1536,7 +1551,7 @@ def paint_say(
     font = ui_font(11, QFont.Weight.Medium)
     p.setFont(font)
     flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextExpandTabs)
-    p.setPen(QColor("#1b1c20"))
+    p.setPen(QColor(PORCELAIN_INK))
     p.drawText(text_rect, flags, text)
     p.restore()
 
@@ -1552,27 +1567,24 @@ def close_button_top_left(bounds: QRectF, sw: float, sh: float) -> QPointF:
 
 
 def paint_close_button(p: QPainter, rect: QRectF, hover: bool = False) -> None:
-    """A small circular glass close badge with a crisp x."""
+    """A small circular porcelain close badge with a crisp x."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     cx, cy = rect.center().x(), rect.center().y()
     r = min(rect.width(), rect.height()) / 2.0 - 1.0
-    # shadow
-    for grow, a in ((2.2, 10), (1.1, 16), (0.0, 24)):
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(58, 38, 26, a))
-        p.drawEllipse(QPointF(cx, cy + 0.9), r + grow, r + grow)
+    disc = QRectF(cx - r, cy - r, 2.0 * r, 2.0 * r)
+    _porcelain_shadow(p, disc, r, spread=1.2, dy=1.5)
     # disc
     if hover:
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#ff6a3d"))
+        p.setBrush(QColor(PORCELAIN_CORAL))
     else:
-        p.setPen(_pen(QColor(27, 28, 32, 26), 1.0))
-        p.setBrush(QColor("#fffdfa"))
+        p.setPen(_pen(PORCELAIN_BORDER, 1.0))
+        p.setBrush(QColor(PORCELAIN_SURFACE))
     p.drawEllipse(QPointF(cx, cy), r, r)
     # x glyph
     d = r * 0.36
-    pen = _pen(QColor("#ffffff") if hover else QColor("#1b1c20"), 1.9)
+    pen = _pen(QColor("#ffffff") if hover else QColor(PORCELAIN_INK), 1.9)
     p.setPen(pen)
     p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
     p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
@@ -1597,7 +1609,7 @@ def paint_numbers(p: QPainter, points: list[dict], sw: float, sh: float) -> None
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-    font = ui_font(9, QFont.Weight.Bold)
+    font = ui_font(10, QFont.Weight.DemiBold)
     p.setFont(font)
     for pt in points:
         try:
@@ -1609,26 +1621,27 @@ def paint_numbers(p: QPainter, points: list[dict], sw: float, sh: float) -> None
         if number <= 0:
             continue
         r = 14.0
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(58, 38, 26, 26))
-        p.drawEllipse(QPointF(x, y + 1.6), r + 1.8, r + 1.8)
-        p.setPen(_pen(QColor("#fffdfa"), 2.0))
-        p.setBrush(QColor("#ff6a3d"))
-        p.drawEllipse(QPointF(x, y), r - 0.8, r - 0.8)
-        p.setPen(QColor("#ffffff"))
+        disc = QRectF(x - r, y - r, 2.0 * r, 2.0 * r)
+        _porcelain_shadow(p, disc, r, spread=1.6, dy=1.8)
+        p.setPen(_pen(PORCELAIN_BORDER, 1.0))
+        p.setBrush(QColor(PORCELAIN_SURFACE))
+        p.drawEllipse(QPointF(x, y), r, r)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(_pen(QColor(PORCELAIN_CORAL), 1.8))
+        p.drawEllipse(QPointF(x, y), r - 2.8, r - 2.8)
+        p.setPen(QColor(PORCELAIN_INK))
         p.drawText(QRectF(x - r, y - r, 2.0 * r, 2.0 * r),
                    int(Qt.AlignmentFlag.AlignCenter), str(number))
     p.restore()
 
 
 def paint_agent_cursor(p: QPainter, now: float, state: dict, sw: float, sh: float) -> None:
-    """AirDrive's cursor: the coral teardrop mark (pointed top-left, round bulb
-    lower-right, peach oval highlight) with a coral AirDrive tag.
+    """AirDrive's cursor: a porcelain white teardrop with a coral accent and a
+    white capsule AirDrive tag.
 
-    The tip sits on the exact target pixel. A soft warm halo, short motion
-    trail, and click ripple rings show it working; no OS-style white arrow.
-    Painted on the capture-excluded overlay, so AirDrive's planner never sees
-    it.
+    The tip sits on the exact target pixel. A subtle coral motion trail and
+    click ripple rings show it working; no OS-style white arrow. Painted on the
+    capture-excluded overlay, so AirDrive's planner never sees it.
     """
     born = float(state.get("born", now))
     until = float(state.get("until", now))
@@ -1638,52 +1651,42 @@ def paint_agent_cursor(p: QPainter, now: float, state: dict, sw: float, sh: floa
     x, y = agent_cursor_pos(state, now)
     x = clamp(x, 0.0, sw)
     y = clamp(y, 0.0, sh)
-    coral = QColor("#ff6a45")
-    coral_hi = QColor("#ff8a63")
-    coral_deep = QColor("#f25436")
-    peach = QColor("#ffc3a6")
+    coral = QColor(PORCELAIN_CORAL)
     start = float(state.get("start", now))
     fx, fy = float(state.get("fx", x)), float(state.get("fy", y))
 
     p.save()
     p.setOpacity(p.opacity() * alpha)
 
-    # short coral motion trail while gliding
+    # subtle porcelain/coral motion trail while gliding
     dxm, dym = x - fx, y - fy
     dist = math.hypot(dxm, dym)
     if dist > 4.0 and (now - start) < 0.75:
         fade = clamp(1.0 - (now - start) / 0.65, 0.0, 1.0)
         ux, uy = dxm / dist, dym / dist
         p.setPen(Qt.PenStyle.NoPen)
-        for i, rad in ((1, 5.0), (2, 3.8), (3, 2.6), (4, 1.6)):
-            px = x + 11.0 - ux * i * 7.0
-            py = y + 12.0 - uy * i * 7.0
-            p.setBrush(color_with_alpha(coral, fade * (0.28 - 0.055 * i)))
+        for i, rad in ((1, 4.6), (2, 3.4), (3, 2.4), (4, 1.5)):
+            px = x + 11.0 - ux * i * 6.5
+            py = y + 12.0 - uy * i * 6.5
+            p.setBrush(color_with_alpha(coral, fade * (0.24 - 0.04 * i)))
             p.drawEllipse(QPointF(px, py), rad, rad)
 
-    # warm breathing halo (not a ring: keeps the mark clean like the logo)
-    pulse = 0.30 + 0.05 * math.sin(now * 3.2)
-    halo = QRadialGradient(x + 12.5, y + 13.5, 35.0)
-    halo.setColorAt(0.0, color_with_alpha(coral, pulse))
-    halo.setColorAt(0.55, color_with_alpha(coral, pulse * 0.34))
-    halo.setColorAt(1.0, color_with_alpha(coral, 0.0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(halo))
-    p.drawEllipse(QPointF(x + 12.5, y + 13.5), 35.0, 35.0)
-
-    # click/action ripple rings at the tip (coral)
+    # quiet click/action ripple rings at the tip (coral with a light casing)
     dt = now - float(state.get("click_at", -10.0))
     if 0.0 <= dt < 0.6:
-        for delay, width in ((0.0, 2.2), (0.12, 1.5)):
+        for delay, width in ((0.0, 1.8), (0.12, 1.4)):
             if dt < delay:
                 continue
             kk = clamp((dt - delay) / (0.6 - delay), 0.0, 1.0)
             ring_r = 6.0 + 24.0 * ease_out_cubic(kk)
+            ring_a = 1.0 - kk
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(_pen(color_with_alpha(coral, (1.0 - kk) * 0.72), width))
+            p.setPen(_pen(QColor(255, 255, 255, int(105 * ring_a)), width + 1.2))
+            p.drawEllipse(QPointF(x, y), ring_r, ring_r)
+            p.setPen(_pen(color_with_alpha(coral, ring_a * 0.78), width))
             p.drawEllipse(QPointF(x, y), ring_r, ring_r)
 
-    # the AirDrive mark: coral teardrop, tip at (x, y), round bulb lower-right
+    # porcelain teardrop, tip at (x, y), round bulb lower-right
     path = QPainterPath()
     path.moveTo(x, y)
     path.cubicTo(x + 1.8, y + 5.2, x + 1.2, y + 12.2, x + 4.8, y + 17.9)
@@ -1692,42 +1695,34 @@ def paint_agent_cursor(p: QPainter, now: float, state: dict, sw: float, sh: floa
     path.cubicTo(x + 10.0, y + 3.0, x + 4.4, y + 2.8, x, y)
     path.closeSubpath()
 
-    # soft dark drop shadow for contrast on bright apps
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(QColor(0, 0, 0, 105), 5.4, Qt.PenStyle.SolidLine,
-                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    # subtle warm shadow, then a pure white body with a thin neutral border
+    _porcelain_shadow_path(p, path, spread=1.4, dy=2.0)
+    p.setBrush(QColor(PORCELAIN_SURFACE))
+    p.setPen(_pen(QColor(27, 28, 32, 46), 1.15, join=Qt.PenJoinStyle.RoundJoin))
     p.drawPath(path)
 
-    # coral body: light tip -> coral -> slightly deeper bulb
-    fill = QLinearGradient(x, y, x + 18.0, y + 22.0)
-    fill.setColorAt(0.0, coral_hi)
-    fill.setColorAt(0.35, coral)
-    fill.setColorAt(1.0, coral_deep)
-    p.setBrush(QBrush(fill))
-    p.setPen(_pen(QColor(150, 48, 24, 150), 1.15, join=Qt.PenJoinStyle.RoundJoin))
-    p.drawPath(path)
-
-    # peach oval highlight inside the bulb (tilted like the mark)
+    # coral oval accent inside the bulb
     p.save()
-    p.translate(x + 15.1, y + 12.9)
+    p.translate(x + 14.8, y + 13.0)
     p.rotate(-27.0)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(peach.red(), peach.green(), peach.blue(), 214))
-    p.drawEllipse(QRectF(-4.9, -2.7, 9.8, 5.4))
+    p.setBrush(QBrush(coral))
+    p.drawEllipse(QRectF(-4.2, -2.3, 8.4, 4.6))
     p.restore()
 
-    # tiny bright pinpoint at the exact target
+    # coral pinpoint near the exact target tip
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(255, 255, 255, 220))
-    p.drawEllipse(QPointF(x + 1.9, y + 1.9), 1.45, 1.45)
+    p.setBrush(QColor(coral.red(), coral.green(), coral.blue(), 230))
+    p.drawEllipse(QPointF(x + 2.4, y + 2.6), 1.2, 1.2)
 
-    # solid coral AirDrive tag (white bold text, like the mark)
+    # white capsule AirDrive tag with a coral dot and ink label
     label = str(state.get("label") or "AirDrive").strip()[:22] or "AirDrive"
-    font = theme.font(9, QFont.Weight.DemiBold)
+    font = ui_font(9, QFont.Weight.DemiBold)
     fm = QFontMetricsF(font)
     tw = fm.horizontalAdvance(label)
-    ph_pill = 23.0
-    pw = max(44.0, tw + 22.0)
+    pad_l, dot_d, gap, pad_r = 10.0, 6.0, 6.0, 11.0
+    ph_pill = 24.0
+    pw = max(46.0, pad_l + dot_d + gap + tw + pad_r)
     lx = x + 20.0
     ly = y + 22.0
     if lx + pw > sw - 8.0:
@@ -1737,16 +1732,12 @@ def paint_agent_cursor(p: QPainter, now: float, state: dict, sw: float, sh: floa
     lx = clamp(lx, 6.0, max(6.0, sw - pw - 6.0))
     ly = clamp(ly, 6.0, max(6.0, sh - ph_pill - 6.0))
     rect = QRectF(lx, ly, pw, ph_pill)
+    _porcelain_round_rect(p, rect, ph_pill / 2.0, shadow_spread=1.0, shadow_dy=2.0)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(0, 0, 0, 100))
-    p.drawRoundedRect(rect.translated(0.0, 1.7), ph_pill / 2.0, ph_pill / 2.0)
-    pgrad = QLinearGradient(lx, ly, lx, ly + ph_pill)
-    pgrad.setColorAt(0.0, QColor("#ff7f58"))
-    pgrad.setColorAt(1.0, QColor("#f35a3b"))
-    p.setBrush(QBrush(pgrad))
-    p.setPen(_pen(QColor(255, 255, 255, 105), 1.05))
-    p.drawRoundedRect(rect, ph_pill / 2.0, ph_pill / 2.0)
-    p.setPen(QColor(255, 255, 255, 252))
+    p.setBrush(QBrush(coral))
+    p.drawEllipse(QPointF(lx + pad_l + dot_d / 2.0, ly + ph_pill / 2.0), dot_d / 2.0, dot_d / 2.0)
+    p.setPen(QColor(PORCELAIN_INK))
     p.setFont(font)
-    p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), label)
+    baseline = ly + ph_pill / 2.0 + (fm.ascent() - fm.descent()) / 2.0
+    p.drawText(QPointF(lx + pad_l + dot_d + gap, baseline), label)
     p.restore()

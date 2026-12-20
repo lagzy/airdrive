@@ -249,6 +249,71 @@ def test_muted_typing_and_caption_state_text(ui, qapp):
     assert not cap.grab().isNull()
 
 
+def test_capsule_waveform_follows_real_mic_level(ui, qapp):
+    cap = ui.subtitles
+    ui.show()
+    ui.set_state("listening", "Listening…")
+    _pump(qapp)
+
+    silent = cap._bar_heights()
+    assert max(silent) <= cap.WAVE_BASE_H + 0.01
+
+    # Quiet vs loud microphone samples produce different wave heights.
+    for _ in range(cap.WAVE_BARS):
+        ui.set_level(0.25)
+        cap._tick()
+    quiet = max(cap._bar_heights())
+    cap._reset_wave()
+    for _ in range(cap.WAVE_BARS):
+        ui.set_level(0.95)
+        cap._tick()
+    loud = max(cap._bar_heights())
+    assert quiet > max(silent) + 0.5
+    assert loud > quiet + 4.0
+    assert cap._anim.isActive()
+    assert any(v > 0.0 for v in cap._wave_hist)
+
+    # With no fresh microphone input the bars decay back to rest and the
+    # animation timer stops; nothing oscillates synthetically.
+    ui.set_state("idle")
+    cap.hide_caption()
+    cap._level_at = 0.0
+    for _ in range(40):
+        cap._step_wave(1.0)
+    cap._ensure_tick()
+    assert max(cap._bar_heights()) <= cap.WAVE_BASE_H + 0.01
+    assert not cap._anim.isActive()
+
+    # Silent samples do not start the timer; stale peaks do not survive a
+    # hide/reshow cycle.
+    ui.set_level(0.0)
+    assert not cap._anim.isActive()
+    for _ in range(cap.WAVE_BARS):
+        ui.set_level(0.9)
+        cap._tick()
+    assert max(cap._bar_heights()) > cap.WAVE_BASE_H
+    cap.hide_capsule()
+    cap._level_at = 0.0
+    cap.show_capsule()
+    _pump(qapp)
+    assert max(cap._bar_heights()) <= cap.WAVE_BASE_H + 0.01
+    assert not cap._anim.isActive()
+
+    # Muted / typing-only modes ignore incoming levels and show flat bars.
+    ui.set_voice_mode("voice")
+    cap.set_level(0.9)
+    cap._tick()
+    assert max(cap._bar_heights()) > cap.WAVE_BASE_H
+    ui.set_muted(True)
+    cap.set_level(1.0)
+    assert cap._bar_heights() == [3.2] * cap.WAVE_BARS
+    ui.set_muted(False)
+    ui.set_voice_mode("typing")
+    cap.set_level(1.0)
+    assert cap._bar_heights() == [3.2] * cap.WAVE_BARS
+    ui.set_voice_mode("voice")
+
+
 def test_ai_replies_appear_only_in_capsule_not_overlay_bubble(ui, qapp):
     from airdrive.bridge import Bridge
     from airdrive.overlay import AirDriveOverlay
@@ -284,13 +349,23 @@ def test_capsule_animation_timer_only_runs_while_active(ui, qapp):
     _pump(qapp)
     assert not cap._anim.isActive()
 
+    # Working without microphone input no longer runs a synthetic timer.
     ui.set_state("working", "Action")
     _pump(qapp)
-    assert cap._anim.isActive()
+    assert not cap._anim.isActive()
 
+    # Real sound starts the waveform timer, and stale input stops it.
+    for _ in range(cap.WAVE_BARS):
+        cap.set_level(0.8)
+        cap._tick()
+    _pump(qapp)
+    assert cap._anim.isActive()
     ui.set_state("idle")
     cap.hide_caption()
-    _pump(qapp)
+    cap._level_at = 0.0
+    for _ in range(40):
+        cap._step_wave(1.0)
+    cap._ensure_tick()
     assert not cap._anim.isActive()
 
 

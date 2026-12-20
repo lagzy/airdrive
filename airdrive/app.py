@@ -280,6 +280,8 @@ def main(argv=None) -> int:
     bridge.log.connect(lambda msg: log_error(f"engine: {msg}"))
     if hasattr(bridge, "drawings_changed") and hasattr(ui, "set_drawing_count"):
         bridge.drawings_changed.connect(lambda n: _safe(ui.set_drawing_count, n))
+    if hasattr(bridge, "level") and hasattr(ui, "set_level"):
+        bridge.level.connect(lambda v: _safe(ui.set_level, v))
     # Agent replies (say/done summaries) live only in the Control Capsule
     # bubble; the overlay speech bubble and panel transcript never repeat them.
     bridge.say_text.connect(lambda text: _safe(ui.show_say, text))

@@ -23,9 +23,27 @@ from airdrive.core.audio.stt import make_stt
 from airdrive.core.audio.vad import rms_dbfs
 from airdrive.core.audio.voice import VoicePipeline
 
-__all__ = ["VoiceController"]
+__all__ = ["VoiceController", "mic_level_from_db"]
 
-_LEVEL_EVERY_S = 0.05  # ~20 updates/s for the orb
+_LEVEL_EVERY_S = 0.05  # ~20 updates/s for the capsule waveform
+
+
+def mic_level_from_db(db: float) -> float:
+    """Map microphone dBFS into a 0..1 level for the capsule waveform.
+
+    Laptop and Bluetooth mics often peak around -50..-30 dBFS at arm's
+    length, so the visual meter uses -72..-18 dBFS with a gentle curve.
+    Quiet rooms and digital silence sit at 0; louder speech approaches 1.
+    This only drives UI metering and never affects VAD or transcription.
+    """
+    try:
+        value = float(db)
+    except (TypeError, ValueError):
+        return 0.0
+    if value != value:  # NaN
+        return 0.0
+    lin = max(0.0, min(1.0, (value + 72.0) / 54.0))
+    return lin ** 0.68
 
 
 class VoiceController:
@@ -162,8 +180,7 @@ class VoiceController:
                         now = time.monotonic()
                         if now - self._last_level >= _LEVEL_EVERY_S:
                             self._last_level = now
-                            db = rms_dbfs(pcm)
-                            level = max(0.0, min(1.0, (db + 60.0) / 55.0))
+                            level = mic_level_from_db(rms_dbfs(pcm))
                             await self._emit(self.on_level, level)
                     q.put_nowait((pcm, rate))
             except asyncio.CancelledError:

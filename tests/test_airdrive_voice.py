@@ -22,7 +22,7 @@ from airdrive.core.audio.voice import (
 )
 from airdrive.core.decide import base as dq
 from airdrive.core.decide.local import LocalDecider
-from airdrive.voice import VoiceController
+from airdrive.voice import VoiceController, mic_level_from_db
 
 RATE = 16000
 CHUNK_MS = 30
@@ -335,6 +335,39 @@ def test_pipeline_skips_stt_for_silence():
     asyncio.run(pipe.run(source()))
     assert stt.calls == []
     assert finals == []
+
+
+def test_capsule_level_mapping_matches_laptop_mic_range():
+    assert mic_level_from_db(-120.0) == 0.0
+    assert mic_level_from_db(-72.0) == 0.0
+    quiet = mic_level_from_db(-61.0)
+    speech = mic_level_from_db(-49.0)
+    loud = mic_level_from_db(-30.0)
+    assert 0.2 < quiet < speech < loud < 1.0
+    assert speech > 0.45 and loud > 0.8
+    assert mic_level_from_db(float("nan")) == 0.0
+    assert mic_level_from_db("bad") == 0.0
+
+
+def test_voice_controller_emits_real_level_for_capsule_waveform(tmp_path):
+    wav_path = tmp_path / "level.wav"
+    wav_path.write_bytes(_wav(_chunk(0.3, amp=8000) + _silence(0.4)))
+    stt = FakeSTT("open chrome")
+    cfg = SimpleNamespace(stt="fake:test", stt_early="off", partial_every_s=999.0)
+    levels: list[float] = []
+    ctl = VoiceController(
+        cfg,
+        None,
+        on_intent=lambda text: None,
+        on_final=lambda text: None,
+        on_level=levels.append,
+        wav_path=str(wav_path),
+        stt=stt,
+    )
+    asyncio.run(ctl.run())
+    assert levels
+    assert max(levels) > 0.6
+    assert len(set(round(v, 3) for v in levels)) > 1
 
 
 def test_voice_controller_manual_wav_finalizes_once(tmp_path):

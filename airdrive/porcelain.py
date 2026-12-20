@@ -2518,6 +2518,13 @@ class ControlCapsule(QWidget):
     TEXT_X_OFF = 42.0
     TEXT_GAP = 6.0
     RIGHT_PAD = 8.0
+    WAVE_BARS = 5
+    WAVE_BAR_W = 2.5
+    WAVE_BAR_STEP = 5.0
+    WAVE_BASE_H = 4.0
+    WAVE_AMP_H = 11.0
+    WAVE_WEIGHTS = (0.72, 0.92, 1.0, 0.88, 0.68)
+    WAVE_FRESH_S = 0.16
 
     def __init__(self) -> None:
         super().__init__()
@@ -2546,6 +2553,14 @@ class ControlCapsule(QWidget):
         self._caption_final = False
         self._caption_shown_at = 0.0
         self._caption_hide_at = 0.0
+
+        # Real microphone envelope for the capsule waveform. Samples come from
+        # the voice pipeline at ~20 Hz; heights interpolate in _tick and decay
+        # to the resting baseline when no fresh sound arrives.
+        self._mic_level = 0.0
+        self._wave_hist = [0.0] * self.WAVE_BARS
+        self._wave_bars = [0.0] * self.WAVE_BARS
+        self._level_at = -1e9
 
         self._orb_rect: QRect | None = None
         self._pill_w = 230.0
@@ -2586,8 +2601,26 @@ class ControlCapsule(QWidget):
         return btn
 
     # -- visibility / capture ---------------------------------------------
+    def _wave_active(self) -> bool:
+        now = time.monotonic()
+        fresh = (now - self._level_at) <= self.WAVE_FRESH_S
+        if fresh and any(v > 0.01 for v in self._wave_hist):
+            return True
+        return any(v > 0.01 for v in self._wave_bars)
+
     def _anim_needed(self) -> bool:
-        return bool(self._caption_text) or self._state in ("listening", "processing", "thinking", "working")
+        # The capsule has no synthetic animation: only live captions, the real
+        # microphone waveform, or caption expiry need the 33 ms tick.
+        return bool(self._caption_text) or self._wave_active()
+
+    def _age_wave(self, now: float) -> None:
+        """Drop stale samples so a hidden capsule never reshows frozen peaks."""
+        if (now - self._level_at) <= self.WAVE_FRESH_S:
+            return
+        self._mic_level = 0.0
+        self._wave_hist = [0.0] * self.WAVE_BARS
+        self._wave_bars = [0.0] * self.WAVE_BARS
+        self._level_at = -1e9
 
     def _ensure_tick(self) -> None:
         """Run the 33 ms animation/expiry timer only while something moves."""
@@ -2598,6 +2631,7 @@ class ControlCapsule(QWidget):
             self._anim.stop()
 
     def show_capsule(self) -> None:
+        self._age_wave(time.monotonic())
         self._relayout()
         self.show()
         self.raise_()
@@ -2615,6 +2649,7 @@ class ControlCapsule(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._age_wave(time.monotonic())
         self._ensure_tick()
         if not self._capture_timer.isActive():
             self._capture_timer.start()
@@ -2661,15 +2696,85 @@ class ControlCapsule(QWidget):
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
+        if self._muted:
+            self._reset_wave()
         self._refresh_controls()
         self._relayout()
         self.update()
 
     def set_voice_mode(self, mode: str) -> None:
         self._voice_mode = _norm_voice_mode(mode)
+        if self._voice_mode == "typing":
+            self._reset_wave()
         self._refresh_controls()
         self._relayout()
         self.update()
+
+    def set_level(self, level: float) -> None:
+        """Feed one real microphone level (0..1) into the capsule waveform."""
+        try:
+            value = float(level)
+            if value != value:  # NaN
+                value = 0.0
+        except (TypeError, ValueError):
+            value = 0.0
+        value = max(0.0, min(1.0, value))
+        if self._mic_off():
+            return
+        now = time.monotonic()
+        if (now - self._level_at) > self.WAVE_FRESH_S:
+            # After a gap, old loud samples are stale: start a fresh window.
+            self._wave_hist = [0.0] * (self.WAVE_BARS - 1) + [value]
+        else:
+            self._wave_hist = self._wave_hist[1:] + [value]
+        self._mic_level = value
+        self._level_at = now
+        # Recording is cheap; the 33 ms tick smooths the bars and repaints.
+        # Silent samples (level 0) therefore do not repaint an idle capsule.
+        self._ensure_tick()
+
+    def _reset_wave(self) -> None:
+        self._mic_level = 0.0
+        self._wave_hist = [0.0] * self.WAVE_BARS
+        self._wave_bars = [0.0] * self.WAVE_BARS
+        self._level_at = -1e9
+        self._ensure_tick()
+
+    def _step_wave(self, now: float) -> bool:
+        """Advance the smoothed bars toward the latest real level samples.
+
+        Targets are the newest WAVE_BARS microphone readings (oldest → newest)
+        so the glyph behaves like a tiny history meter, not a synthetic sine.
+        Loudness rises quickly; release and stale-input decay are gentle.
+        """
+        fresh = (now - self._level_at) <= self.WAVE_FRESH_S
+        targets = self._wave_hist if fresh else [0.0] * self.WAVE_BARS
+        moving = False
+        for i, target in enumerate(targets):
+            cur = self._wave_bars[i]
+            if target >= cur:
+                nxt = cur + (target - cur) * 0.62
+            else:
+                nxt = cur + (target - cur) * 0.22
+            if abs(nxt) < 0.004:
+                nxt = 0.0
+            if abs(target - cur) > 0.003:
+                moving = True
+            self._wave_bars[i] = nxt
+        if not fresh and not any(v > 0.01 for v in self._wave_bars):
+            self._wave_hist = [0.0] * self.WAVE_BARS
+            self._mic_level = 0.0
+        return moving
+
+    def _bar_heights(self) -> list[float]:
+        """Pixel heights for the five capsule waveform bars (real level)."""
+        if self._mic_off():
+            return [3.2] * self.WAVE_BARS
+        out: list[float] = []
+        for i in range(self.WAVE_BARS):
+            v = max(0.0, min(1.0, self._wave_bars[i]))
+            out.append(self.WAVE_BASE_H + self.WAVE_AMP_H * self.WAVE_WEIGHTS[i] * v)
+        return out
 
     def set_drawing_count(self, count: int) -> None:
         try:
@@ -2832,6 +2937,7 @@ class ControlCapsule(QWidget):
 
     def _tick(self) -> None:
         now = time.monotonic()
+        self._step_wave(now)
         if self._caption_text and now >= self._caption_hide_at:
             self._caption_text = ""
             self._caption_final = False
@@ -2860,16 +2966,12 @@ class ControlCapsule(QWidget):
         p.setPen(QPen(QColor(27, 28, 32, 26), 1.0))
         p.drawPath(path)
 
-        now = time.monotonic()
         text, is_caption = self._display_text()
-        caption_live = is_caption and not self._caption_final
         mic_off = self._mic_off()
-        animating = (not mic_off) and (
-            caption_live or self._state in ("listening", "processing", "thinking", "working")
-        )
+        wave_on = any(v > 0.03 for v in self._wave_bars)
         if mic_off:
             bar_color = QColor("#b3b5bb")
-        elif is_caption or self._state == "listening":
+        elif wave_on or is_caption or self._state == "listening":
             bar_color = QColor(CORAL)
         elif self._state == "done":
             bar_color = QColor(MINT)
@@ -2883,22 +2985,11 @@ class ControlCapsule(QWidget):
         bx = pill.left() + 14.0
         cy = pill.center().y()
         p.setPen(Qt.PenStyle.NoPen)
-        if animating:
-            phase = 1.7 if self._state in ("processing", "thinking", "working") else 0.0
-            heights = [
-                6.0 + 11.0 * (0.5 + 0.5 * math.sin(now * 8.0 + i * 1.25 + phase))
-                for i in range(4)
-            ]
-        elif is_caption:
-            heights = [6.0, 12.0, 9.0, 5.0]
-        elif mic_off:
-            heights = [4.0, 4.0, 4.0, 4.0]
-        else:
-            heights = [5.0, 9.0, 7.0, 4.0]
+        heights = self._bar_heights()
         for i, h in enumerate(heights):
-            bar = QRectF(bx + i * 5.0, cy - h / 2.0, 2.5, h)
+            bar = QRectF(bx + i * self.WAVE_BAR_STEP, cy - h / 2.0, self.WAVE_BAR_W, h)
             bp = QPainterPath()
-            bp.addRoundedRect(bar, 1.25, 1.25)
+            bp.addRoundedRect(bar, self.WAVE_BAR_W / 2.0, self.WAVE_BAR_W / 2.0)
             p.fillPath(bp, bar_color)
 
         font = _font(11.5, QFont.Weight.Medium)
@@ -3206,6 +3297,9 @@ class AirDriveUi(QObject):
 
     def set_drawing_count(self, count: int) -> None:
         self.subtitles.set_drawing_count(count)
+
+    def set_level(self, level: float) -> None:
+        self.subtitles.set_level(level)
 
     def _on_capsule_mute(self, muted: bool) -> None:
         self.panel.set_muted(muted)
