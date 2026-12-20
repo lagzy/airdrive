@@ -2851,7 +2851,7 @@ class AirDriveEngine:
         return False
 
     def _voice_fast_stop(self, text: str) -> bool:
-        """V3: spoken stop on a partial bypasses decider/coalescing and stops now."""
+        """Spoken stop from a partial/final transcript bypasses the decider."""
         if getattr(self, "_shutdown_requested", False):
             return False
         if not self._task_active:
@@ -2861,7 +2861,7 @@ class AirDriveEngine:
         self._reset_fast_intent_state()
         self._clear_coalesced_steer()
         self._note_voice_partial_handled(text)
-        self._log(f"voice stop partial: {self._utterance_tag(text)}")
+        self._log(f"voice stop: {self._utterance_tag(text)}")
         try:
             self.stop_task()
         except Exception:
@@ -2929,6 +2929,23 @@ class AirDriveEngine:
         self.bridge.transcript.emit("you", text)
         self._log(f"voice final: {self._utterance_tag(text)}")
         self._voice_ok = True
+
+        # A final-only stop (no earlier partial stop intent, common with MiMo)
+        # must stop the active task directly instead of becoming steering text.
+        if self._task_active and self._is_voice_stop(text):
+            last = getattr(self, "_last_voice_steer", None)
+            if (
+                last is not None
+                and time.monotonic() - last[1] <= 6.0
+                and self._fuzzy_same(text, last[0])
+            ):
+                self._last_voice_steer = None
+                return
+            self._clear_coalesced_steer()
+            self._note_voice_partial_handled(text)
+            self._log(f"voice stop final: {self._utterance_tag(text)}")
+            self.stop_task()
+            return
 
         # S4: a partial-started Pi task ran speculatively until this final.
         # A matching final unblocks directly; a differing final must land as an

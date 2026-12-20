@@ -201,6 +201,83 @@ def test_voice_controller_forwards_fast_stop():
     assert pipe.fast_stop is called
 
 
+class IgnoreDecider:
+    name = "fake:ignore"
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def decide(self, questions, *, text: str = "", images=(), state=None):
+        from airdrive.core.decide.base import Answer
+
+        self.calls.append(text)
+        return [Answer(name=q.name, kind=q.kind, probability=0.05) for q in questions]
+
+
+class FinalOnlyStopSTT:
+    """Final streams the caption directly; no partial is ever scheduled."""
+
+    name = "fake:final-stop"
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        return "stop"
+
+    async def transcribe_stream(
+        self,
+        pcm: bytes,
+        rate: int,
+        *,
+        on_partial=None,
+        priority: str = "final",
+        utterance_id: str = "",
+        partial_seq: int = 0,
+    ):
+        if on_partial is not None:
+            on_partial("stop")
+        return "stop"
+
+
+def test_final_stop_fires_before_decider_when_no_partial_stop():
+    async def run() -> None:
+        decider = IgnoreDecider()
+        fast_seen: list[str] = []
+        intents: list[str] = []
+        finals: list[str] = []
+        partials: list[str] = []
+
+        def fast_stop(text: str) -> bool:
+            fast_seen.append(text)
+            return text == "stop"
+
+        async def source():
+            yield _chunk(0.15, amp=9000), RATE
+            await asyncio.sleep(0.01)
+            yield _chunk(0.15, amp=9000), RATE
+            await asyncio.sleep(0.05)
+            yield b"", RATE
+
+        pipe = VoicePipeline(
+            FinalOnlyStopSTT(),
+            decider,
+            partial_every_s=99.0,
+            early=False,
+            manual=lambda: True,
+            fast_stop=fast_stop,
+            on_intent=intents.append,
+            on_final=finals.append,
+            on_partial=partials.append,
+        )
+        await asyncio.wait_for(pipe.run(source()), 3.0)
+
+        assert fast_seen == ["stop"]
+        assert decider.calls == []  # stop bypasses the addressed decider
+        assert intents == [] and finals == []
+        assert partials == ["stop"]  # streamed caption still reaches the UI
+        assert "stop" in [ev.kind for ev in pipe.events]
+
+    asyncio.run(run())
+
+
 # ------------------------------------------------------- streaming / priority
 class StreamSTT:
     name = "fake:stream"

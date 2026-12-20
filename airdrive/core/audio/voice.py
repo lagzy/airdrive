@@ -89,7 +89,7 @@ def endpoint_hangover_ms(
 
 @dataclass
 class VoiceEvent:
-    kind: str  # partial | intent | final | ignored | stt_error
+    kind: str  # partial | intent | final | stop | ignored | stt_error
     text: str
     t: float  # seconds since pipeline start
     probability: float | None = None
@@ -216,9 +216,11 @@ class VoicePipeline:
     # of being transcribed, judged or emitted (VoiceController bumps it when
     # the user mutes; an explicit push-to-talk release is preserved).
     discard_epoch: Callable[[], int] | None = None
-    # Spoken stop while a task is running: called with each partial transcript
-    # before min_words / the decider. True marks the utterance fired and
-    # suppresses its intent/final (the callback itself stopped the task).
+    # Spoken stop while a task is running: called with each partial and final
+    # transcript before min_words / the addressed decider. True marks the
+    # utterance fired and suppresses its intent/final (the callback itself
+    # stopped the task). Final handling matters for slow cloud STT (MiMo),
+    # where a short "stop" often has only a late partial or final transcript.
     fast_stop: Callable[[str], bool] | None = None
     def _next_partial_seq(self) -> int:
         return next(_PARTIAL_SEQ)
@@ -847,6 +849,20 @@ class VoicePipeline:
         stt_ms = (time.perf_counter() - t0) * 1000
         if not text:
             return
+        # A final stop word is authoritative even when no partial fired it
+        # (MiMo short utterances / late partials) and bypasses the addressed
+        # decider just like partial fast_stop.
+        if self.fast_stop is not None:
+            try:
+                stop_fired = bool(self.fast_stop(text))
+            except Exception:
+                stop_fired = False
+            if stop_fired:
+                self._fired = True
+                self.events.append(
+                    VoiceEvent("stop", text, time.monotonic() - start, 1.0, stt_ms, 0.0)
+                )
+                return
         fired = self._fired
         if fired:
             p, dms = 1.0, 0.0

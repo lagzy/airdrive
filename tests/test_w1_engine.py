@@ -175,6 +175,24 @@ def test_v3_voice_fast_stop_only_with_active_task_and_redacts():
     assert "redacted" in logs
 
 
+def test_voice_final_stop_without_partial_intent_stops_active_task():
+    engine = _engine()
+    engine._task_active = True
+    brain = _FakeBrain()
+    engine._active_brain = brain
+    stops: list[bool] = []
+    engine.stop_task = lambda: stops.append(True)
+
+    asyncio.run(engine._voice_final("Stop"))
+
+    assert stops == [True]
+    assert brain.utterances == []
+    assert engine._last_voice_steer is not None
+    logs = [str(c[0]) for c in engine.bridge.log.calls]
+    assert any("voice stop final" in line and "redacted" in line for line in logs)
+    assert all("Stop" not in line for line in logs)
+
+
 def test_v3_start_voice_passes_fast_stop_callback(monkeypatch):
     created: list[dict] = []
 
