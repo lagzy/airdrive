@@ -98,6 +98,34 @@ def test_controller_validation_allows_imaging_and_blocks_escape_paths():
             script_runner.validate_controller_code(code)
 
 
+def test_controller_validation_allows_frame_wait_and_held_input_methods():
+    valid = (
+        "import numpy as np\n"
+        "def run(api):\n"
+        "    frame = api.next_frame(timeout_ms=50)\n"
+        "    prev = api.grab()\n"
+        "    frame, changed = api.wait_change(prev, region=(0, 0, 10, 10), threshold=12, timeout_ms=50)\n"
+        "    api.key_down('right')\n"
+        "    api.key_up('right')\n"
+        "    api.release_keys()\n"
+        "    api.mouse_down(10, 10, button='left')\n"
+        "    api.mouse_up()\n"
+        "    api.move(10, 10, duration_ms=32)\n"
+        "    return changed\n"
+    )
+    assert script_runner.validate_controller_code(valid) == valid
+    for name in (
+        "next_frame",
+        "wait_change",
+        "key_down",
+        "key_up",
+        "release_keys",
+        "mouse_down",
+        "mouse_up",
+    ):
+        assert name in script_runner._PUBLIC_API_ATTRS
+
+
 def test_controller_preflight_rejects_missing_imports_before_running():
     with pytest.raises(script_runner.ControllerValidationError, match="undefined name 'np'"):
         script_runner.validate_controller_code(

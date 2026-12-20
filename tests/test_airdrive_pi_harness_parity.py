@@ -99,6 +99,22 @@ def test_drive_prompt_has_collaboration_safety_recovery_and_budget():
     assert "desktop_sequence" in prompt
     assert "desktop_controller" in prompt
     assert "Handle any start/play/continue/game-over/menu prompt" in prompt
+    assert "never hardcode stale screen coordinates" in prompt
+    assert "next_frame" in prompt
+    assert "wait_change" in prompt
+    assert "never spam inputs on stale frames" in prompt
+    assert "key_down" in prompt
+    assert "key_up" in prompt
+    assert "release_keys" in prompt
+    assert "never flip directions every frame" in prompt
+    assert "mouse_down" in prompt
+    assert "mouse_up" in prompt
+    assert "auto-release on exit" in prompt
+    assert "api.state persists" in prompt
+    assert "~15-30 fps" in prompt
+    assert "does not change the screen" in prompt
+    assert "detect_grid" in prompt
+    assert "cell_fractions" in prompt
     assert "10-15s run" in prompt
     assert "auto-stopped as stalled" in prompt
     assert "Verify the result after navigation, sending, deleting, payments, or dismissing dialogs" in prompt

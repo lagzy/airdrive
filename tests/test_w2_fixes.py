@@ -187,8 +187,12 @@ def test_live_sequence_stops_after_unverified_mutating_step(monkeypatch):
             "seq1",
         )
         steps = res["details"]["steps"]
+        assert res["isError"] is True
+        assert res["details"]["ok"] is False
         assert res["details"]["stopped"] is True
         assert len(steps) == 1 and steps[0]["unverified"] is True
+        assert steps[0]["ok"] is False
+        assert steps[0]["verification"]["status"] == "unverified"
         assert "outcome unverified" in res["text"]
 
     asyncio.run(go())

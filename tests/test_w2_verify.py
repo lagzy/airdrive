@@ -647,6 +647,91 @@ def test_sequence_runs_verification_and_records_each_mutating_step(monkeypatch):
     asyncio.run(go())
 
 
+def test_sequence_unverified_final_step_is_warning_not_failure(monkeypatch):
+    blank = _jpeg()
+    changed_a = _jpeg(box=(10, 10, 80, 60))
+    changed_b = _jpeg(box=(40, 40, 160, 120))
+    frames = [
+        _frame(blank, 1),
+        _frame(changed_a, 2),
+        _frame(changed_b, 3),
+        _frame(changed_b, 4),
+    ]
+    engine = _VerifyEngine(
+        frames=frames,
+        ocr_results=[_ocr_result("Name:"), _ocr_result("Name: hello")],
+    )
+    monkeypatch.setattr(pi_tools, "foreground_window_info", lambda: dict(engine.fg))
+    executor = _FakeExecutor(engine)
+    host, _ = _host(engine, executor=executor)
+
+    async def go():
+        res = await host.call(
+            "desktop_sequence",
+            {
+                "steps": [
+                    {"tool": "desktop_click", "args": {"x": 10, "y": 10}},
+                    {"tool": "desktop_type", "args": {"text": "hello"}},
+                    {"tool": "desktop_keys", "args": {"keys": "return"}},
+                ]
+            },
+            "s-final",
+        )
+        assert not res["isError"], res
+        assert res["details"]["ok"] is True
+        assert res["details"]["stopped"] is False
+        steps = res["details"]["steps"]
+        assert len(steps) == 3
+        assert all(step["ok"] for step in steps)
+        assert steps[0]["verification"]["status"] == "verified"
+        assert steps[1]["verification"]["status"] == "verified"
+        last = steps[2]
+        assert last["tool"] == "desktop_keys"
+        assert last["unverified"] is True
+        assert last["verification"]["status"] == "unverified"
+        assert last["warning"]
+        assert "error" not in last
+        assert "ERROR" not in res["text"]
+        assert "ok (unverified)" in res["text"]
+        assert "stopped" not in res["text"].lower()
+        assert [c[0].verb for c in executor.calls] == ["click", "type", "press"]
+
+    asyncio.run(go())
+
+
+def test_sequence_unverified_non_final_step_still_stops(monkeypatch):
+    blank = _jpeg()
+    same = _frame(blank, 1)
+    engine = _VerifyEngine(frames=[same, _frame(blank, 2)])
+    monkeypatch.setattr(pi_tools, "foreground_window_info", lambda: dict(engine.fg))
+    executor = _FakeExecutor(engine)
+    host, _ = _host(engine, executor=executor)
+
+    async def go():
+        res = await host.call(
+            "desktop_sequence",
+            {
+                "steps": [
+                    {"tool": "desktop_click", "args": {"x": 10, "y": 10}},
+                    {"tool": "desktop_keys", "args": {"keys": "return"}},
+                ]
+            },
+            "s-nonfinal",
+        )
+        assert res["isError"] is True
+        assert res["details"]["ok"] is False
+        assert res["details"]["stopped"] is True
+        steps = res["details"]["steps"]
+        assert len(steps) == 1
+        assert steps[0]["unverified"] is True and steps[0]["ok"] is False
+        assert steps[0]["verification"]["status"] == "unverified"
+        assert "Sequence stopped at step 1 of 2" in res["text"]
+        assert "outcome unverified" in res["text"]
+        assert [c[0].verb for c in executor.calls] == ["click"]
+
+    asyncio.run(go())
+
+
 def test_pause_hook_runs_before_alive_check_and_after_gate():
     class _PauseStopEngine(_VerifyEngine):
         async def _wait_if_paused(self):

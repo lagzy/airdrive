@@ -417,6 +417,36 @@ def test_controller_sandbox_blocks_module_escapes_and_api_tampering():
     assert not hasattr(pil.Image, "open")
 
 
+def test_controller_allows_safe_import_alias_and_hasattr_but_hides_private_api():
+    cfg = _config(seconds=5.0)
+    api = script_runner.ControllerAPI(
+        cfg,
+        backend=_Backend(),
+        capture=_Capture(),
+    )
+    try:
+        code = (
+            "import math\n"
+            "def run(api):\n"
+            "    import math as _m\n"
+            "    return (\n"
+            "        str(_m.floor(1.9))\n"
+            "        + ',' + str(hasattr(api, 'release_keys'))\n"
+            "        + ',' + str(hasattr(api, '_api'))\n"
+            "        + ',' + str(hasattr(api, '__class__'))\n"
+            "    )\n"
+        )
+        out = script_runner._run_script(code, cfg, api=api)
+        assert out["ok"] is True, out
+        assert out["result"] == "1,True,False,False"
+        with pytest.raises(script_runner.ControllerValidationError):
+            script_runner.validate_controller_code(
+                "def run(api):\n    return getattr(api, 'press')\n"
+            )
+    finally:
+        api.close()
+
+
 def test_controller_facade_runs_safe_numpy_and_pil_from_worker():
     async def main():
         await script_runner.close_controller_sessions()
@@ -494,3 +524,398 @@ def test_vision_grid_and_bfs_limits_reject_huge_inputs():
         api.sample_grid(arr, (0, 0, 100, 100), 10**6, 10**6)
     with pytest.raises(ValueError, match="too large"):
         api.bfs((0, 0), (1, 1), lambda y, x: False, 10**5, 10**5)
+
+
+def test_next_frame_shared_skips_heartbeat_and_timeout_returns_latest():
+    import threading
+
+    from PIL import Image
+
+    from airdrive.core.capture.shared import SharedFrameWriter
+
+    writer = SharedFrameWriter.create(64, 48, slots=3)
+    api = None
+    try:
+        first_img = Image.new("RGB", (64, 48), (10, 20, 30))
+        writer.write(first_img)
+        cfg = _config(
+            frame_width=64,
+            frame_height=48,
+            seconds=10.0,
+            shared_frame_name=writer.name,
+        )
+        api = script_runner.ControllerAPI(
+            cfg, backend=_Backend(), capture=_Capture()
+        )
+        first = api.grab()
+        assert first.shape == (48, 64, 3)
+        assert tuple(int(v) for v in first[0, 0]) == (10, 20, 30)
+        assert api.stats()["backend"] == "shared"
+
+        # Republishing an identical heartbeat frame must not end the wait.
+        writer.write(first_img)
+
+        def publish_changed():
+            time.sleep(0.04)
+            writer.write(Image.new("RGB", (64, 48), (210, 40, 50)))
+
+        thread = threading.Thread(target=publish_changed)
+        thread.start()
+        t0 = time.monotonic()
+        newest = api.next_frame(timeout_ms=1000)
+        elapsed = time.monotonic() - t0
+        thread.join()
+        assert tuple(int(v) for v in newest[0, 0]) == (210, 40, 50)
+        assert newest.flags.writeable is True
+        assert elapsed < 0.8, elapsed
+
+        # On timeout the newest frame (even an identical republish) returns.
+        writer.write(Image.new("RGB", (64, 48), (210, 40, 50)))
+        t0 = time.monotonic()
+        same = api.next_frame(timeout_ms=60)
+        elapsed = time.monotonic() - t0
+        assert same.shape == (48, 64, 3)
+        assert tuple(int(v) for v in same[0, 0]) == (210, 40, 50)
+        assert elapsed >= 0.03, elapsed
+        assert api.stats()["backend"] == "shared"
+    finally:
+        if api is not None:
+            api.close()
+        writer.close()
+
+
+def test_wait_change_ignores_noise_and_detects_meaningful_region_change():
+    import numpy as np
+    from PIL import Image
+
+    from airdrive.core.capture.shared import SharedFrameWriter
+
+    writer = SharedFrameWriter.create(64, 48, slots=3)
+    api = None
+    try:
+        writer.write(Image.new("RGB", (64, 48), (20, 30, 40)))
+        cfg = _config(
+            frame_width=64,
+            frame_height=48,
+            seconds=10.0,
+            shared_frame_name=writer.name,
+        )
+        api = script_runner.ControllerAPI(
+            cfg, backend=_Backend(), capture=_Capture()
+        )
+        prev = api.grab()
+
+        noisy = np.array(prev, copy=True)
+        noisy[10, 10] = (255, 255, 255)
+        writer.write(Image.fromarray(noisy))
+        frame, changed = api.wait_change(prev, timeout_ms=80, threshold=12)
+        assert changed is False
+        assert frame.shape == prev.shape
+
+        # Change an 8x8 block inside the requested region (64 pixels).
+        block = np.array(prev, copy=True)
+        block[0:8, 0:8] = (240, 240, 240)
+        writer.write(Image.fromarray(block))
+        frame2, changed2 = api.wait_change(
+            prev, region=(0, 0, 32, 32), timeout_ms=500, threshold=12
+        )
+        assert changed2 is True
+        assert tuple(int(v) for v in frame2[0, 0]) == (240, 240, 240)
+    finally:
+        if api is not None:
+            api.close()
+        writer.close()
+
+
+def test_next_frame_and_wait_change_fall_back_to_capture_without_shared():
+    class _ChangingCapture(_Capture):
+        def __init__(self):
+            super().__init__()
+            from PIL import Image
+
+            self.images = [
+                Image.new("RGB", (64, 48), (1, 2, 3)),
+                Image.new("RGB", (64, 48), (200, 10, 10)),
+                Image.new("RGB", (64, 48), (200, 10, 10)),
+            ]
+            self.index = 0
+
+        def grab_fresh(self, display, max_edge=1280):
+            idx = min(self.index, len(self.images) - 1)
+            self.index += 1
+            return self.images[idx].copy()
+
+    api = script_runner.ControllerAPI(
+        _config(frame_width=64, frame_height=48, seconds=10.0),
+        backend=_Backend(),
+        capture=_ChangingCapture(),
+    )
+    try:
+        first = api.next_frame(timeout_ms=1000)
+        assert tuple(int(v) for v in first[0, 0]) == (1, 2, 3)
+        assert api.stats()["backend"] == "fake"
+        changed_frame, changed = api.wait_change(first, timeout_ms=500)
+        assert changed is True
+        assert tuple(int(v) for v in changed_frame[0, 0]) == (200, 10, 10)
+        same_frame, unchanged = api.wait_change(changed_frame, timeout_ms=60)
+        assert unchanged is False
+        assert tuple(int(v) for v in same_frame[0, 0]) == (200, 10, 10)
+    finally:
+        api.close()
+
+
+def test_key_down_up_release_keys_tracks_and_releases_in_reverse():
+    backend = _Backend()
+    api = script_runner.ControllerAPI(
+        _config(seconds=10.0), backend=backend, capture=_Capture()
+    )
+    try:
+        api.key_down("left")
+        assert [(ev.kind, ev.key) for ev in backend.events] == [("key_down", "left")]
+        assert api.counts["keys"] == 1
+        assert api.stats()["held_keys"] == 1
+        # Holding an already-held key is idempotent.
+        api.key_down("left")
+        assert len(backend.events) == 1 and api.counts["keys"] == 1
+
+        api.key_down("shift+w")
+        assert [(ev.kind, ev.key) for ev in backend.events[-2:]] == [
+            ("key_down", "shift"),
+            ("key_down", "w"),
+        ]
+        assert int(backend.events[-1].flags) & 0x00020000
+        assert api.counts["keys"] == 3
+        assert api.stats()["held_keys"] == 3
+
+        api.key_up("w")
+        assert backend.events[-1].kind == "key_up" and backend.events[-1].key == "w"
+        assert int(backend.events[-1].flags) & 0x00020000
+        assert api.stats()["held_keys"] == 2
+
+        api.key_down("up")
+        before_release = len(backend.events)
+        api.release_keys()
+        released = [
+            (ev.kind, ev.key) for ev in backend.events[before_release:]
+        ]
+        assert released == [
+            ("key_up", "up"),
+            ("key_up", "shift"),
+            ("key_up", "left"),
+        ]
+        assert api.stats()["held_keys"] == 0
+        # Releasing again or releasing an unheld key is a no-op.
+        count = len(backend.events)
+        api.release_keys()
+        api.key_up("w")
+        assert len(backend.events) == count
+
+        for bad in ("ctrl+w", "w+ctrl", "definitelynotakey", ""):
+            with pytest.raises(ValueError):
+                api.key_down(bad)
+            with pytest.raises(ValueError):
+                api.key_up(bad)
+        assert api.stats()["held_keys"] == 0
+    finally:
+        api.close()
+
+
+def test_key_and_mouse_release_unconditionally_and_on_lifecycle(monkeypatch):
+    backend = _Backend()
+    api = script_runner.ControllerAPI(
+        _config(seconds=10.0, owner_pid=4242),
+        backend=backend,
+        capture=_Capture(),
+    )
+    try:
+        monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 0)
+        monkeypatch.setattr(script_runner, "point_is_own_window", lambda x, y, pid: False)
+        api.key_down("a")
+        # Focus moving to AirDrive blocks new holds but never releases.
+        monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 4242)
+        with pytest.raises(RuntimeError, match="keyboard focus"):
+            api.key_down("b")
+        api.key_up("a")
+        assert (backend.events[-1].kind, backend.events[-1].key) == ("key_up", "a")
+
+        monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 0)
+        api.key_down("b")
+        monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 4242)
+        api.release_keys()
+        assert (backend.events[-1].kind, backend.events[-1].key) == ("key_up", "b")
+
+        # A failing hold rolls back the keys it already pressed.
+        class _FlakyKeyBackend(_Backend):
+            def post(self, event):
+                if event.kind == "key_down" and event.key == "w":
+                    raise RuntimeError("backend rejected key")
+                super().post(event)
+
+        flaky = _FlakyKeyBackend()
+        flaky_api = script_runner.ControllerAPI(
+            _config(seconds=10.0), backend=flaky, capture=_Capture()
+        )
+        with pytest.raises(RuntimeError, match="rejected key"):
+            flaky_api.key_down("shift+w")
+        assert [(ev.kind, ev.key) for ev in flaky.events] == [
+            ("key_down", "shift"),
+            ("key_up", "shift"),
+        ]
+        assert flaky_api.stats()["held_keys"] == 0
+        flaky_api.close()
+
+        # Stop releases held input immediately.
+        monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 0)
+        api.key_down("left")
+        api.mouse_down(10, 10)
+        api.request_stop("user stop")
+        key_up_event, mouse_up_event = backend.events[-2:]
+        assert (key_up_event.kind, key_up_event.key) == ("key_up", "left")
+        assert (mouse_up_event.kind, mouse_up_event.button) == ("mouse_up", "left")
+        assert api.stats()["held_keys"] == 0
+        assert api.stats()["held_buttons"] == 0
+        with pytest.raises(script_runner.ControllerStopped):
+            api.grab()
+
+        # Finish releases held keys too.
+        fresh_backend = _Backend()
+        finish_api = script_runner.ControllerAPI(
+            _config(seconds=10.0), backend=fresh_backend, capture=_Capture()
+        )
+        finish_api.key_down("right")
+        with pytest.raises(script_runner.ControllerFinished):
+            finish_api.finish("done")
+        assert (fresh_backend.events[-1].kind, fresh_backend.events[-1].key) == (
+            "key_up",
+            "right",
+        )
+        finish_api.close()
+
+        # Close releases anything still held.
+        close_backend = _Backend()
+        close_api = script_runner.ControllerAPI(
+            _config(seconds=10.0), backend=close_backend, capture=_Capture()
+        )
+        close_api.key_down("left")
+        close_api.mouse_down(10, 10)
+        close_api.close()
+        assert any(
+            ev.kind == "key_up" and ev.key == "left" for ev in close_backend.events
+        )
+        assert any(
+            ev.kind == "mouse_up" and ev.button == "left"
+            for ev in close_backend.events
+        )
+        assert close_api.stats()["held_keys"] == 0
+        assert close_api.stats()["held_buttons"] == 0
+    finally:
+        api.close()
+
+
+def test_mouse_down_up_position_and_move_interpolation(monkeypatch):
+    backend = _Backend()
+    api = script_runner.ControllerAPI(
+        _config(seconds=10.0),
+        backend=backend,
+        capture=_Capture(),
+    )
+    try:
+        monkeypatch.setattr(script_runner, "point_is_own_window", lambda x, y, pid: False)
+        api.mouse_down(640, 360)
+        down = backend.events[-1]
+        assert (down.kind, down.x, down.y, down.button) == (
+            "mouse_down",
+            960.0,
+            540.0,
+            "left",
+        )
+        assert api.stats()["held_buttons"] == 1
+        assert api.counts["mouse"] == 1
+        # Duplicate mouse_down is idempotent.
+        api.mouse_down(640, 360)
+        assert len(backend.events) == 1 and api.counts["mouse"] == 1
+
+        api.mouse_up()
+        up = backend.events[-1]
+        assert (up.kind, up.x, up.y, up.button) == (
+            "mouse_up",
+            960.0,
+            540.0,
+            "left",
+        )
+        assert api.stats()["held_buttons"] == 0
+
+        api.mouse_down(100, 100, button="right")
+        assert (backend.events[-1].x, backend.events[-1].y) == (150.0, 150.0)
+        api.mouse_up(button="right")
+        assert (backend.events[-1].x, backend.events[-1].y) == (150.0, 150.0)
+        assert backend.events[-1].button == "right"
+
+        # Smooth move interpolates from the last position in ~16ms steps.
+        api.move(0, 0)
+        before = len(backend.events)
+        api.move(100, 200, duration_ms=64)
+        moves = [ev for ev in backend.events[before:] if ev.kind == "mouse_move"]
+        assert len(moves) == 4
+        assert (moves[-1].x, moves[-1].y) == (150.0, 300.0)
+        assert moves[0].x < 150.0 and moves[0].y < 300.0
+        assert api.counts["mouse"] == 4  # left down, right down, instant move, smooth move
+
+        with pytest.raises(ValueError):
+            api.mouse_down(10, 10, button="thumb")
+        with pytest.raises(ValueError):
+            api.mouse_up(button="thumb")
+        with pytest.raises(ValueError):
+            api.mouse_up(x=10)
+        with pytest.raises(ValueError):
+            api.move(10, 10, duration_ms=-1)
+        with pytest.raises(ValueError):
+            api.move(10, 10, duration_ms=10_000)
+    finally:
+        api.close()
+
+
+def test_move_with_held_button_emits_mouse_drag(monkeypatch):
+    backend = _Backend()
+    api = script_runner.ControllerAPI(
+        _config(seconds=10.0),
+        backend=backend,
+        capture=_Capture(),
+    )
+    try:
+        monkeypatch.setattr(script_runner, "point_is_own_window", lambda x, y, pid: False)
+        api.mouse_down(100, 100)
+        before = len(backend.events)
+        api.move(140, 100, duration_ms=48)
+        after = backend.events[before:]
+        drags = [ev for ev in after if ev.kind == "mouse_drag"]
+        moves = [ev for ev in after if ev.kind == "mouse_move"]
+        assert len(drags) == 3
+        assert not moves
+        assert drags[-1].button == "left"
+        api.mouse_up()
+        assert api.stats()["held_buttons"] == 0
+        assert backend.events[-1].kind == "mouse_up"
+    finally:
+        api.close()
+
+
+def test_mouse_down_refuses_airdrive_own_window(monkeypatch):
+    backend = _Backend()
+    monkeypatch.setattr(
+        script_runner,
+        "point_is_own_window",
+        lambda x, y, pid: int(pid) == 4242 and abs(float(x) - 960.0) < 1 and abs(float(y) - 540.0) < 1,
+    )
+    api = script_runner.ControllerAPI(
+        _config(seconds=5.0, owner_pid=4242),
+        backend=backend,
+        capture=_Capture(),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="AirDrive's own window"):
+            api.mouse_down(640, 360)
+        assert backend.events == []
+        assert api.stats()["held_buttons"] == 0
+    finally:
+        api.close()

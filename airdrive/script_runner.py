@@ -26,6 +26,7 @@ import os
 import subprocess
 import symtable
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -42,7 +43,13 @@ MAX_LOG_CHARS = 2_000
 MAX_TYPED_CHARS = 1_000
 MAX_HOLD_MS = 2_000
 MAX_DRAG_MS = 5_000
+MAX_MOVE_MS = 2_000
 DEFAULT_HOLD_MS = 30
+# wait_change only reports a meaningful change: a single noisy pixel must not
+# count. A region counts as changed when at least max(16, 0.05% of its pixels)
+# differ above the threshold.
+CHANGE_MIN_PIXELS = 16.0
+CHANGE_MIN_FRACTION = 0.0005
 # A long controller call that has already sent input and then goes this long
 # without any new input is almost always stuck on an unrecognized screen
 # (start/menu/game-over prompt) or a broken detection loop. Stop it early so
@@ -594,8 +601,8 @@ def validate_controller_code(code: Any) -> str:
                     raise ControllerValidationError(
                         f"line {line}: import {alias.name!r} is not allowed; only screen/input + math/imaging imports are available"
                     )
-                if alias.asname and str(alias.asname).startswith("_"):
-                    raise ControllerValidationError(f"line {line}: import alias {alias.asname!r} is not allowed")
+                # Aliasing an allow-listed module (even as ``_m``) is safe: the
+                # facade only exposes allowed attributes.
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 raise ControllerValidationError(f"line {line}: relative imports are not allowed")
@@ -610,8 +617,6 @@ def validate_controller_code(code: Any) -> str:
                     raise ControllerValidationError(f"line {line}: star imports are not allowed")
                 if name.startswith("_") or name in BLOCKED_NAMES or name in BLOCKED_ATTRS:
                     raise ControllerValidationError(f"line {line}: import name {name!r} is not allowed")
-                if alias.asname and str(alias.asname).startswith("_"):
-                    raise ControllerValidationError(f"line {line}: import alias {alias.asname!r} is not allowed")
                 if mod == "numpy" and name not in SAFE_NUMPY_ATTRS:
                     raise ControllerValidationError(
                         f"line {line}: numpy attribute {name!r} is not allowed in controllers"
@@ -715,14 +720,21 @@ _PUBLIC_API_ATTRS = frozenset(
         "frame_width",
         "grab",
         "grab_roi",
+        "key_down",
+        "key_up",
         "log",
         "match_template",
+        "motion_components",
+        "mouse_down",
+        "mouse_up",
         "move",
+        "next_frame",
         "press",
         "press_edge",
         "progress",
         "range_mask",
         "read_screen",
+        "release_keys",
         "sample_grid",
         "scroll",
         "sleep",
@@ -731,6 +743,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "stop_requested",
         "top_colors",
         "type_text",
+        "wait_change",
     }
 )
 
@@ -743,10 +756,13 @@ class _ControllerFacade:
     def __init__(self, api) -> None:
         object.__setattr__(self, "_api", api)
 
-    def __getattr__(self, name: str):
+    def __getattribute__(self, name: str):
+        # Block private/dunder names even through hasattr() probing; only the
+        # explicit public controller API is readable.
         if not isinstance(name, str) or name.startswith("_") or name not in _PUBLIC_API_ATTRS:
             raise AttributeError(name)
-        return getattr(self._api, name)
+        api = object.__getattribute__(self, "_api")
+        return getattr(api, name)
 
     def __setattr__(self, name, value) -> None:
         raise AttributeError("the controller api object is read-only")
@@ -872,6 +888,7 @@ def _safe_builtins(print_fn) -> dict[str, Any]:
         "float",
         "frozenset",
         "hash",
+        "hasattr",
         "hex",
         "int",
         "isinstance",
@@ -1022,6 +1039,13 @@ class ControllerAPI:
         self._screen_changes = 0
         self._capture_backend = "shared" if self._shared_name else "unknown"
         self._last_press_edge: str | None = None
+        # Held input state for key_down/key_up/mouse_down/mouse_up. A
+        # controller that holds a key/button keeps it down across API calls
+        # until it releases it or the run/close/stop tears input down.
+        self._held_keys = None
+        self._held_buttons: dict[str, tuple[float, float]] = {}
+        self._mouse_pos: tuple[float, float] | None = None
+        self._input_lock = threading.RLock()
         self.counts: dict[str, int] = {
             "frames": 0,
             "keys": 0,
@@ -1035,6 +1059,9 @@ class ControllerAPI:
         self._stop_flag = True
         if reason:
             self._stop_reason = str(reason)
+        # Release held input immediately: a controller stuck in pure Python
+        # computation may never reach check_stop/close before the worker dies.
+        self._release_all_input()
 
     def _mark_input(self, kind: str = "input", detail: str = "") -> None:
         self._inputs_sent += 1
@@ -1047,19 +1074,23 @@ class ControllerAPI:
         except Exception:
             pass
 
+    def _raise_stopped(self, message: str) -> None:
+        self._release_all_input()
+        raise ControllerStopped(message)
+
     def check_stop(self) -> None:
         if self._stop_flag:
-            raise ControllerStopped(self._stop_reason or "stopped by user")
+            self._raise_stopped(self._stop_reason or "stopped by user")
         if self._stop_file is not None:
             try:
                 if self._stop_file.exists():
-                    raise ControllerStopped("stopped by user")
+                    self._raise_stopped("stopped by user")
             except OSError:
                 pass
         now = float(self._clock())
         elapsed = now - self._start
         if self.seconds > 0 and elapsed >= self.seconds:
-            raise ControllerStopped(f"controller time limit ({self.seconds:g}s) reached")
+            self._raise_stopped(f"controller time limit ({self.seconds:g}s) reached")
         if (
             self._inputs_sent > 0
             and self.seconds > NO_INPUT_STALL_SECONDS
@@ -1067,7 +1098,7 @@ class ControllerAPI:
             and (now - self._last_input_at) >= NO_INPUT_STALL_SECONDS
         ):
             idle = now - self._last_input_at
-            raise ControllerStopped(
+            self._raise_stopped(
                 f"controller stalled: no keyboard/mouse input for {idle:.0f}s after "
                 f"{self._inputs_sent} earlier input action(s). The app/game may not be active "
                 "(start/menu/game-over prompt?) or the controller got stuck on an unchanged "
@@ -1085,7 +1116,7 @@ class ControllerAPI:
         ):
             static_idle = now - max(self._last_change_at, self._last_input_at)
             if static_idle >= STATIC_STALL_SECONDS:
-                raise ControllerStopped(
+                self._raise_stopped(
                     f"controller stalled: screen unchanged and no input for {static_idle:.1f}s "
                     f"after {self._inputs_sent} input action(s) ({self.counts['frames']} frames). "
                     "The app/game is probably showing a start/menu/game-over prompt or the "
@@ -1175,6 +1206,7 @@ class ControllerAPI:
         return self._capture
 
     def close(self) -> None:
+        self._release_all_input()
         reader = self._shared_reader
         self._shared_reader = None
         if reader is not None:
@@ -1224,6 +1256,159 @@ class ControllerAPI:
         if len(keys) == 2 and keys[0] == "shift":
             return "+".join(keys)
         raise ValueError("only a single key or shift+key is allowed in controller scripts")
+
+    def _held_key_state(self):
+        if self._held_keys is None:
+            from .core.act.events import HeldState
+
+            self._held_keys = HeldState()
+        return self._held_keys
+
+    def _release_held_keys(self) -> None:
+        """Best-effort key_up for every held key, in reverse press order."""
+        held = self._held_keys
+        if held is None or not held.keys:
+            return
+        backend = self._backend
+        if backend is None:
+            held.keys.clear()
+            return
+        from .core.act.events import OSEvent
+        from .core.act.keys import KEY_CODES
+
+        with self._input_lock:
+            while held.keys:
+                name = held.keys.pop()
+                try:
+                    backend.post(
+                        OSEvent(
+                            "key_up",
+                            keycode=KEY_CODES[name],
+                            key=name,
+                            flags=held.flags,
+                        )
+                    )
+                except Exception:
+                    pass
+
+    def _release_held_buttons(self) -> None:
+        """Best-effort mouse_up for every held button, in reverse press order."""
+        if not self._held_buttons:
+            return
+        from .core.act.events import OSEvent
+
+        backend = self._backend
+        with self._input_lock:
+            for btn in reversed(list(self._held_buttons.keys())):
+                pos = self._held_buttons.pop(btn, None)
+                if backend is None:
+                    continue
+                try:
+                    backend.post(
+                        OSEvent(
+                            "mouse_up",
+                            x=pos[0] if pos else None,
+                            y=pos[1] if pos else None,
+                            button=btn,
+                        )
+                    )
+                except Exception:
+                    pass
+
+    def _release_all_input(self) -> None:
+        """Release held keys and mouse buttons (never raises, safe to repeat)."""
+        self._release_held_keys()
+        self._release_held_buttons()
+
+    def key_down(self, key: str) -> None:
+        """Hold ``key`` (or ``shift+key``) down until key_up/release_keys/close."""
+        self.check_stop()
+        from .core.act.events import OSEvent
+        from .core.act.keys import KEY_CODES
+        from .core.commands import Command
+
+        combo = self._keys_for_press(key)
+        keys = combo.split("+")
+        self._check_keyboard_focus()
+        self._check_controller_safety(Command("press", {"keys": keys}, f"press {combo}"))
+        backend = self._get_backend()
+        held = self._held_key_state()
+        pressed: list[str] = []
+        try:
+            with self._input_lock:
+                # Re-check under the lock so a stop racing this call cannot
+                # leave a freshly held key behind.
+                self.check_stop()
+                for name in keys:
+                    if name in held.keys:
+                        continue
+                    held.keys.append(name)
+                    try:
+                        backend.post(
+                            OSEvent(
+                                "key_down",
+                                keycode=KEY_CODES[name],
+                                key=name,
+                                flags=held.flags,
+                            )
+                        )
+                    except Exception:
+                        held.keys.remove(name)
+                        raise
+                    pressed.append(name)
+        except Exception:
+            # A partial or failed hold must never leave keys stuck.
+            self._release_held_keys()
+            raise
+        if pressed:
+            self.counts["keys"] += len(pressed)
+            self._mark_input("key_down", combo)
+
+    def key_up(self, key: str) -> None:
+        """Release a key (or shift+key) held by key_down.
+
+        Releases are unconditional: they skip stop/time/focus/safety gates so
+        a held key can always come back up even after focus moves away.
+        """
+        from .core.act.events import OSEvent
+        from .core.act.keys import KEY_CODES
+
+        combo = self._keys_for_press(key)
+        keys = combo.split("+")
+        held = self._held_keys
+        if held is None or not any(name in held.keys for name in keys):
+            return
+        backend = self._backend or self._get_backend()
+        released: list[str] = []
+        try:
+            with self._input_lock:
+                for name in reversed(keys):
+                    if name not in held.keys:
+                        continue
+                    idx = held.keys.index(name)
+                    held.keys.pop(idx)
+                    try:
+                        backend.post(
+                            OSEvent(
+                                "key_up",
+                                keycode=KEY_CODES[name],
+                                key=name,
+                                flags=held.flags,
+                            )
+                        )
+                    except Exception:
+                        held.keys.insert(idx, name)
+                        raise
+                    released.append(name)
+        except Exception:
+            self._release_held_keys()
+            raise
+        if released:
+            self._mark_input("key_up", combo)
+
+    def release_keys(self) -> None:
+        """Release every key currently held by key_down (always safe to call)."""
+        self._release_held_keys()
 
     def press(self, key: str, hold_ms: float = DEFAULT_HOLD_MS) -> None:
         """Press a key (or shift+key) for hold_ms milliseconds."""
@@ -1294,15 +1479,111 @@ class ControllerAPI:
                 return
             time.sleep(min(remaining, 0.05))
 
-    def move(self, x: float, y: float) -> None:
+    def move(self, x: float, y: float, duration_ms: float = 0) -> None:
+        """Move the pointer to (x, y), interpolating smoothly when duration_ms > 0."""
         self.check_stop()
         from .core.act.events import OSEvent
 
+        try:
+            duration = float(duration_ms)
+        except (TypeError, ValueError):
+            raise ValueError("duration_ms must be a number") from None
+        if not math.isfinite(duration) or duration < 0 or duration > MAX_MOVE_MS:
+            raise ValueError(f"duration_ms must be between 0 and {MAX_MOVE_MS}")
         gx, gy = self._to_global(x, y)
         self._check_not_own_window(gx, gy, "mouse move")
-        self._get_backend().post(OSEvent("mouse_move", x=gx, y=gy))
+        backend = self._get_backend()
+        start = self._mouse_pos
+        held_buttons = list(self._held_buttons.keys())
+
+        def post_pointer(px: float, py: float) -> None:
+            if held_buttons:
+                # Held-button motion must be a drag event for apps that track
+                # drag state explicitly (and for Quartz/GTK pointer models).
+                for btn in held_buttons:
+                    backend.post(OSEvent("mouse_drag", x=px, y=py, button=btn))
+            else:
+                backend.post(OSEvent("mouse_move", x=px, y=py))
+
+        if duration <= 0 or start is None:
+            post_pointer(gx, gy)
+        else:
+            sx, sy = start
+            steps = max(1, min(125, int(round(duration / 16.0))))
+            step_s = (duration / 1000.0) / steps
+            for i in range(1, steps + 1):
+                self.check_stop()
+                if step_s > 0:
+                    time.sleep(step_s)
+                t = i / steps
+                post_pointer(sx + (gx - sx) * t, sy + (gy - sy) * t)
+        self._mouse_pos = (gx, gy)
         self.counts["mouse"] += 1
-        self._mark_input("move", f"{float(x):.0f},{float(y):.0f}")
+        detail = f"{float(x):.0f},{float(y):.0f}"
+        if duration > 0:
+            detail += f" in {duration:g}ms"
+        self._mark_input("move", detail)
+
+    @staticmethod
+    def _mouse_button(button: Any) -> str:
+        btn = str(button or "left").strip().lower()
+        if btn not in ("left", "right", "middle"):
+            raise ValueError("button must be left, right or middle")
+        return btn
+
+    def mouse_down(self, x: float, y: float, button: str = "left") -> None:
+        """Hold a mouse button down at (x, y) until mouse_up/close."""
+        self.check_stop()
+        from .core.act.events import OSEvent
+
+        btn = self._mouse_button(button)
+        gx, gy = self._to_global(x, y)
+        self._check_not_own_window(gx, gy, "mouse down")
+        with self._input_lock:
+            if btn in self._held_buttons:
+                return
+            self.check_stop()
+            backend = self._get_backend()
+            backend.post(OSEvent("mouse_down", x=gx, y=gy, button=btn))
+            self._held_buttons[btn] = (gx, gy)
+            self._mouse_pos = (gx, gy)
+        self.counts["mouse"] += 1
+        self._mark_input("mouse_down", f"{float(x):.0f},{float(y):.0f} {btn}")
+
+    def mouse_up(
+        self,
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+    ) -> None:
+        """Release a held mouse button, defaulting to where it was pressed.
+
+        Releases are unconditional: they skip stop/time/own-window gates so a
+        held button can always come back up even if focus/position changed.
+        """
+        from .core.act.events import OSEvent
+
+        btn = self._mouse_button(button)
+        if (x is None) != (y is None):
+            raise ValueError(
+                "pass both x and y, or neither to release at the last position"
+            )
+        with self._input_lock:
+            pos = self._held_buttons.get(btn)
+            if pos is None:
+                return
+            if x is None:
+                gx, gy = pos
+            else:
+                gx, gy = self._to_global(x, y)
+            backend = self._backend
+            if backend is None:
+                self._held_buttons.pop(btn, None)
+                return
+            backend.post(OSEvent("mouse_up", x=gx, y=gy, button=btn))
+            self._held_buttons.pop(btn, None)
+            self._mouse_pos = (gx, gy)
+        self._mark_input("mouse_up", f"{float(gx):.0f},{float(gy):.0f} {btn}")
 
     def click(
         self,
@@ -1325,6 +1606,7 @@ class ControllerAPI:
             raise ValueError("count must be 1..3")
         gx, gy = self._to_global(x, y)
         self._check_not_own_window(gx, gy, "click")
+        self._mouse_pos = (gx, gy)
         backend = self._get_backend()
         for k in range(n):
             self.check_stop()
@@ -1360,6 +1642,7 @@ class ControllerAPI:
         ex, ey = self._to_global(x2, y2)
         self._check_not_own_window(sx, sy, "drag start")
         self._check_not_own_window(ex, ey, "drag end")
+        self._mouse_pos = (ex, ey)
         backend = self._get_backend()
         backend.post(OSEvent("mouse_move", x=sx, y=sy))
         backend.post(OSEvent("mouse_down", x=sx, y=sy, button=btn))
@@ -1400,6 +1683,7 @@ class ControllerAPI:
 
         gx, gy = self._to_global(x, y)
         self._check_not_own_window(gx, gy, "scroll")
+        self._mouse_pos = (gx, gy)
         try:
             dy = float(dy_lines)
             dx = float(dx_lines)
@@ -1458,6 +1742,18 @@ class ControllerAPI:
             self._shared_reader = None
         return self._shared_reader
 
+    @staticmethod
+    def _frame_signature(frame) -> bytes:
+        """Cheap downsampled fingerprint for identical-frame detection."""
+        import numpy as np
+
+        try:
+            step_y = max(1, frame.shape[0] // 72)
+            step_x = max(1, frame.shape[1] // 128)
+            return np.ascontiguousarray(frame[::step_y, ::step_x, :3]).tobytes()
+        except Exception:
+            return b""
+
     def _record_frame(self, frame, *, grab_ms: float, seq: int | None = None) -> None:
         import numpy as np
 
@@ -1477,20 +1773,27 @@ class ControllerAPI:
         if seq is not None:
             self._last_seq_seen = int(seq)
         self._grab_ms.append(float(grab_ms))
-        try:
-            step_y = max(1, frame.shape[0] // 72)
-            step_x = max(1, frame.shape[1] // 128)
-            sig = np.ascontiguousarray(frame[::step_y, ::step_x, :3]).tobytes()
-        except Exception:
-            sig = b""
+        sig = self._frame_signature(frame)
         if sig:
             if self._last_frame_sig is None or sig != self._last_frame_sig:
                 self._last_frame_sig = sig
                 self._last_change_at = now
                 self._screen_changes += 1
 
-    def _capture_rgb(self):
-        """Return an RGB uint8 ndarray from shared capture or fallback backend."""
+    def _capture_rgb(
+        self,
+        *,
+        wait_s: float | None = None,
+        copy: bool = False,
+        skip_unchanged: bool = False,
+    ):
+        """Return an RGB uint8 ndarray from shared capture or fallback backend.
+
+        Shared frames are always read with ``copy=True`` so the controller
+        never touches a mutable triple-buffer view (no torn frames or false
+        diffs). ``skip_unchanged`` keeps waiting past identical heartbeat
+        republishes until timeout or a visibly different frame.
+        """
         self.check_stop()
         import time as _time
         import numpy as np
@@ -1501,14 +1804,41 @@ class ControllerAPI:
         seq = None
         reader = self._get_shared_reader()
         if reader is not None:
+            wait = self._frame_wait_s if wait_s is None else max(0.0, float(wait_s))
             try:
-                snap = reader.read_latest(
-                    wait_seq_after=self._shared_last_seq,
-                    timeout_s=self._frame_wait_s,
-                    copy=False,
-                )
-                if snap is None:
-                    snap = reader.read_latest(copy=False)
+                deadline = _time.monotonic() + wait
+                wait_after = self._shared_last_seq
+                snap = None
+                while True:
+                    remaining = max(0.0, deadline - _time.monotonic())
+                    if wait_after is not None and remaining > 0.05:
+                        remaining = 0.05
+                    snap = reader.read_latest(
+                        wait_seq_after=wait_after,
+                        timeout_s=remaining,
+                        copy=True,
+                    )
+                    if snap is None:
+                        snap = reader.read_latest(copy=True)
+                    if snap is None or wait_after is None:
+                        break
+                    seen = int(snap.seq)
+                    if seen > wait_after:
+                        self._shared_last_seq = seen
+                        wait_after = seen
+                        if (
+                            skip_unchanged
+                            and self._last_frame_sig is not None
+                            and self._frame_signature(snap.array) == self._last_frame_sig
+                        ):
+                            if _time.monotonic() >= deadline:
+                                break
+                            self.check_stop()
+                            continue
+                        break
+                    if _time.monotonic() >= deadline:
+                        break
+                    self.check_stop()
                 if snap is not None:
                     ts = float(getattr(snap, "timestamp", 0.0) or 0.0)
                     if ts > 1_000_000_000.0 and (time.time() - ts) > 3.0:
@@ -1519,6 +1849,8 @@ class ControllerAPI:
                     seq = int(snap.seq)
                     self._shared_last_seq = seq
                     self._capture_backend = "shared"
+            except ControllerStopped:
+                raise
             except Exception:
                 self._shared_failed = True
                 self._shared_reader = None
@@ -1532,26 +1864,127 @@ class ControllerAPI:
                 img = img.convert("RGB")
             if img.size != (self.frame_width, self.frame_height):
                 img = img.resize((self.frame_width, self.frame_height), Image.Resampling.BILINEAR)
-            frame = np.asarray(img, dtype=np.uint8)
+            if copy:
+                frame = np.array(img, dtype=np.uint8, copy=True)
+            else:
+                frame = np.asarray(img, dtype=np.uint8)
         else:
             if frame.ndim != 3 or frame.shape[2] < 3:
                 raise RuntimeError("shared frame has an unexpected shape")
             if frame.shape[:2] != (self.frame_height, self.frame_width):
                 img = Image.fromarray(frame[:, :, :3], mode="RGB")
                 img = img.resize((self.frame_width, self.frame_height), Image.Resampling.BILINEAR)
-                frame = np.asarray(img, dtype=np.uint8)
+                frame = np.array(img, dtype=np.uint8, copy=True)
         grab_ms = (_time.perf_counter() - t0) * 1000.0
         self._record_frame(frame, grab_ms=grab_ms, seq=seq)
         return frame
 
     def grab(self, copy: bool = True):
-        """Return the current screen as an RGB numpy array (frame_height, frame_width, 3)."""
-        frame = self._capture_rgb()
+        """Return the current screen as an RGB numpy array (frame_height, frame_width, 3).
+
+        Shared frames are always read as an owned snapshot; ``copy=False`` may
+        skip a redundant second copy but still never exposes shared memory.
+        """
+        return self._capture_rgb(copy=copy)
+
+    def next_frame(self, timeout_ms: float = 500, copy: bool = True):
+        """Return the newest frame, waiting up to timeout_ms for a new one.
+
+        Waits for a shared-frame sequence newer than the last frame this
+        controller observed, skipping identical heartbeat republishes. When no
+        shared reader is available it falls back to ``grab`` immediately. On
+        timeout the newest available frame is still returned; callers that
+        need confirmed screen change should use ``wait_change``. ``copy=True``
+        returns a fresh writeable array.
+        """
+        self.check_stop()
+        try:
+            timeout = float(timeout_ms)
+        except (TypeError, ValueError):
+            raise ValueError("timeout_ms must be a number") from None
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout_ms must be >= 0")
+        if self._get_shared_reader() is None:
+            frame = self.grab(copy=copy)
+        else:
+            frame = self._capture_rgb(
+                wait_s=timeout / 1000.0,
+                copy=copy,
+                skip_unchanged=True,
+            )
+        self.check_stop()
+        return frame
+
+    def wait_change(
+        self,
+        previous_frame,
+        region=None,
+        threshold: float = 12,
+        timeout_ms: float = 800,
+        copy: bool = True,
+    ):
+        """Poll fresh frames until ``previous_frame`` meaningfully changes.
+
+        Returns ``(frame, changed)``. A pixel changes when its max channel
+        delta exceeds ``threshold`` (``vision_kit.frame_diff`` semantics). The
+        region only counts as changed once at least
+        ``max(16, 0.0005 * region_area)`` pixels changed, so single-pixel noise
+        does not trigger false positives. On timeout the newest frame is
+        returned with ``changed=False`` when still unchanged.
+        """
+        import time as _time
+
+        from . import vision_kit
+
+        self.check_stop()
+        try:
+            timeout = float(timeout_ms)
+        except (TypeError, ValueError):
+            raise ValueError("timeout_ms must be a number") from None
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout_ms must be >= 0")
+        try:
+            limit = float(threshold)
+        except (TypeError, ValueError):
+            raise ValueError("threshold must be a number") from None
+        if not math.isfinite(limit) or limit < 0:
+            raise ValueError("threshold must be >= 0")
+        deadline = _time.monotonic() + timeout / 1000.0
+        first = True
+        frame = None
+        changed = False
+        while True:
+            remaining_ms = max(0.0, (deadline - _time.monotonic()) * 1000.0)
+            has_shared = self._get_shared_reader() is not None
+            if has_shared:
+                frame = self.next_frame(
+                    timeout_ms=0.0 if first else remaining_ms, copy=False
+                )
+            else:
+                frame = self.grab(copy=False)
+            first = False
+            diff = vision_kit.frame_diff(
+                previous_frame, frame, threshold=limit, region=region
+            )
+            pixels = int(diff.get("changed_pixels") or 0)
+            changed = False
+            if pixels > 0:
+                fraction = float(diff.get("changed_fraction") or 0.0)
+                area = float(pixels) / fraction if fraction > 0 else 0.0
+                changed = pixels >= max(
+                    CHANGE_MIN_PIXELS, CHANGE_MIN_FRACTION * area
+                )
+            if changed or _time.monotonic() >= deadline:
+                break
+            if not has_shared:
+                pause = min(20.0, max(0.0, (deadline - _time.monotonic()) * 1000.0))
+                if pause > 0:
+                    self.sleep(pause)
         if copy:
             import numpy as np
 
-            return np.array(frame, dtype=np.uint8, copy=True)
-        return frame
+            frame = np.array(frame, dtype=np.uint8, copy=True)
+        return frame, changed
 
     def grab_roi(self, x0: float, y0: float, x1: float, y1: float, copy: bool = True):
         """Grab only a rectangular region (frame coordinates) for faster vision."""
@@ -1597,6 +2030,8 @@ class ControllerAPI:
             "elapsed_s": round(float(self.elapsed_s), 2),
             "backend": self._capture_backend,
             "screen_changes": int(self._screen_changes),
+            "held_keys": len(self._held_keys.keys) if self._held_keys else 0,
+            "held_buttons": len(self._held_buttons),
         }
 
     # Generic, app-agnostic vision helpers (pure numpy; implemented in
@@ -1630,6 +2065,26 @@ class ControllerAPI:
         from . import vision_kit
 
         return vision_kit.frame_diff(prev, cur, threshold=threshold, region=region)
+
+    def motion_components(
+        self,
+        prev,
+        cur,
+        region=None,
+        threshold: int = 24,
+        min_area: int = 12,
+        max_components: int = 16,
+    ):
+        from . import vision_kit
+
+        return vision_kit.motion_components(
+            prev,
+            cur,
+            region=region,
+            threshold=threshold,
+            min_area=min_area,
+            max_components=max_components,
+        )
 
     def sample_grid(self, frame, rect, cols: int, rows: int):
         from . import vision_kit
@@ -1703,6 +2158,7 @@ class ControllerAPI:
 
     def finish(self, message: str = "") -> None:
         self.finished_message = str(message or "")[:2_000]
+        self._release_all_input()
         raise ControllerFinished(self.finished_message)
 
     def read_screen(self):
@@ -2591,6 +3047,10 @@ def _run_script(
         error_text = traceback.format_exc(limit=12)
     finally:
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+        try:
+            api._release_all_input()
+        except Exception:
+            pass
         if own_api:
             api.close()
     return {

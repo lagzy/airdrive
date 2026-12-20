@@ -1171,42 +1171,58 @@ class PiHarness:
                     f"{label} rules:",
                     "- Start with the clearest safe, reversible step.",
                     "- The newest user correction is authoritative; adjust immediately.",
-                    "- Batch known-safe actions with desktop_sequence when the sequence is clear.",
-                    "- Verify the result after navigation, sending, deleting, payments, or dismissing dialogs.",
+                    "- Batch known-safe actions with desktop_sequence when the sequence is clear; it returns a final "
+                    "screenshot, so inspect that instead of making an extra desktop_observe turn.",
+                    "- Verify the result after navigation, sending, deleting, payments, or dismissing dialogs; mutating "
+                    "action results include a fresh post-action screenshot you can inspect directly.",
                     "- Prefer desktop_find_control/control_id for named controls; use x/y from the current screenshot only when the target is unambiguous.",
                 ]
             )
             if mode == "drive":
                 lines.append(
-                    "- For fast games, drawing or repetitive real-time input, use desktop_controller instead of one model turn "
-                    "per action. It is a persistent warm headless worker with shared live frames (~20-30 fps) and fast vectorized "
-                    "vision helpers on api: grab/grab_roi, find_color, color_mask, components, top_colors, diff, sample_grid, "
-                    "cell_fractions, bfs, match_template; api.state persists across controller calls in this task. Handle any "
-                    "start/play/continue/game-over/menu prompt visible in the current screenshot first (click inside the target "
-                    "app to focus it if needed - keyboard is skipped while AirDrive has focus) and verify the game actually moves "
-                    "after your first action. Keep controllers compact (~60 lines), derive regions/colors from live pixels, log "
-                    "state, use grab_roi/vectorized helpers, no sleeps in active loops, and reuse the previous controller shape on "
-                    "retries. Exit early with api.finish(...) if expected state is missing, tracking is unstable, or no progress; "
-                    "a run that sent input and leaves the screen unchanged for ~6s is auto-stopped as stalled. Validate new logic "
-                    "with a 10-15s run and inspect Telemetry/Logs/Inputs/final screenshot before a longer run (up to 90s). Never "
-                    "target AirDrive's own orb, menu or Stop button."
+                    "- For fast, real-time or repetitive control — games, canvas drawing, sliders, drag/drop, scrolls or "
+                    "multi-step keyboard input — use desktop_controller instead of one model turn per action. It is a "
+                    "persistent warm headless worker with shared live frames (~15-30 fps) and fast vectorized vision helpers "
+                    "on api: next_frame, wait_change, grab/grab_roi, find_color, color_mask, components, top_colors, diff, "
+                    "motion_components, sample_grid, cell_fractions, bfs, match_template; api.state persists across controller calls in this "
+                    "task. Prefer one compact closed-loop script (~60 lines) that calibrates from live pixels and acts, "
+                    "rather than many model turns; derive regions, colors and coordinates dynamically from current frames "
+                    "and never hardcode stale screen coordinates. Focus the target app first (keyboard is skipped while "
+                    "AirDrive has focus). For time-sensitive games, do NOT click Play/start in a separate model turn — the "
+                    "window/model latency can let the game end before the controller starts; start or restart inside the "
+                    "controller itself and immediately begin tracking. Handle any start/play/continue/game-over/menu prompt "
+                    "inside the controller, log observed state, and verify the first action actually changed the screen. "
+                    "Use grab_roi/vectorized helpers, no sleeps in active loops except a short debounce/decision "
+                    "interval, and reuse the previous "
+                    "controller shape on retries. Exit early with api.finish(...) if expected state is missing, tracking is "
+                    "unstable, no progress, or the goal/win state is reached; a run that sent input and leaves the screen "
+                    "unchanged for ~6s is auto-stopped as stalled. Validate new logic with a 10-15s run and inspect "
+                    "Telemetry/Logs/Inputs/final screenshot before a longer run (up to 90s). All listed api methods exist — "
+                    "no getattr/hasattr probing needed. Do not drag or rearrange the target window unless a control is "
+                    "actually unreachable. Never target AirDrive's own orb, menu or Stop button."
                 )
                 lines.append(
-                    "- Grid/board games: call api.detect_grid(frame, rect) on the board rectangle to infer cols/rows "
-                    "instead of guessing; derive the board rectangle from the playfield color/scene blobs, pass it as "
-                    "region= to every find_color/components/cell_fractions call, and never scan window chrome or other "
-                    "windows for the player's color. Build occupancy with api.cell_fractions(frame, rect, cols, rows, rgb, "
-                    "tol=40) for each scene color, plan with api.bfs(start, goal, blocked) (blocked is [y][x], row-first), "
-                    "and use api.press_edge for direction changes. Track the moving head between frames; never greedy-steer "
-                    "blindly when a body or obstacles can block."
+                    "- Closed-loop input: after acting, wait for fresh state with api.next_frame(timeout_ms=...) or "
+                    "frame, changed = api.wait_change(prev_frame, region=..., timeout_ms=...), and never spam inputs on "
+                    "stale frames — if changed is False, keep waiting or re-observe rather than repeating the same input; "
+                    "loop with next_frame/wait_change instead of repeated grab(). "
+                    "Hold continuous movement with api.key_down(key)/api.key_up(key) and call api.release_keys() before "
+                    "returning (held keys auto-release on finish/error/stop/close); use api.press(key) only for discrete "
+                    "keys whose intended state changes, with a short debounce/decision interval — never flip directions "
+                    "every frame or send conflicting keys. For drawing, drags and gestures, hold api.mouse_down(x, y) "
+                    "with api.move(x, y, duration_ms=...) and finish with api.mouse_up(...); buttons auto-release on exit. "
+                    "For moving targets, locate by color/component and confirm identity across frames with "
+                    "api.motion_components(prev, cur, region=...) or api.diff; if the target is in transition or tracking "
+                    "is ambiguous, keep the previous input briefly instead of flipping. Controller frames are fresh shared "
+                    "frames (~15-30 fps): if state jumps, that is real motion or a reset, not stale capture."
                 )
                 lines.append(
-                    "- Moving/real-time games: never calibrate one key per global desktop_keys turn while the game runs on "
-                    "its own. Inside a single desktop_controller call, grab a fresh frame, press a key, grab again to "
-                    "verify the motion, map each direction, then immediately loop decision -> press -> fresh grab (no "
-                    "sleeps in the active loop) steering toward targets and away from hazards. Controller frames are "
-                    "fresh shared frames (~15-30 fps): if state jumps, that is real game motion or a reset, not stale "
-                    "capture - confirm with api.diff or a second grab instead of leaving the controller for desktop_observe."
+                    "- If the first action does not change the screen or state stops changing, log it and exit early "
+                    "instead of looping. Grid/board layouts are optional: api.detect_grid(frame, rect) can infer "
+                    "cols/rows/cell sizes, api.cell_fractions(frame, rect, cols, rows, rgb, tol=40) builds per-cell "
+                    "occupancy, and api.bfs(start, goal, blocked) (blocked is [y][x], row-first) plans paths. Derive "
+                    "grid rects and colors from live pixels, pass region= to vision helpers, and scope scans to the "
+                    "playfield rather than window chrome or other windows."
                 )
         lines.extend(
             [

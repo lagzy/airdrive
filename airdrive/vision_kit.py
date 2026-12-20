@@ -29,6 +29,7 @@ __all__ = [
     "top_colors",
     "describe_scene",
     "frame_diff",
+    "motion_components",
     "sample_grid",
     "color_fraction_grid",
     "mask_fraction_grid",
@@ -620,35 +621,90 @@ def frame_diff(prev, cur, threshold=24, region=None):
 # ---------------------------------------------------------------------------
 # Grid sampling
 # ---------------------------------------------------------------------------
+def motion_components(
+    prev, cur, region=None, threshold=24, min_area=12, max_components=16
+):
+    """Connected components of pixels that changed between two frames.
+
+    A pixel is changed when its maximum absolute channel delta exceeds
+    ``threshold``.  Blob dicts have keys ``area``, ``center``, ``bbox``,
+    ``width`` and ``height`` in full-frame coordinates, sorted by area
+    descending.  Shape mismatches and empty regions return an empty list.
+    """
+    p = np.asarray(prev)
+    c = np.asarray(cur)
+    if p.ndim < 2 or p.shape != c.shape:
+        return []
+    x0, y0, x1, y1 = _clip_region(p.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return []
+    ps = p[y0:y1, x0:x1]
+    cs = c[y0:y1, x0:x1]
+    if ps.dtype == np.uint8 and cs.dtype == np.uint8:
+        diff = np.maximum(ps, cs) - np.minimum(ps, cs)
+    else:
+        diff = np.abs(ps.astype(np.float64) - cs.astype(np.float64))
+    if diff.ndim == 2:
+        pixel_delta = diff
+    elif diff.shape[2] > 0:
+        pixel_delta = diff.max(axis=2)
+    else:
+        pixel_delta = np.zeros(diff.shape[:2], dtype=diff.dtype)
+    comps = connected_components(
+        pixel_delta > threshold,
+        min_area=min_area,
+        max_components=max_components,
+    )
+    for comp in comps:
+        cx, cy = comp["center"]
+        bx0, by0, bx1, by1 = comp["bbox"]
+        comp["center"] = (cx + x0, cy + y0)
+        comp["bbox"] = (bx0 + x0, by0 + y0, bx1 + x0, by1 + y0)
+    return comps
+
+
 def sample_grid(frame, rect, cols, rows):
     """Mean RGB per cell over ``rect=(x0, y0, x1, y1)``.
 
     Returns a float32 array shaped ``(rows, cols, 3)``.  Empty cells are 0.
+    Uses a summed-area table over the clipped ROI so all cells are computed
+    in one vectorized pass.
     """
     frame = np.asarray(frame)
     if frame.ndim != 3 or frame.shape[2] < 3:
         raise ValueError("frame must be an HxWx3 RGB array")
     cols, rows = _validate_grid(cols, rows)
-    out = np.zeros((rows, cols, 3), dtype=np.float32)
     frame_h, frame_w = frame.shape[:2]
     x0, y0, x1, y1 = _clip_region((frame_h, frame_w), rect)
     if x1 <= x0 or y1 <= y0:
-        return out
+        return np.zeros((rows, cols, 3), dtype=np.float32)
     roi = frame[y0:y1, x0:x1, :3]
-    xs = _cell_edges(roi.shape[1], cols)
-    ys = _cell_edges(roi.shape[0], rows)
-    for r in range(rows):
-        ya = int(ys[r])
-        yb = int(ys[r + 1])
-        if yb <= ya:
-            continue
-        for c in range(cols):
-            xa = int(xs[c])
-            xb = int(xs[c + 1])
-            if xb <= xa:
-                continue
-            out[r, c] = roi[ya:yb, xa:xb].mean(axis=(0, 1))
-    return out
+    height, width = roi.shape[:2]
+    xs = _cell_edges(width, cols)
+    ys = _cell_edges(height, rows)
+    # Integer images use int64 cumulative sums so the summed-area table is
+    # exact and cannot overflow (uint8 included); other dtypes use float64.
+    if np.issubdtype(roi.dtype, np.integer):
+        work = roi.astype(np.int64)
+        table_dtype = np.int64
+    else:
+        work = roi.astype(np.float64, copy=False)
+        table_dtype = np.float64
+    ii = np.zeros((height + 1, width + 1, 3), dtype=table_dtype)
+    ii[1:, 1:, :] = work
+    np.cumsum(ii, axis=0, out=ii)
+    np.cumsum(ii, axis=1, out=ii)
+    corner = ii[np.ix_(ys, xs)]
+    sums = (
+        corner[1:, 1:]
+        - corner[:-1, 1:]
+        - corner[1:, :-1]
+        + corner[:-1, :-1]
+    )
+    areas = np.diff(ys)[:, None] * np.diff(xs)[None, :]
+    means = np.zeros((rows, cols, 3), dtype=np.float64)
+    np.divide(sums, areas[..., None], out=means, where=(areas > 0)[..., None])
+    return means.astype(np.float32)
 
 
 def mask_fraction_grid(mask, rect, cols, rows):

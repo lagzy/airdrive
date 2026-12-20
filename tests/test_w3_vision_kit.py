@@ -19,6 +19,7 @@ from airdrive.vision_kit import (
     frame_diff,
     mask_fraction_grid,
     match_template,
+    motion_components,
     range_mask,
     rgb_mask,
     sample_grid,
@@ -469,6 +470,153 @@ def test_sample_grid_exact_cells_partial_rect_and_clipping():
     # Edges are [0, 2, 5]: first cell mean 5, second cell mean 30.
     assert cells[0, 0, 0] == pytest.approx(5.0)
     assert cells[0, 1, 0] == pytest.approx(30.0)
+
+
+def test_sample_grid_matches_naive_small_grid_clipping_and_empty_rects():
+    def naive_cells(roi, cols, rows):
+        h, w = roi.shape[:2]
+        xs = (np.arange(cols + 1, dtype=np.int64) * w) // cols
+        ys = (np.arange(rows + 1, dtype=np.int64) * h) // rows
+        out = np.zeros((rows, cols, 3), dtype=np.float32)
+        for r in range(rows):
+            ya, yb = int(ys[r]), int(ys[r + 1])
+            if yb <= ya:
+                continue
+            for c in range(cols):
+                xa, xb = int(xs[c]), int(xs[c + 1])
+                if xb <= xa:
+                    continue
+                out[r, c] = roi[ya:yb, xa:xb].mean(axis=(0, 1))
+        return out
+
+    rng = np.random.default_rng(31)
+    frame = rng.integers(0, 256, size=(13, 17, 3), dtype=np.uint8)
+    rect = (2, 3, 16, 12)
+    cols, rows = 4, 5
+    grid = sample_grid(frame, rect, cols=cols, rows=rows)
+    expected = naive_cells(frame[3:12, 2:16], cols, rows)
+    assert grid.shape == (rows, cols, 3)
+    assert grid.dtype == np.float32
+    np.testing.assert_array_equal(grid, expected)
+
+    # Clipping an oversized rect is identical to sampling the frame bounds.
+    clipped = sample_grid(frame, (-5, -4, 99, 99), cols=cols, rows=rows)
+    np.testing.assert_array_equal(clipped, naive_cells(frame, cols, rows))
+
+    # Degenerate or fully outside rects return zero-filled grids.
+    empty_rect = sample_grid(frame, (5, 5, 5, 10), cols=cols, rows=rows)
+    np.testing.assert_array_equal(
+        empty_rect, np.zeros((rows, cols, 3), dtype=np.float32)
+    )
+    outside = sample_grid(frame, (-10, -10, -5, -5), cols=cols, rows=rows)
+    np.testing.assert_array_equal(
+        outside, np.zeros((rows, cols, 3), dtype=np.float32)
+    )
+
+
+def test_sample_grid_more_cells_than_pixels_yields_zero_empty_cells():
+    frame = np.zeros((2, 3, 3), dtype=np.uint8)
+    frame[:, :, 0] = [[10, 20, 30], [40, 50, 60]]
+    frame[:, :, 1] = [[1, 2, 3], [4, 5, 6]]
+    frame[:, :, 2] = 7
+    grid = sample_grid(frame, (0, 0, 3, 2), cols=5, rows=4)
+    assert grid.shape == (4, 5, 3)
+    # Edge spans are xs=[0,0,1,1,2,3], ys=[0,0,1,1,2], so rows 0 and 2 and
+    # columns 0 and 2 contain no pixels and stay zero.
+    np.testing.assert_array_equal(grid[0], np.zeros((5, 3), dtype=np.float32))
+    np.testing.assert_array_equal(grid[2], np.zeros((5, 3), dtype=np.float32))
+    np.testing.assert_array_equal(
+        grid[1, 0], np.zeros((3,), dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        grid[1, 2], np.zeros((3,), dtype=np.float32)
+    )
+    np.testing.assert_allclose(grid[1, 1], (10.0, 1.0, 7.0))
+    np.testing.assert_allclose(grid[1, 3], (20.0, 2.0, 7.0))
+    np.testing.assert_allclose(grid[1, 4], (30.0, 3.0, 7.0))
+    np.testing.assert_allclose(grid[3, 1], (40.0, 4.0, 7.0))
+    np.testing.assert_allclose(grid[3, 3], (50.0, 5.0, 7.0))
+    np.testing.assert_allclose(grid[3, 4], (60.0, 6.0, 7.0))
+
+
+def test_motion_components_moving_blob_and_uint8_threshold():
+    prev = np.full((60, 80, 3), 10, dtype=np.uint8)
+    cur = prev.copy()
+    cur[12:22, 30:44] = 200  # 10x14 = 140 changed pixels
+    comps = motion_components(prev, cur, threshold=24, min_area=12)
+    assert len(comps) == 1
+    comp = comps[0]
+    assert comp["area"] == 140
+    assert comp["bbox"] == (30, 12, 44, 22)
+    assert comp["width"] == 14
+    assert comp["height"] == 10
+    assert comp["center"] == pytest.approx((36.5, 16.5))
+
+    # Exactly at the threshold is unchanged; one above is changed.
+    near = np.full((60, 80, 3), 34, dtype=np.uint8)  # delta 24 from 10
+    assert motion_components(prev, near, threshold=24) == []
+    above = prev.copy()
+    above[5:10, 5:10] = 35  # delta 25
+    assert motion_components(prev, above, threshold=24)[0]["area"] == 25
+
+    # uint8-safe deltas across the 0..255 range (no wraparound).
+    low = np.zeros((10, 10, 3), dtype=np.uint8)
+    high = np.full((10, 10, 3), 250, dtype=np.uint8)
+    assert motion_components(high, low, threshold=24)[0]["area"] == 100
+    assert motion_components(low, high, threshold=24)[0]["area"] == 100
+    mixed_prev = np.full((6, 6, 3), (10, 250, 20), dtype=np.uint8)
+    mixed_cur = np.full((6, 6, 3), (250, 10, 20), dtype=np.uint8)
+    assert motion_components(mixed_prev, mixed_cur, threshold=240) == []
+    assert motion_components(mixed_prev, mixed_cur, threshold=239)[0]["area"] == 36
+
+
+def test_motion_components_static_region_and_max_components():
+    prev = np.zeros((100, 120, 3), dtype=np.uint8)
+    assert motion_components(prev, prev.copy()) == []
+
+    cur = prev.copy()
+    cur[10:20, 10:20] = 100  # area 100 inside region
+    cur[50:80, 80:110] = 100  # area 900 outside region
+
+    inside = motion_components(prev, cur, region=(0, 0, 40, 40))
+    assert [c["area"] for c in inside] == [100]
+    assert inside[0]["bbox"] == (10, 10, 20, 20)
+    assert inside[0]["center"] == pytest.approx((14.5, 14.5))
+    outside = motion_components(prev, cur, region=(60, 40, 120, 100))
+    assert [c["area"] for c in outside] == [900]
+    assert outside[0]["bbox"] == (80, 50, 110, 80)
+    assert motion_components(prev, cur, region=(40, 0, 60, 40)) == []
+
+    # Three blobs of distinct sizes: sorted by area desc with max limit.
+    three = np.zeros((100, 100, 3), dtype=np.uint8)
+    three[0:2, 0:2] = 255  # area 4
+    three[0:4, 10:20] = 255  # area 40
+    three[10:20, 10:30] = 255  # area 200
+    blank = np.zeros_like(three)
+    comps = motion_components(blank, three, min_area=4, max_components=2)
+    assert [c["area"] for c in comps] == [200, 40]
+    all_comps = motion_components(blank, three, min_area=4, max_components=16)
+    assert [c["area"] for c in all_comps] == [200, 40, 4]
+
+
+def test_motion_components_handles_mismatch_and_empty_gracefully():
+    frame = np.zeros((10, 12, 3), dtype=np.uint8)
+    assert motion_components(frame, np.zeros((10, 13, 3), dtype=np.uint8)) == []
+    zero = np.zeros((0, 0, 3), dtype=np.uint8)
+    assert motion_components(zero, zero) == []
+    flat = np.zeros((5,), dtype=np.uint8)
+    assert motion_components(flat, flat) == []
+    assert motion_components(frame, frame, region=(100, 100, 200, 200)) == []
+    changed = frame.copy()
+    changed[0, 0] = 255
+    assert motion_components(frame, changed, min_area=1, max_components=0) == []
+    # 2-D (grayscale) and zero-channel inputs are accepted too.
+    gray_prev = np.zeros((8, 8), dtype=np.uint8)
+    gray_cur = gray_prev.copy()
+    gray_cur[2:4, 2:5] = 200
+    assert motion_components(gray_prev, gray_cur, min_area=1)[0]["area"] == 6
+    empty_ch = np.zeros((8, 8, 0), dtype=np.uint8)
+    assert motion_components(empty_ch, empty_ch, min_area=1) == []
 
 
 def test_color_fraction_grid_and_mask_fraction_grid():

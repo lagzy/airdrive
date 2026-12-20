@@ -56,6 +56,8 @@ _PROGRESS_KEYS = (
     "elapsed_s",
     "backend",
     "screen_changes",
+    "held_keys",
+    "held_buttons",
 )
 MAX_STATE_KEYS = 128
 MAX_STATE_KEY_LEN = 128
@@ -338,6 +340,10 @@ class ControllerWorker:
             status = "error"
             error_text = traceback.format_exc(limit=12)
         finally:
+            try:
+                api._release_all_input()
+            except Exception:
+                pass
             with self._current_lock:
                 self.current_api = None
                 self.current_id = ""

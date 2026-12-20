@@ -37,6 +37,8 @@ class ToolError(RuntimeError):
 HOVER_DWELL_S = 0.7
 VERIFY_SETTLE_S = 0.12
 VERIFY_RETRY_SETTLE_S = 0.18
+OPEN_FOREGROUND_WAIT_S = 2.0
+OPEN_FOREGROUND_POLL_S = 0.05
 _SPECULATIVE_ALLOWED = frozenset(
     {
         "desktop_observe",
@@ -127,6 +129,37 @@ def foreground_window_info() -> dict[str, Any]:
         except Exception:
             pass
     return {"app": app, "title": title}
+
+
+def _open_target_matches(target: str, info: dict[str, Any]) -> bool:
+    """Whether the target app/URL/folder token matches the foreground app or title."""
+    raw = " ".join(str(target or "").split()).casefold()
+    if not raw:
+        return False
+    app = str((info or {}).get("app") or "").casefold()
+    title = str((info or {}).get("title") or "").casefold()
+    hay = app + "\n" + title
+    if not hay.strip():
+        return False
+    candidates: set[str] = set()
+    if len(raw) >= 2:
+        candidates.add(raw)
+    stripped = re.sub(r"^[a-z][a-z0-9+.-]*://", "", raw)
+    stripped = stripped.split("?", 1)[0].split("#", 1)[0].strip("/")
+    if stripped:
+        candidates.add(stripped)
+        host = stripped.split("/", 1)[0]
+        if host:
+            candidates.add(host)
+            if host.startswith("www."):
+                candidates.add(host[4:])
+    for cand in list(candidates):
+        if cand.endswith(".exe") and len(cand) > 4:
+            candidates.add(cand[:-4])
+    for token in re.split(r"[^a-z0-9]+", raw):
+        if len(token) >= 4:
+            candidates.add(token)
+    return any(len(cand) >= 2 and cand in hay for cand in candidates)
 
 
 def _overlaps(a: ControlRef, b: ControlRef) -> bool:
@@ -1178,6 +1211,18 @@ class PiToolHost:
         except Exception:
             pass
 
+    @staticmethod
+    def _attach_frame_image(result: dict[str, Any], frame: Any) -> bool:
+        """Attach at most one JPEG frame image to a tool result."""
+        if frame is None or result.get("images"):
+            return False
+        try:
+            data = base64.b64encode(bytes(frame.jpeg)).decode("ascii")
+        except Exception:
+            return False
+        result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
+        return True
+
     async def _finish_mutation(
         self,
         tool_name: str,
@@ -1191,6 +1236,7 @@ class PiToolHost:
         settled: bool = False,
     ) -> dict[str, Any]:
         verification: dict[str, Any]
+        post_frame: Any = None
         try:
             if self.dry_run or not self.live:
                 verification = self._run_verify(tool_name, args, None, None, dry_run=True)
@@ -1201,6 +1247,8 @@ class PiToolHost:
                     after = await self._capture_verify_state(
                         await self._safe_fresh_frame(), with_ocr=ocr
                     )
+                if isinstance(after, dict):
+                    post_frame = after.get("frame")
                 verification = self._run_verify(tool_name, args, before, after, extra=extra)
                 if (
                     not settled
@@ -1211,6 +1259,8 @@ class PiToolHost:
                     retry_after = await self._capture_verify_state(
                         await self._safe_fresh_frame(), with_ocr=ocr
                     )
+                    if isinstance(retry_after, dict) and retry_after.get("frame") is not None:
+                        post_frame = retry_after.get("frame")
                     verification = self._run_verify(
                         tool_name, args, before, retry_after, extra=extra
                     )
@@ -1245,6 +1295,14 @@ class PiToolHost:
             )
         except asyncio.CancelledError:
             raise
+        except Exception:
+            pass
+        try:
+            include_image = args.get("include_image", True)
+            if not isinstance(include_image, bool):
+                include_image = True
+            if self.live and not self.dry_run and include_image:
+                self._attach_frame_image(result, post_frame)
         except Exception:
             pass
         return result
@@ -1888,21 +1946,48 @@ class PiToolHost:
         frame = await self._fresh_frame()
         cmd = self._parse(f"open {quote(target)}", frame)
         _, pre = await self._mutate(cmd, frame, None)
+        extra = ""
+        live_details: dict[str, Any] = {}
         if self.live:
-            # Let the shell/app register its window before reporting state.
-            deadline = time.monotonic() + 0.45
-            while time.monotonic() < deadline:
+            pre_info = (pre or {}).get("info") if isinstance(pre, dict) else None
+            pre_app = str((pre_info or {}).get("app") or "").strip().casefold()
+            started = time.monotonic()
+            deadline = started + OPEN_FOREGROUND_WAIT_S
+            win: dict[str, Any] = {}
+            elapsed_s = 0.0
+            matched = False
+            while True:
                 self._check_alive()
-                await asyncio.sleep(0.08)
-            win = foreground_window_info()
-            extra = f" Foreground now: {win.get('app') or 'unknown'} ({win.get('title') or 'no title'})."
-        else:
-            extra = ""
+                win = self._foreground_info_safe()
+                elapsed_s = time.monotonic() - started
+                app = str(win.get("app") or "").strip()
+                matched = _open_target_matches(target, win)
+                app_changed = bool(
+                    pre_app and app and app.casefold() != pre_app
+                )
+                if matched or app_changed or elapsed_s >= OPEN_FOREGROUND_WAIT_S:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(OPEN_FOREGROUND_POLL_S, remaining))
+            elapsed_s = time.monotonic() - started
+            app = str(win.get("app") or "unknown")
+            title = str(win.get("title") or "no title")
+            live_details = {
+                "elapsed_ms": round(elapsed_s * 1000.0, 1),
+                "foreground": {"app": win.get("app"), "title": win.get("title")},
+                "matched_target": bool(matched),
+            }
+            if matched:
+                extra = f" Foreground now: {app} ({title}); target appeared in {elapsed_s * 1000.0:.0f} ms."
+            else:
+                extra = f" Foreground now: {app} ({title}); polled for {elapsed_s * 1000.0:.0f} ms."
         summary = f"Opened {_short(target, 30)}"
         self.last_summary = summary
         result = {
             "text": self._dry_text(summary + "." + extra),
-            "details": {"target": target, "live": self.live},
+            "details": {"target": target, "live": self.live, **live_details},
             "isError": False,
         }
         return await self._finish_mutation("desktop_open", args, result, pre)
@@ -2214,11 +2299,26 @@ class PiToolHost:
         res = await self.executor.execute(cmd, frame)
         if res.error:
             raise ToolError(str(res.error))
-        return {
+        result: dict[str, Any] = {
             "text": f"Waited {ms} ms.",
             "details": {"ms": ms},
             "isError": False,
         }
+        if self.live:
+            try:
+                fresh = await self._fresh_frame()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                fresh = None
+            if fresh is not None:
+                result["details"].update(self._freshness(fresh))
+                include_image = args.get("include_image", True)
+                if not isinstance(include_image, bool):
+                    include_image = True
+                if include_image:
+                    self._attach_frame_image(result, fresh)
+        return result
 
     async def desktop_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
         self._ensure_mutating()
@@ -2651,9 +2751,9 @@ class PiToolHost:
                     else None
                 )
                 rec: dict[str, Any] = {"index": i, "tool": tool, "ok": step_ok, "text": text}
-                unverified_stop = bool(
+                is_final = i == len(plan)
+                unverified = bool(
                     step_ok
-                    and stop_on_error
                     and self.live
                     and not self.dry_run
                     and isinstance(verification, dict)
@@ -2666,20 +2766,30 @@ class PiToolHost:
                     err = (res.get("details") or {}).get("error")
                     if err:
                         rec["error"] = str(err)
-                elif unverified_stop:
-                    # Never continue a sequence into the next mutating step when
-                    # the previous action's outcome could not be confirmed.
-                    step_ok = False
-                    rec["ok"] = False
-                    rec["unverified"] = True
-                    rec["error"] = str(
-                        verification.get("hint") or "action outcome unverified; remaining steps stopped."
+                elif unverified:
+                    hint = str(
+                        verification.get("hint")
+                        or "action outcome unverified — call desktop_verify or desktop_observe to confirm."
                     )
+                    rec["unverified"] = True
+                    if stop_on_error and not is_final:
+                        # Never continue a sequence into the next mutating step when
+                        # the previous action's outcome could not be confirmed.
+                        step_ok = False
+                        rec["ok"] = False
+                        rec["error"] = hint
+                    else:
+                        # Nothing remains after an unverified final step, so report
+                        # it as a warning instead of failing the whole sequence.
+                        rec["warning"] = hint
                 if res.get("images"):
                     rec["images_omitted"] = len(res.get("images") or [])
                 records.append(rec)
                 clipped = text if len(text) <= 400 else text[:399] + "…"
-                lines.append(f"{i}. {tool}: {'ok' if step_ok else 'ERROR'} — {clipped}")
+                status_label = (
+                    "ok (unverified)" if step_ok and rec.get("unverified") else ("ok" if step_ok else "ERROR")
+                )
+                lines.append(f"{i}. {tool}: {status_label} — {clipped}")
                 if not step_ok:
                     ok = False
                     if denied:
@@ -2713,7 +2823,7 @@ class PiToolHost:
         else:
             failed = sum(1 for r in records if not r["ok"])
             head = f"Sequence finished with {failed} failed step(s) out of {len(plan)}."
-        return {
+        result: dict[str, Any] = {
             "text": head + "\n" + "\n".join(lines),
             "details": {
                 "ok": ok,
@@ -2723,3 +2833,17 @@ class PiToolHost:
             },
             "isError": not ok,
         }
+        if self.live and records:
+            include_image = args.get("include_image", True)
+            if not isinstance(include_image, bool):
+                include_image = True
+            if include_image:
+                try:
+                    fresh = await self._fresh_frame()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    fresh = None
+                if fresh is not None:
+                    self._attach_frame_image(result, fresh)
+        return result
