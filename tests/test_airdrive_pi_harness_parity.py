@@ -115,6 +115,14 @@ def test_drive_prompt_has_collaboration_safety_recovery_and_budget():
     assert "Windows" not in prompt
 
 
+def test_unlimited_time_budget_prompt_has_no_deadline():
+    harness = _make_harness(mode="drive", max_seconds=0.0)
+    prompt = harness._compose_prompt("Play the game", None)
+    assert harness.max_seconds == 0.0
+    assert "No fixed time budget" in prompt
+    assert "Time budget:" not in prompt
+
+
 def test_guide_prompt_is_teaching_only_and_keeps_shared_rules():
     harness = _make_harness(
         mode="guide",

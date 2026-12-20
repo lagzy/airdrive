@@ -588,7 +588,7 @@ class _Host:
         return {"text": "ok", "details": {}, "isError": False}
 
 
-async def _run_with_events(limit, events, done_text=None):
+async def _run_with_events(limit, events, done_text=None, max_seconds=10.0):
     service = _LiveService()
     service.started = asyncio.Event()
     harness = PiHarness(
@@ -598,7 +598,7 @@ async def _run_with_events(limit, events, done_text=None):
         model="muse-ember-1.1",
         effort="low",
         mode="drive",
-        max_seconds=10.0,
+        max_seconds=max_seconds,
     )
     task = asyncio.create_task(harness.run("do the task"))
     await asyncio.wait_for(service.started.wait(), timeout=2.0)
@@ -800,6 +800,27 @@ def test_config_and_legacy_brain_default_to_unlimited_turns():
     assert Config().turns_for("dry-run") == 0
     assert Config(max_turns=12).turns_for("drive") == 12
     assert BrainConfig().max_turns == 0
+    assert Config().max_seconds == 0.0
+    assert Config(max_seconds=30.0).max_seconds == 30.0
+    assert BrainConfig().max_seconds == 0.0
+
+
+def test_unlimited_time_budget_never_times_out():
+    result, service, harness = asyncio.run(
+        _run_with_events(None, [], done_text="Done", max_seconds=0.0)
+    )
+    assert result.status == "done"
+    assert harness.max_seconds == 0.0
+    assert service.aborts == 0
+
+
+def test_desktop_click_refuses_airdrive_own_window(monkeypatch):
+    monkeypatch.setattr(pi_tools, "point_is_own_window", lambda x, y, pid: True)
+    host, _, executor, _ = _make_host()
+    result = asyncio.run(host.call("desktop_click", {"x": 100, "y": 100}, "own"))
+    assert result["isError"] is True
+    assert "AirDrive's own window" in result["text"]
+    assert executor.calls == []
 
 
 def test_pi_service_restart_cleans_state_and_restarts():

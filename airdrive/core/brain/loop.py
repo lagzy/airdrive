@@ -188,7 +188,7 @@ def sends_keys(cmd: Command) -> bool:
 @dataclass
 class BrainConfig:
     max_turns: int = 0  # 0 = unlimited; positive = hard cap
-    max_seconds: float = 120.0
+    max_seconds: float = 0.0  # 0 = unlimited; positive = wall-clock cap
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -2528,7 +2528,7 @@ class Brain:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if self.cfg.max_seconds > 0 and self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():

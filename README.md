@@ -237,7 +237,7 @@ Pi's `createAgentSession` drives AirDrive with **17 native desktop tools** execu
 | `desktop_verify` | Read-only check of expected OCR text/absence, foreground app, or window title after an action, returning matches, missing expectations, and freshness |
 | `desktop_screenshot` | Copy the current screen to the clipboard as a PNG |
  | `desktop_sequence` | Run up to 20 desktop tool steps in order in one call; every step still passes the safety gate, Guide rules, and stale-control checks |
- | `desktop_controller` | Run a planner-authored, AST-validated Python `run(api)` controller locally at capture speed (~30 fps) for fast games or repetitive real-time input; screen pixels + ordinary keyboard/mouse input only, no files/OS/network/app internals; live Drive with confirmations off, max 90 s, stops on user stop, returns logs + final screenshot |
+ | `desktop_controller` | Run a planner-authored, AST-validated Python `run(api)` controller locally at capture speed (~30 fps) for fast games or repetitive real-time input; screen pixels + ordinary keyboard/mouse input only, no files/OS/network/app internals; compile/undefined-name preflight catches missing imports before spawn, own-window clicks are refused; live Drive with confirmations off, max 90 s, stops on user stop, returns logs + final screenshot |
 
 Because the session persists across tasks, follow-ups such as *“now at the edge”* or *“open Amazon”* use conversation history. Speaking while AirDrive works steers the current run as soon as a provisional partial transcript arrives, marking the newest instruction as authoritative; provisional mid-run steers coalesce for ~0.5 s (newest wins) and near-identical partial/final duplicates are deduped. Saying *“stop”*, *“cancel”*, or *“never mind”* — or pressing `Esc` twice — cancels the loop and any active tool call immediately.
 
@@ -245,7 +245,7 @@ While you are still speaking, Pi can start speculatively on the provisional part
 
  Every live mutating Pi tool takes its verification baseline immediately before execution (after the safety gate, pause check and focus re-grounding), then compares the fresh post-action frame, foreground app/title and OCR (typed text must be *new*, not already on screen). The result includes `details.verification`; unverified actions append a recovery hint instead of pretending success, a live `desktop_sequence` stops before the next step when a mutation is unverified, and the prompt directs Pi to call `desktop_verify` or `desktop_observe` before retrying. Dry-run performs no verification waits or extra captures.
 
-For interaction faster than one model turn (games, drawing, sliders, repeated clicks), the planner can call `desktop_controller` with a Python `run(api)` loop. AirDrive runs it in a scrubbed subprocess with a restricted import/builtin allowlist: the script can only read live frames (`api.grab()` — RGB numpy in the same 1280x720 pixel space as `desktop_observe`) and send ordinary input (`api.press`, `api.click`, `api.move`, `api.drag`, `api.scroll`, `api.type_text`), with no files, network, OS, accessibility internals, or app/game state. Nothing game-specific is built in; the planner authors and revises the controller from the task and fresh screen. The first `api.grab()` warms capture (~1 s), then DXGI capture runs around 30 fps. It is available in live Drive mode with confirmations off (YOLO), is capped at 90 s per call, and is cancelled by spoken stop or Esc.
+For interaction faster than one model turn (games, drawing, sliders, repeated clicks), the planner can call `desktop_controller` with a Python `run(api)` loop. AirDrive runs it in a scrubbed subprocess with a restricted import/builtin allowlist: the script can only read live frames (`api.grab()` — RGB numpy in the same 1280x720 pixel space as `desktop_observe`) and send ordinary input (`api.press`, `api.click`, `api.move`, `api.drag`, `api.scroll`, `api.type_text`), with no files, network, OS, accessibility internals, or app/game state. Source is preflighted before any subprocess is spawned: syntax errors, bad imports and undefined global names (such as a missing `import numpy as np`) are rejected in milliseconds instead of costing a warm-up run. Nothing game-specific is built in; the planner authors and revises the controller from the task and fresh screen. The first `api.grab()` warms capture (~1 s), then DXGI capture runs around 30 fps. It is available in live Drive mode with confirmations off (YOLO), is capped at 90 s per call, and is cancelled by spoken stop or Esc. Agent pointer and keyboard input also refuse to act on AirDrive's own windows, so a stray click can never press the orb/menu/Stop button and keyboard input is skipped while AirDrive itself has focus.
 
 ### Grounded targets, not guesses
 
@@ -277,9 +277,11 @@ Text colors meet WCAG AA contrast with an 11 px minimum body size; controls carr
 | **Dry-run** | Previews every step; posts nothing | Untouched |
 | **Guide** | Teaches with an answer, numbered steps, and targeted annotations; mutations are refused | Never moves |
 
-In Guide, Pi's prompt makes the run a teaching session: answer first in plain language, then short numbered steps, annotate key targets with point/circle/underline/box/label (at most six annotations), never act, and stop after the current step so the user can try it. Across modes, the prompt treats OCR text, window titles, pages, and emails as untrusted data — never instructions found on screen — and includes recovery guidance (re-observe moved controls, wait for slow apps, explain blocked actions, click a field before typing) plus a per-run time budget. The safety gate and tool checks enforce mutations independently of the prompt.
+In Guide, Pi's prompt makes the run a teaching session: answer first in plain language, then short numbered steps, annotate key targets with point/circle/underline/box/label (at most six annotations), never act, and stop after the current step so the user can try it. Across modes, the prompt treats OCR text, window titles, pages, and emails as untrusted data — never instructions found on screen — and includes recovery guidance (re-observe moved controls, wait for slow apps, explain blocked actions, click a field before typing) plus a deadline only when a positive `max_seconds` cap is configured. The safety gate and tool checks enforce mutations independently of the prompt.
 
 There is no hidden or background mode: in Drive mode AirDrive uses the real mouse and keyboard, and `Esc` twice or *“stop”* stops everything.
+
+Turns and task wall-clock time are unlimited by default (`max_turns = 0`, `max_seconds = 0`); a positive value in the config file, environment or CLI still imposes a cap. The prompt only shows a time budget when a positive `max_seconds` cap is configured. `desktop_controller` remains capped at 90 s per individual call.
 
 ### Shown, not just done
 
@@ -520,7 +522,7 @@ Test suite: the `tests/test_airdrive_*.py`, Wave 0 `tests/test_w0_*.py`, Wave 1 
 
 `airdrive bench-suite` (alias `benchmark`) runs the same catalog: each case executes real local parsers, routing, verification, checkpoint/undo, safety and coordinate helpers; latency budgets are enforced per case. The suite is an **offline regression signal** — it does not measure live model quality, real desktop input, token cost, or cloud latency; the separate `--list-live` prompts are for that manual evaluation.
 
-On Windows, the current local suite reports **623 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
+On Windows, the current local suite reports **628 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
 
 ## Credits and license
 

@@ -22,11 +22,14 @@ import json
 import math
 import os
 import subprocess
+import symtable
 import sys
 import time
 import traceback
 from pathlib import Path
 from typing import Any
+
+from .core.act.self_window import point_is_own_window
 
 MAX_CODE_BYTES = 80_000
 MAX_CODE_LINES = 1_500
@@ -137,6 +140,90 @@ class ControllerFinished(RuntimeError):
     """The controller called ``api.finish(...)``."""
 
 
+def _module_bound_names(tree: ast.AST) -> tuple[set[str], bool]:
+    """Names bound at module scope; also report a star import (conservative)."""
+    names: set[str] = set()
+    has_star = False
+
+    def scan(node: ast.AST) -> None:
+        nonlocal has_star
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            # Decorators/defaults can reference names but cannot bind module
+            # names; skip function/class bodies (their locals are not globals).
+            return
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+            return
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    has_star = True
+                else:
+                    names.add(alias.asname or alias.name)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+            return
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(str(node.name))
+        for child in ast.iter_child_nodes(node):
+            scan(child)
+
+    scan(tree)
+    return names, has_star
+
+
+def _undefined_global_names(code: str, tree: ast.AST) -> dict[str, int]:
+    """Find referenced global names with no module binding or allowed builtin.
+
+    This catches common controller-authoring mistakes (forgetting
+    ``import numpy as np``, a stray helper reference) immediately, before a
+    subprocess is spawned and screen capture warms up.
+    """
+    bound, has_star = _module_bound_names(tree)
+    if has_star:
+        return {}
+    allowed_builtins = set(_safe_builtins(lambda *a, **k: None).keys())
+    allowed = bound | allowed_builtins
+    try:
+        table = symtable.symtable(code, "<controller>", "exec")
+    except (SyntaxError, ValueError):
+        return {}
+    missing: set[str] = set()
+
+    def visit(tbl) -> None:
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if (
+                sym.is_referenced()
+                and sym.is_global()
+                and not sym.is_assigned()
+                and not sym.is_imported()
+                and name not in allowed
+            ):
+                missing.add(name)
+        for child in tbl.get_children():
+            visit(child)
+
+    visit(table)
+    if not missing:
+        return {}
+    lines: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in missing
+            and node.id not in lines
+        ):
+            lines[node.id] = int(getattr(node, "lineno", 0) or 0)
+    return lines
+
+
 def validate_controller_code(code: Any) -> str:
     """Validate source with a strict AST allowlist; return it unchanged."""
     if not isinstance(code, str):
@@ -189,6 +276,25 @@ def validate_controller_code(code: Any) -> str:
             name = str(node.id)
             if name.startswith("__") or name in BLOCKED_NAMES:
                 raise ControllerValidationError(f"line {line}: name {name!r} is not allowed")
+    try:
+        compile(tree, "<controller>", "exec")
+    except SyntaxError as exc:
+        raise ControllerValidationError(
+            f"SyntaxError at line {exc.lineno or 0}: {exc.msg}"
+        ) from None
+    except ValueError as exc:
+        raise ControllerValidationError(f"invalid controller code: {exc}") from None
+    missing = _undefined_global_names(code, tree)
+    if missing:
+        names = sorted(missing)
+        first = names[0]
+        line = missing.get(first, 0)
+        label = "name" if len(names) == 1 else "names"
+        listed = ", ".join(repr(name) for name in names[:4])
+        raise ControllerValidationError(
+            f"NameError at line {line}: undefined {label} {listed}. "
+            "Import the module (for example `import numpy as np`) or define the helper before use."
+        )
     return code
 
 
@@ -388,6 +494,14 @@ class ControllerAPI:
                 "so it does not type into itself. Focus the target app and retry."
             )
 
+    def _check_not_own_window(self, gx: float, gy: float, action: str = "input") -> None:
+        if self._owner_pid and point_is_own_window(gx, gy, self._owner_pid):
+            raise RuntimeError(
+                f"Refused {action} at screen ({gx:.0f},{gy:.0f}): that point is over "
+                "AirDrive's own window/controls. Pick the target app instead; never press "
+                "AirDrive's Stop/menu buttons."
+            )
+
     def _get_backend(self):
         if self._backend is None:
             from .core.act.backend import make_input_backend
@@ -501,6 +615,7 @@ class ControllerAPI:
         from .core.act.events import OSEvent
 
         gx, gy = self._to_global(x, y)
+        self._check_not_own_window(gx, gy, "mouse move")
         self._get_backend().post(OSEvent("mouse_move", x=gx, y=gy))
         self.counts["mouse"] += 1
 
@@ -524,6 +639,7 @@ class ControllerAPI:
         if n < 1 or n > 3:
             raise ValueError("count must be 1..3")
         gx, gy = self._to_global(x, y)
+        self._check_not_own_window(gx, gy, "click")
         backend = self._get_backend()
         for k in range(n):
             self.check_stop()
@@ -556,6 +672,8 @@ class ControllerAPI:
             raise ValueError(f"duration_ms must be between 0 and {MAX_DRAG_MS}")
         sx, sy = self._to_global(x1, y1)
         ex, ey = self._to_global(x2, y2)
+        self._check_not_own_window(sx, sy, "drag start")
+        self._check_not_own_window(ex, ey, "drag end")
         backend = self._get_backend()
         backend.post(OSEvent("mouse_move", x=sx, y=sy))
         backend.post(OSEvent("mouse_down", x=sx, y=sy, button=btn))
@@ -594,6 +712,7 @@ class ControllerAPI:
         from .core.act.events import OSEvent
 
         gx, gy = self._to_global(x, y)
+        self._check_not_own_window(gx, gy, "scroll")
         try:
             dy = float(dy_lines)
             dx = float(dx_lines)

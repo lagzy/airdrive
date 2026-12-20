@@ -9,7 +9,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
 
@@ -1236,7 +1236,8 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            timeout = self.cfg.max_seconds
+            async with (asyncio.timeout(timeout) if timeout and timeout > 0 else nullcontext()):
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -1359,7 +1360,8 @@ class Session:
         b = None
         status = "stopped"
         try:
-            async with asyncio.timeout(self.cfg.max_seconds):
+            timeout = self.cfg.max_seconds
+            async with (asyncio.timeout(timeout) if timeout and timeout > 0 else nullcontext()):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.

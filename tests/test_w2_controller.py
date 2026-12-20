@@ -94,6 +94,19 @@ def test_controller_validation_allows_imaging_and_blocks_escape_paths():
             script_runner.validate_controller_code(code)
 
 
+def test_controller_preflight_rejects_missing_imports_before_running():
+    with pytest.raises(script_runner.ControllerValidationError, match="undefined name 'np'"):
+        script_runner.validate_controller_code(
+            "import math\ndef run(api):\n    return np.zeros(3)\n"
+        )
+    with pytest.raises(script_runner.ControllerValidationError, match="undefined name 'helper'"):
+        script_runner.validate_controller_code(
+            "import numpy as np\ndef run(api):\n    return helper(1)\n"
+        )
+    with pytest.raises(script_runner.ControllerValidationError, match="SyntaxError at line 1"):
+        script_runner.validate_controller_code("def run(api)\n    return 1\n")
+
+
 def test_controller_api_grab_and_input_mapping():
     cfg = _config()
     backend = _Backend()
@@ -190,6 +203,28 @@ def test_controller_refuses_keyboard_input_while_airdrive_has_focus(monkeypatch)
         api.type_text("hello")
     # Clicking/focusing the target app is still allowed; only keyboard input is guarded.
     api.click(10, 10)
+
+
+def test_controller_refuses_pointer_input_over_airdrive_window(monkeypatch):
+    monkeypatch.setattr(
+        script_runner,
+        "point_is_own_window",
+        lambda x, y, pid: int(pid) == 4242 and abs(float(x) - 960.0) < 1 and abs(float(y) - 540.0) < 1,
+    )
+    backend = _Backend()
+    api = script_runner.ControllerAPI(_config(owner_pid=4242), backend=backend, capture=_Capture())
+    for call in (
+        lambda: api.move(640, 360),
+        lambda: api.click(640, 360),
+        lambda: api.scroll(640, 360, dy_lines=1),
+        lambda: api.drag(640, 360, 10, 10, duration_ms=10),
+    ):
+        with pytest.raises(RuntimeError, match="AirDrive's own window"):
+            call()
+    assert backend.events == []
+    # Outside AirDrive's own window input still reaches the backend.
+    api.click(10, 10)
+    assert backend.events
 
 
 def test_controller_stop_file_aborts_api_calls(tmp_path):

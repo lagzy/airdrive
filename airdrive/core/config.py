@@ -226,7 +226,8 @@ class Config:
     # 0: unlimited turns (default). A positive value from the config file,
     # AIRDRIVE_MAX_TURNS or --max-turns caps every mode.
     max_turns: int = 0
-    max_seconds: float = 120.0
+    # 0 = unlimited (default). A positive value caps a task's wall-clock time.
+    max_seconds: float = 0.0
     max_tokens: int = 600
     # Route short simple tasks to a fast model (Pi tasks only); False keeps
     # the user's primary model and effort for every task.
@@ -632,6 +633,11 @@ def load_config(
         raise ConfigError(
             "max_turns must be 0 (unlimited) or more "
             "(check --max-turns, AIRDRIVE_MAX_TURNS or the config file)"
+        )
+    if not math.isfinite(cfg.max_seconds) or cfg.max_seconds < 0:
+        raise ConfigError(
+            "max_seconds must be 0 (unlimited) or a positive number "
+            "(check AIRDRIVE_MAX_SECONDS or the config file)"
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check AIRDRIVE_FRAMES_PER_TURN or the config file)")

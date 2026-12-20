@@ -4791,7 +4791,7 @@ class AirDriveEngine:
                     effort=route.effort,
                     mode=mode,
                     custom_instructions=self.custom_instructions,
-                    max_seconds=float(getattr(self.cfg, "max_seconds", 120.0)),
+                    max_seconds=float(getattr(self.cfg, "max_seconds", 0.0)),
                     killswitch=killswitch,
                     from_voice=from_voice,
                 )

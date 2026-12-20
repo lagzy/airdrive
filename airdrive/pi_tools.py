@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from airdrive.core.act.self_window import point_is_own_window
 from airdrive.core.commands import Command, parse_line, quote
 
 from . import ocr, open_targets, script_runner
@@ -817,7 +818,49 @@ class PiToolHost:
         if verdict.action == "confirm" and self.live:
             raise ToolError(f"Confirmation required but not granted: {verdict.reason or 'confirmation declined'}")
 
+    def _guard_own_pointer_command(self, cmd: Command, frame) -> None:
+        """Never operate AirDrive's own windows (orb/menu/Stop) with agent input."""
+        if not self.live:
+            return
+        verb = cmd.verb
+        if verb not in ("move", "click", "double", "drag", "scroll"):
+            return
+        from airdrive.core.act.mapping import frame_to_screen
+
+        disp = self._display_tuple(frame)
+        try:
+            fw = float(frame.width)
+            fh = float(frame.height)
+        except (TypeError, ValueError):
+            return
+        if fw <= 0 or fh <= 0:
+            return
+        if verb == "drag":
+            points = [
+                (cmd.args.get("x1"), cmd.args.get("y1"), "drag start"),
+                (cmd.args.get("x2"), cmd.args.get("y2"), "drag end"),
+            ]
+        else:
+            points = [(cmd.args.get("x"), cmd.args.get("y"), verb)]
+        owner = os.getpid()
+        for px, py, label in points:
+            if px is None or py is None:
+                continue
+            try:
+                screen = frame_to_screen(float(px), float(py), disp, fw, fh)
+            except (TypeError, ValueError):
+                continue
+            if screen is None:
+                continue
+            if point_is_own_window(screen[0], screen[1], owner):
+                raise ToolError(
+                    "Refused to interact with AirDrive's own window at "
+                    f"({screen[0]:.0f},{screen[1]:.0f}) during {label}; never click, move over or "
+                    "press AirDrive's own menu or Stop button. Target the app window instead."
+                )
+
     async def _execute(self, cmd: Command, frame):
+        self._guard_own_pointer_command(cmd, frame)
         res = await self.executor.execute(cmd, frame)
         if res.error:
             raise ToolError(str(res.error))
@@ -1778,6 +1821,7 @@ class PiToolHost:
         await self._wait_if_paused()
         self._check_alive()
         cmd = self._parse(f"move {ix} {iy}", fresh)
+        self._guard_own_pointer_command(cmd, fresh)
         res = await self.executor.execute(cmd, fresh)
         if res.error:
             raise ToolError(str(res.error))
