@@ -2330,6 +2330,19 @@ class PiToolHost:
         stderr = str(outcome.get("stderr") or "").strip()
         if not ok and stderr and stderr not in error_text:
             lines.append("Stderr:\n" + stderr[-1_500:])
+        inputs = (
+            int(counts.get("keys", 0) or 0)
+            + int(counts.get("mouse", 0) or 0)
+            + int(counts.get("scrolls", 0) or 0)
+            + int(counts.get("typed_chars", 0) or 0)
+        )
+        if duration_s >= 15.0 and inputs <= 3:
+            lines.append(
+                f"Hint: only {inputs} input event(s) were sent in {duration_s:.0f}s. The controller "
+                "likely stalled, failed to recognize the live screen, or the target app/game was on "
+                "a start/menu/game-over prompt. Inspect the final screenshot, handle that state first, "
+                "add early-exit logging, and validate a short 10-20s run before retrying."
+            )
         result: dict[str, Any] = {
             "text": "\n".join(lines),
             "details": {

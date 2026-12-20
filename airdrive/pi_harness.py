@@ -1140,11 +1140,16 @@ class PiHarness:
             )
             if mode == "drive":
                 lines.append(
-                    "- For fast games, drawing or repetitive real-time input, use desktop_controller to run a small local Python "
-                    "screen+input loop (pixels and ordinary input only; no files, OS, network or app/game internals) instead of "
-                    "one model turn per action. Once the game/app is visible, go straight to one concise controller call rather "
-                    "than extra observe/wait turns; import everything you use (e.g. import numpy as np), prefer vectorized "
-                    "operations over per-pixel loops, and never target AirDrive's own orb, menu or Stop button."
+                    "- For fast games, drawing or repetitive real-time input, use desktop_controller instead of one model turn "
+                    "per action. Before a long run, handle any start/play/continue/game-over/menu/permission prompt visible in "
+                    "the current screenshot so the app is actually active; if the target app is visible but not focused, click "
+                    "inside it (even as the controller's first action) instead of spending a separate focus turn. Keep the "
+                    "controller compact (about 100 lines max), import everything you use (e.g. import numpy as np), estimate and "
+                    "verify regions/moving targets from live pixels each frame instead of brittle hardcoded guesses, log detected "
+                    "state, and avoid sleeps inside active loops (api.grab() already paces ~30fps). Exit early with api.finish(...) "
+                    "and a diagnostic if the expected state is missing, tracking is unstable, or no progress occurs - never spin "
+                    "until timeout. Validate new/unverified controller logic with a short 10-20s run and inspect its logs/final "
+                    "screenshot before a longer run (up to 90s). Never target AirDrive's own orb, menu or Stop button."
                 )
         lines.extend(
             [

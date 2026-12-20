@@ -59,6 +59,8 @@ def test_bridge_and_catalog_expose_controller_and_cheap_models():
     source = (root / "airdrive" / "pi_runtime" / "bridge.mjs").read_text(encoding="utf-8")
     assert 'name: "desktop_controller"' in source
     assert "api.grab()" in source and "api.press(key" in source
+    assert "goes 30s without input is stopped as stalled" in source
+    assert "short 10-20s run" in source
     from airdrive.llm import PLANNER_MODELS, normalize_planner_model
 
     assert "hy4-flash" in PLANNER_MODELS
@@ -227,6 +229,33 @@ def test_controller_refuses_pointer_input_over_airdrive_window(monkeypatch):
     assert backend.events
 
 
+def test_controller_stall_watchdog_stops_idle_long_run():
+    api = script_runner.ControllerAPI(
+        _config(seconds=90.0), backend=_Backend(), capture=_Capture()
+    )
+    api.press("right", hold_ms=0)
+    api._start -= 40.0
+    api._last_input_at -= 31.0
+    with pytest.raises(script_runner.ControllerStopped, match="controller stalled"):
+        api.grab()
+
+    # No earlier input at all is treated as observation, not a stall.
+    observer = script_runner.ControllerAPI(
+        _config(seconds=90.0), backend=_Backend(), capture=_Capture()
+    )
+    observer._start -= 40.0
+    assert observer.grab().shape == (720, 1280, 3)
+
+    # Short calls never trigger the long-call stall watchdog.
+    short = script_runner.ControllerAPI(
+        _config(seconds=20.0), backend=_Backend(), capture=_Capture()
+    )
+    short.press("right", hold_ms=0)
+    short._start -= 15.0
+    short._last_input_at -= 15.0
+    assert short.grab().shape == (720, 1280, 3)
+
+
 def test_controller_stop_file_aborts_api_calls(tmp_path):
     stop = tmp_path / "stop"
     stop.write_text("stop", encoding="utf-8")
@@ -380,6 +409,33 @@ def test_desktop_controller_tool_requires_live_drive_yolo_and_valid_code(monkeyp
     assert "Final screenshot attached" in res["text"]
     assert res["images"] and res["images"][0]["mimeType"] == "image/jpeg"
     assert h.mutated is True
+
+
+def test_desktop_controller_tool_hints_when_almost_no_input(monkeypatch):
+    async def fake_stalled(code, config, *, timeout_s=None, **kwargs):
+        return {
+            "ok": False,
+            "status": "stopped",
+            "result": "",
+            "error": "controller time limit (90s) reached",
+            "logs": [],
+            "counts": {"frames": 480, "keys": 3, "mouse": 0, "typed_chars": 0, "scrolls": 0},
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 1,
+            "duration_ms": 91844.0,
+            "timed_out": False,
+        }
+
+    monkeypatch.setattr(script_runner, "run_controller_subprocess", fake_stalled)
+    h, _ = _host()
+    res = asyncio.run(
+        h.call("desktop_controller", {"code": "def run(api): pass\n", "seconds": 90}, "stall")
+    )
+    assert res["isError"] is True
+    assert "only 3 input event(s) were sent in 92s" in res["text"]
+    assert "start/menu/game-over prompt" in res["text"]
+    assert "short 10-20s run" in res["text"]
 
 
 def test_desktop_controller_tool_handles_timeout(monkeypatch):

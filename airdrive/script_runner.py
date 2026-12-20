@@ -40,6 +40,11 @@ MAX_TYPED_CHARS = 1_000
 MAX_HOLD_MS = 2_000
 MAX_DRAG_MS = 5_000
 DEFAULT_HOLD_MS = 30
+# A long controller call that has already sent input and then goes this long
+# without any new input is almost always stuck on an unrecognized screen
+# (start/menu/game-over prompt) or a broken detection loop. Stop it early so
+# the planner gets the final frame + diagnostics instead of waiting out 90s.
+NO_INPUT_STALL_SECONDS = 30.0
 
 ALLOWED_IMPORTS = frozenset(
     {
@@ -454,6 +459,8 @@ class ControllerAPI:
         self.logs: list[str] = []
         self.result: str = ""
         self.finished_message: str = ""
+        self._inputs_sent = 0
+        self._last_input_at = self._start
         self.counts: dict[str, int] = {
             "frames": 0,
             "keys": 0,
@@ -463,6 +470,10 @@ class ControllerAPI:
         }
 
     # -------------------------------------------------------------- lifecycle
+    def _mark_input(self) -> None:
+        self._inputs_sent += 1
+        self._last_input_at = float(self._clock())
+
     def check_stop(self) -> None:
         if self._stop_file is not None:
             try:
@@ -470,8 +481,23 @@ class ControllerAPI:
                     raise ControllerStopped("stopped by user")
             except OSError:
                 pass
-        if self.seconds > 0 and (float(self._clock()) - self._start) >= self.seconds:
+        now = float(self._clock())
+        elapsed = now - self._start
+        if self.seconds > 0 and elapsed >= self.seconds:
             raise ControllerStopped(f"controller time limit ({self.seconds:g}s) reached")
+        if (
+            self._inputs_sent > 0
+            and self.seconds > NO_INPUT_STALL_SECONDS
+            and elapsed >= NO_INPUT_STALL_SECONDS
+            and (now - self._last_input_at) >= NO_INPUT_STALL_SECONDS
+        ):
+            idle = now - self._last_input_at
+            raise ControllerStopped(
+                f"controller stalled: no keyboard/mouse input for {idle:.0f}s after "
+                f"{self._inputs_sent} earlier input action(s). The app/game may not be active "
+                "(start/menu/game-over prompt?) or the controller got stuck on an unchanged "
+                "screen. Handle that state or exit early with api.finish(...) instead of looping."
+            )
 
     @property
     def stop_requested(self) -> bool:
@@ -593,6 +619,7 @@ class ControllerAPI:
                     except Exception:
                         pass
         self.counts["keys"] += 1
+        self._mark_input()
 
     def sleep(self, ms: float) -> None:
         """Sleep up to 5000 ms while remaining responsive to stop requests."""
@@ -618,6 +645,7 @@ class ControllerAPI:
         self._check_not_own_window(gx, gy, "mouse move")
         self._get_backend().post(OSEvent("mouse_move", x=gx, y=gy))
         self.counts["mouse"] += 1
+        self._mark_input()
 
     def click(
         self,
@@ -646,6 +674,7 @@ class ControllerAPI:
             backend.post(OSEvent("mouse_down", x=gx, y=gy, button=btn))
             backend.post(OSEvent("mouse_up", x=gx, y=gy, button=btn))
             self.counts["mouse"] += 1
+            self._mark_input()
             if k + 1 < n:
                 self.sleep(40)
 
@@ -699,6 +728,7 @@ class ControllerAPI:
             except Exception:
                 pass
         self.counts["mouse"] += 1
+        self._mark_input()
 
     def scroll(
         self,
@@ -732,6 +762,7 @@ class ControllerAPI:
             )
         )
         self.counts["scrolls"] += 1
+        self._mark_input()
 
     def type_text(self, text: str) -> None:
         """Type literal text via Unicode keyboard input."""
@@ -749,6 +780,8 @@ class ControllerAPI:
             self.check_stop()
             backend.post(OSEvent("unicode", text=value[i : i + 20]))
         self.counts["typed_chars"] += len(value)
+        if value:
+            self._mark_input()
 
     # ------------------------------------------------------------- perception
     def grab(self):

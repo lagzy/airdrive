@@ -98,6 +98,9 @@ def test_drive_prompt_has_collaboration_safety_recovery_and_budget():
     assert "newest user correction is authoritative" in prompt
     assert "desktop_sequence" in prompt
     assert "desktop_controller" in prompt
+    assert "handle any start/play/continue/game-over/menu/permission prompt" in prompt
+    assert "short 10-20s run" in prompt
+    assert "never spin until timeout" in prompt
     assert "Verify the result after navigation, sending, deleting, payments, or dismissing dialogs" in prompt
     assert "desktop_find_control/control_id" in prompt
     assert "only when the target is unambiguous" in prompt
