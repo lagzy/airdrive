@@ -95,7 +95,7 @@ def test_local_screenshot_is_refused_in_guide_mode(monkeypatch):
     monkeypatch.setattr(
         engine_mod.fastpath, "parse_local", lambda *args, **kwargs: SimpleNamespace(kind="screenshot")
     )
-    assert asyncio.run(engine._try_local_task("take a screenshot", from_voice=True)) is False
+    assert asyncio.run(engine._try_local_task("take a screenshot", from_voice=True)) is engine_mod.LocalOutcome.MISS
     assert called == []
 
 
@@ -117,8 +117,7 @@ def test_local_fastpath_failure_before_action_falls_back_to_planner(monkeypatch)
     )
     monkeypatch.setattr(engine_mod.fastpath, "parse_local", lambda *args, **kwargs: parsed)
     monkeypatch.setattr(engine, "_numbers_active", lambda: False)
-    assert asyncio.run(engine._try_local_task("scroll down", from_voice=True)) is False
-    assert engine._local_acted is False
+    assert asyncio.run(engine._try_local_task("scroll down", from_voice=True)) is engine_mod.LocalOutcome.MISS
     assert engine.bridge.error.calls == []
     assert any("using planner" in c[0] for c in engine.bridge.log.calls)
 
@@ -133,8 +132,7 @@ def test_local_fastpath_failure_after_action_stops_with_error(monkeypatch):
     engine.bridge.log.calls.clear()
 
     async def boom(parsed, mode):
-        engine._local_acted = True
-        raise engine_mod._LocalFailure("Executor failed")
+        raise engine_mod._LocalTerminalFailure("Executor failed")
 
     engine._handle_instant = boom
     parsed = SimpleNamespace(
@@ -142,7 +140,7 @@ def test_local_fastpath_failure_after_action_stops_with_error(monkeypatch):
     )
     monkeypatch.setattr(engine_mod.fastpath, "parse_local", lambda *args, **kwargs: parsed)
     monkeypatch.setattr(engine, "_numbers_active", lambda: False)
-    assert asyncio.run(engine._try_local_task("scroll down", from_voice=True)) is True
+    assert asyncio.run(engine._try_local_task("scroll down", from_voice=True)) is engine_mod.LocalOutcome.FAILED
     assert engine.bridge.error.calls
     assert any("local task failed" in c[0] for c in engine.bridge.log.calls)
 
@@ -170,7 +168,7 @@ def test_unlisted_local_open_falls_through_to_planner(monkeypatch):
         "resolve_target",
         lambda text: (_ for _ in ()).throw(engine_mod.open_targets.OpenTargetNotFound("not found")),
     )
-    assert asyncio.run(engine._try_local_task("open Some Unlisted App", from_voice=True)) is False
+    assert asyncio.run(engine._try_local_task("open Some Unlisted App", from_voice=True)) is engine_mod.LocalOutcome.MISS
     assert called == []
 
 
@@ -314,19 +312,20 @@ def test_voice_partial_steers_active_brain_and_final_dedups():
 
     async def go():
         await engine._voice_intent("Open   Settings")
+        assert brain.utterances == []  # coalesced briefly (newest wins)
+        await asyncio.sleep(0.55)
         assert brain.utterances == ["Open   Settings"]
 
         # Same utterance, different case/whitespace: duplicate final is skipped.
         await engine._voice_final("open settings")
         assert brain.utterances == ["Open   Settings"]
 
-        # A different final is sent too.
+        # A paraphrased final flushes the pending partial, then dedups.
         await engine._voice_intent("scroll down")
         await engine._voice_final("scroll down please")
         assert brain.utterances == [
             "Open   Settings",
             "scroll down",
-            "scroll down please",
         ]
 
     asyncio.run(go())

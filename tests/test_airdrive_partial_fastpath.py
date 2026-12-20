@@ -277,13 +277,16 @@ def test_engine_voice_fast_intent_whitelist(monkeypatch):
 
     monkeypatch.setattr(engine_mod.fastpath, "parse_local", fake_parse)
 
-    allowed = [
+    # Reversible scroll fires on the first partial.
+    result["parsed"] = fastpath.ParsedLocal("instant", intent=Intent("scroll", dy=600))
+    assert engine._voice_fast_intent("whatever") is True
+    # Consequential point/open require two consecutive identical partials.
+    for parsed in (
         fastpath.ParsedLocal("point", raw="point to Save", action="point", text="Save"),
-        fastpath.ParsedLocal("instant", intent=Intent("scroll", dy=600)),
         fastpath.ParsedLocal("instant", intent=Intent("open", text="chrome")),
-    ]
-    for parsed in allowed:
+    ):
         result["parsed"] = parsed
+        assert engine._voice_fast_intent("whatever") is False, parsed
         assert engine._voice_fast_intent("whatever") is True, parsed
 
     rejected = [
@@ -310,7 +313,9 @@ def test_engine_voice_fast_intent_whitelist(monkeypatch):
     engine.mode = "guide"
     result["parsed"] = fastpath.ParsedLocal("instant", intent=Intent("open", text="chrome"))
     assert engine._voice_fast_intent("open chrome") is False
+    assert engine._voice_fast_intent("open chrome") is False
     result["parsed"] = fastpath.ParsedLocal("point", raw="point at Save", text="Save")
+    assert engine._voice_fast_intent("point at Save") is False
     assert engine._voice_fast_intent("point at Save") is True
 
     engine.mode = "drive"
@@ -354,7 +359,9 @@ def test_engine_voice_fast_intent_real_parser_whitelist():
     engine._numbers_targets = []
     engine._numbers_expires = 0.0
     engine._last_scroll = None
-    for text in ("open chrome", "scroll down", "point at Save"):
+    assert engine._voice_fast_intent("scroll down") is True
+    for text in ("open chrome", "point at Save"):
+        assert engine._voice_fast_intent(text) is False, text
         assert engine._voice_fast_intent(text) is True, text
     for text in (
         "click 2",
@@ -365,6 +372,9 @@ def test_engine_voice_fast_intent_real_parser_whitelist():
         "take a screenshot",
         "type hello",
         "open chrome and search weather",
+        "click the Save button",
+        "double-click the Save button",
+        "right-click the Save button",
     ):
         assert engine._voice_fast_intent(text) is False, text
 

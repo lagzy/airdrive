@@ -21,6 +21,7 @@ on:
       - "requirements*.txt"
       - "install.sh"
       - "start-airdrive.sh"
+      - "make-shortcuts.sh"
       - ".github/workflows/linux-debian.yml"
   workflow_dispatch:
 
@@ -40,9 +41,24 @@ jobs:
           apt-get install -y --no-install-recommends git ca-certificates curl xvfb xauth xdotool x11-utils dbus
       - uses: actions/checkout@v4
 
+      - name: Prepare desktop folder
+        run: |
+          mkdir -p "$HOME/Desktop"
+
       - name: Install AirDrive with install.sh (no models)
         run: |
-          ./install.sh --skip-models --skip-shortcut --no-prompt
+          ./install.sh --skip-models --no-prompt
+
+      - name: Assert desktop shortcut and launcher
+        run: |
+          test -x start-airdrive.sh
+          test -f "$HOME/.local/share/applications/airdrive.desktop"
+          test -f "$HOME/Desktop/AirDrive.desktop"
+          grep -q '^Name=AirDrive$' "$HOME/.local/share/applications/airdrive.desktop"
+          grep -q '^Exec=.*start-airdrive\.sh' "$HOME/.local/share/applications/airdrive.desktop"
+          grep -q '^Exec=.*start-airdrive\.sh' "$HOME/Desktop/AirDrive.desktop"
+          test -x "$HOME/Desktop/AirDrive.desktop"
+          echo "Linux desktop shortcut OK: $HOME/Desktop/AirDrive.desktop"
 
       - name: Verify AT-SPI helper
         run: |

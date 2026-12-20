@@ -25,6 +25,10 @@ class CaptureError(RuntimeError):
     pass
 
 
+# How long dxcam waits on the mss fallback before probing DXGI again.
+DX_FALLBACK_RETRY_S = 30.0
+
+
 def _maybe_downscale(img: Image.Image, max_edge: int | None) -> Image.Image:
     """Downscale unless max_edge is None/0 (native-resolution grab)."""
     if max_edge is None or int(max_edge) <= 0:
@@ -196,6 +200,7 @@ class _DxOutput:
         "bottom",
         "device_name",
         "is_primary",
+        "rotation",
     )
 
     def __init__(
@@ -211,6 +216,7 @@ class _DxOutput:
         bottom: int | None = None,
         device_name: str = "",
         is_primary: bool | None = None,
+        rotation: int = 0,
     ) -> None:
         self.device_idx = device_idx
         self.output_idx = output_idx
@@ -222,6 +228,7 @@ class _DxOutput:
         self.bottom = bottom
         self.device_name = device_name
         self.is_primary = is_primary
+        self.rotation = rotation
 
 
 _DX_OUTPUT_INFO = re.compile(
@@ -243,6 +250,37 @@ def _as_int(value, default=None):
         return default
 
 
+# DXGI_MODE_ROTATION: 0 UNSPECIFIED, 1 IDENTITY, 2 ROTATE90, 3 ROTATE180,
+# 4 ROTATE270. dxcam output_info prints degrees (0/90/180/270) instead.
+_DXGI_MODE_ROTATION_DEGREES = {0: 0, 1: 0, 2: 90, 3: 180, 4: 270}
+
+
+def _rotation_degrees(value) -> int:
+    """Normalize a DXGI rotation (degrees or DXGI_MODE_ROTATION enum) to 0/90/180/270."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    if number in (90, 180, 270):
+        return number
+    if number in _DXGI_MODE_ROTATION_DEGREES:
+        return _DXGI_MODE_ROTATION_DEGREES[number]
+    return (round(number / 90) * 90) % 360
+
+
+def _output_matches_size(output: _DxOutput, width: int, height: int) -> bool:
+    """Match a display's physical size to an output, including 90/270 rotation."""
+    if output.width is None or output.height is None:
+        return False
+    if output.width == width and output.height == height:
+        return True
+    if output.rotation % 180 == 90 and output.height == width and output.width == height:
+        return True
+    return False
+
+
 def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
     """Enumerate dxcam's DXGI outputs, preferring its rich output objects.
 
@@ -251,7 +289,7 @@ def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
     whose outputs carry desktop coordinates and device names, which lets us
     map secondary monitors exactly; without it we can still map the primary.
     """
-    parsed: dict[tuple[int, int], tuple[int, int, bool | None]] = {}
+    parsed: dict[tuple[int, int], tuple[int, int, bool | None, int]] = {}
     try:
         text = dxcam.output_info()
     except Exception:
@@ -264,7 +302,8 @@ def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
             height = int(match.group(4))
             primary_flag = match.group(6)
             is_primary = None if primary_flag is None else primary_flag == "True"
-            parsed[(device_idx, output_idx)] = (width, height, is_primary)
+            rotation = _rotation_degrees(match.group(5)) if match.group(5) is not None else 0
+            parsed[(device_idx, output_idx)] = (width, height, is_primary, rotation)
 
     found: list[_DxOutput] = []
     factory = getattr(dxcam, "__factory", None)
@@ -290,13 +329,20 @@ def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
                     width = _as_int(resolution[0])
                     height = _as_int(resolution[1])
                 device_name = str(getattr(output, "devicename", "") or getattr(desc, "DeviceName", "") or "")
+                factory_rotation = _rotation_degrees(
+                    getattr(desc, "Rotation", None)
+                    if getattr(desc, "Rotation", None) is not None
+                    else getattr(output, "rotation", None)
+                )
                 info = parsed.get((device_idx, output_idx))
                 if info is not None:
                     if width is None or height is None:
                         width, height = info[0], info[1]
                     is_primary = info[2]
+                    rotation = info[3] or factory_rotation
                 else:
                     is_primary = None
+                    rotation = factory_rotation
                 if is_primary is None and isinstance(metadata, dict):
                     meta = metadata.get(device_name) if device_name else None
                     if isinstance(meta, (list, tuple)) and len(meta) > 1:
@@ -313,10 +359,11 @@ def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
                         bottom=bottom,
                         device_name=device_name,
                         is_primary=is_primary,
+                        rotation=rotation,
                     )
                 )
     if not found and parsed:
-        for (device_idx, output_idx), (width, height, is_primary) in sorted(parsed.items()):
+        for (device_idx, output_idx), (width, height, is_primary, rotation) in sorted(parsed.items()):
             found.append(
                 _DxOutput(
                     device_idx,
@@ -324,6 +371,7 @@ def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
                     width=width,
                     height=height,
                     is_primary=is_primary,
+                    rotation=rotation,
                 )
             )
     return found
@@ -373,8 +421,15 @@ class DxCamBackend:
             raise CaptureError("dxcam found no DXGI outputs")
         self._lock = threading.RLock()
         self._cameras: dict[tuple[int, int], object] = {}
+        # Outputs whose camera has not delivered a first frame yet: ask dxcam
+        # for a fresh frame once so an idle screen does not look like failure.
+        self._fresh: set[tuple[int, int]] = set()
         self._grab_failures = 0
         self._fallback: MSSBackend | None = None
+        self._fallback_until = 0.0
+        # After DXGI degrades to mss, probe DXGI again after this many seconds
+        # instead of using mss forever (driver/RDP conditions often recover).
+        self.fallback_retry_s = DX_FALLBACK_RETRY_S
 
     def _resolve_output(self, display: DisplayGeometry) -> _DxOutput:
         outputs = self._outputs
@@ -383,7 +438,7 @@ class DxCamBackend:
             named = [o for o in outputs if o.device_name and _device_number(o.device_name) == display.display_id]
             if len(named) == 1:
                 return named[0]
-        # 2. Exact desktop rectangle match.
+        # 2. Exact desktop rectangle match (including rotated output shape).
         width = int(round(display.width_pt * display.scale))
         height = int(round(display.height_pt * display.scale))
         left = int(round(display.x))
@@ -396,13 +451,27 @@ class DxCamBackend:
         ]
         if len(rect_matches) == 1:
             return rect_matches[0]
+        if not rect_matches:
+            rotated_rect_matches = [
+                o
+                for o in outputs
+                if o.left is not None
+                and o.right is not None
+                and o.bottom is not None
+                and (o.left, o.top) == (left, top)
+                and o.rotation % 180 == 90
+                and (o.right - o.left, o.bottom - o.top) == (height, width)
+            ]
+            if len(rotated_rect_matches) == 1:
+                return rotated_rect_matches[0]
         # 3. Primary monitor: the unique DXGI primary output.
         if display.is_main:
             primaries = [o for o in outputs if o.is_primary is True]
             if len(primaries) == 1:
                 return primaries[0]
-        # 4. Resolution match, preferring the matching primary/secondary role.
-        size_matches = [o for o in outputs if o.width == width and o.height == height]
+        # 4. Resolution match (rotation/shape-aware), preferring the matching
+        # primary/secondary role.
+        size_matches = [o for o in outputs if _output_matches_size(o, width, height)]
         if len(size_matches) > 1:
             if display.is_main:
                 preferred = [o for o in size_matches if o.is_primary is True]
@@ -468,22 +537,40 @@ class DxCamBackend:
         except Exception as exc:
             raise CaptureError(f"dxcam camera init failed: {exc}") from exc
         self._cameras[key] = camera
+        self._fresh.add(key)
         return camera
 
     def _drop_camera(self, output: _DxOutput) -> None:
-        camera = self._cameras.pop((output.device_idx, output.output_idx), None)
+        key = (output.device_idx, output.output_idx)
+        self._fresh.discard(key)
+        camera = self._cameras.pop(key, None)
         self._release_camera(camera)
 
-    def _grab_dxcam(self, display: DisplayGeometry, max_edge: int | None) -> Image.Image:
+    def _grab_dxcam(
+        self, display: DisplayGeometry, max_edge: int | None, *, force_frame: bool = False
+    ) -> Image.Image | None:
         output = self._resolve_output(display)
+        key = (output.device_idx, output.output_idx)
         with self._lock:
             camera = self._camera_for(output)
+            fresh = key in self._fresh
+            # First grab on a new camera asks for the latest frame; after that
+            # DXGI's new_frame_only fast path returns None while the screen is
+            # unchanged (no PIL conversion at all).
+            new_frame_only = not (fresh or force_frame)
             try:
-                frame = camera.grab(new_frame_only=False)
+                frame = camera.grab(new_frame_only=new_frame_only)
             except Exception as exc:
                 self._drop_camera(output)
                 raise CaptureError(f"dxcam grab failed: {exc}") from exc
+            if frame is None:
+                if not new_frame_only:
+                    self._drop_camera(output)
+            else:
+                self._fresh.discard(key)
         if frame is None:
+            if new_frame_only:
+                return None
             raise CaptureError(f"dxcam returned no frame for display {display.display_id}")
         try:
             image = _dxcam_frame_to_pil(frame)
@@ -493,13 +580,15 @@ class DxCamBackend:
             raise CaptureError(f"dxcam frame conversion failed: {exc}") from exc
         return _maybe_downscale(image, max_edge)
 
-    def grab(self, display: DisplayGeometry, max_edge: int | None = 0) -> Image.Image:
+    def _grab_any(self, display: DisplayGeometry, max_edge: int | None, *, force_frame: bool) -> Image.Image | None:
+        now = time.monotonic()
         with self._lock:
             fallback = self._fallback
-        if fallback is not None:
+            prefer_fallback = fallback is not None and now < self._fallback_until
+        if prefer_fallback:
             return fallback.grab(display, max_edge)
         try:
-            image = self._grab_dxcam(display, max_edge)
+            image = self._grab_dxcam(display, max_edge, force_frame=force_frame)
         except Exception as exc:
             switched = False
             with self._lock:
@@ -507,7 +596,6 @@ class DxCamBackend:
                 if self._grab_failures >= 2 and self._fallback is None:
                     try:
                         self._fallback = MSSBackend()
-                        switched = True
                     except Exception as fb_exc:
                         # Keep trying dxcam/retrying cleanly; report both reasons.
                         if isinstance(exc, CaptureError):
@@ -519,25 +607,36 @@ class DxCamBackend:
                         ) from exc
                 fallback = self._fallback
                 if self._grab_failures >= 2 and fallback is not None:
+                    self._fallback_until = time.monotonic() + max(0.0, float(self.fallback_retry_s))
                     switched = True
             if switched and fallback is not None:
                 # DXGI can vanish mid-session (RDP/headless/driver reset). After
                 # a short failure streak degrade to the portable mss backend
-                # instead of leaving the engine without frames forever.
+                # and probe DXGI again after a cooldown.
                 return fallback.grab(display, max_edge)
             if isinstance(exc, CaptureError):
                 raise exc
             raise CaptureError(f"dxcam grab failed: {exc}") from exc
         with self._lock:
             self._grab_failures = 0
+            self._fallback_until = 0.0
         return image
+
+    def grab(self, display: DisplayGeometry, max_edge: int | None = 0) -> Image.Image | None:
+        return self._grab_any(display, max_edge, force_frame=False)
+
+    def grab_fresh(self, display: DisplayGeometry, max_edge: int | None = 0) -> Image.Image:
+        """Grab a freshly converted frame, bypassing the new_frame_only fast path."""
+        return self._grab_any(display, max_edge, force_frame=True)
 
     def close(self) -> None:
         with self._lock:
             cameras = list(self._cameras.values())
             self._cameras.clear()
+            self._fresh.clear()
             fallback = self._fallback
             self._fallback = None
+            self._fallback_until = 0.0
             for camera in cameras:
                 self._release_camera(camera)
         if fallback is not None:

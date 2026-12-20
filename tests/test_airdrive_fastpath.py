@@ -68,7 +68,6 @@ def test_parse_local_instant_intents_specific():
     [
         "open the settings and turn on dark mode",
         "scroll down and then click",
-        "click the blue button",
         "type a reply to Anna",
         "click 99",
         "",

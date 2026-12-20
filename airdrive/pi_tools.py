@@ -29,6 +29,18 @@ class ToolError(RuntimeError):
     """A model-visible tool failure (returned with isError=True)."""
 
 
+HOVER_DWELL_S = 0.7
+_SPECULATIVE_ALLOWED = frozenset(
+    {
+        "desktop_observe",
+        "desktop_find_control",
+        "desktop_point",
+        "desktop_wait",
+        "desktop_answer",
+    }
+)
+
+
 @dataclass
 class ControlRef:
     id: str
@@ -315,6 +327,9 @@ class PiToolHost:
         self._ref_seq = 0
         self.tool_calls = 0
         self.last_summary = ""
+        self.speculative = False
+        self.mutated = False
+        self.limit_check: Any = None
         self._dispatch = {
             "desktop_observe": self.desktop_observe,
             "desktop_find_control": self.desktop_find_control,
@@ -328,9 +343,73 @@ class PiToolHost:
             "desktop_draw": self.desktop_draw,
             "desktop_answer": self.desktop_answer,
             "desktop_wait": self.desktop_wait,
+            "desktop_hover": self.desktop_hover,
             "desktop_screenshot": self.desktop_screenshot,
             "desktop_sequence": self.desktop_sequence,
         }
+
+    def set_speculative(self, enabled: bool) -> None:
+        """Mark whether this host is serving a provisional (speculative) run.
+
+        While speculative, only observation/annotation tools are allowed so a
+        mid-utterance partial can never click, type, open or otherwise mutate
+        the desktop before the user's final transcript arrives.
+        """
+        self.speculative = bool(enabled)
+
+    def set_limit_check(self, check: Any) -> None:
+        """Install a synchronous budget/abort predicate checked before dispatch."""
+        self.limit_check = check
+
+    def set_limit_reason(self, reason: str | None) -> None:
+        """Set (or clear) a static budget/abort reason checked before dispatch."""
+        self.limit_check = str(reason) if reason else None
+
+    def _limit_message(self) -> str | None:
+        check = self.limit_check
+        if check is None:
+            return None
+        try:
+            reason = check() if callable(check) else check
+        except Exception:
+            return "Task was stopped."
+        return str(reason) if reason else None
+
+    def _speculative_allows(self, name: str, args: Any) -> bool:
+        if name in _SPECULATIVE_ALLOWED:
+            return True
+        if name == "desktop_sequence":
+            steps = args.get("steps") if isinstance(args, dict) else None
+            if not isinstance(steps, list) or not steps:
+                return False
+            for step in steps:
+                if not isinstance(step, dict):
+                    return False
+                tool = str(step.get("tool") or "").strip()
+                if tool not in _SPECULATIVE_ALLOWED:
+                    return False
+            return True
+        return False
+
+    def _check_speculative(self, name: str, args: Any) -> None:
+        if not self.speculative or self._speculative_allows(name, args):
+            return
+        detail = ""
+        if name == "desktop_sequence" and isinstance(args, dict):
+            steps = args.get("steps")
+            if isinstance(steps, list):
+                bad = [
+                    str(step.get("tool") or "")
+                    for step in steps
+                    if isinstance(step, dict)
+                    and str(step.get("tool") or "").strip() not in _SPECULATIVE_ALLOWED
+                ]
+                if bad:
+                    detail = f" (step {bad[0]!r} has side effects)"
+        raise ToolError(
+            f"Speculative run (provisional voice partial) cannot use {name!r}{detail}; "
+            "wait for the final request before acting."
+        )
 
     # ---------------- dispatch ----------------
     async def call(self, name: str, args: Any, tool_call_id: str = "") -> dict[str, Any]:
@@ -338,6 +417,7 @@ class PiToolHost:
         args = args if isinstance(args, dict) else {}
         try:
             self._check_alive()
+            self._check_speculative(str(name), args)
             fn = self._dispatch.get(str(name))
             if fn is None:
                 raise ToolError(f"Unknown tool: {name}")
@@ -362,6 +442,9 @@ class PiToolHost:
     def _check_alive(self) -> None:
         if getattr(self.engine, "_shutdown_requested", False) or self.killswitch.stopped:
             raise ToolError("Task was stopped.")
+        reason = self._limit_message()
+        if reason:
+            raise ToolError(reason)
 
     def _ensure_mutating(self) -> None:
         if self.guide:
@@ -484,11 +567,29 @@ class PiToolHost:
         )
 
     # ---------------- grounding ----------------
-    async def _uia_candidates(self, query: str, **kwargs: Any) -> list[Any]:
+    async def _uia_service_obj(self):
         ensure = getattr(self.engine, "_ensure_uia_service_async", None)
-        svc = await ensure() if callable(ensure) else None
+        svc = None
+        try:
+            if callable(ensure):
+                svc = await ensure()
+            else:
+                fn = getattr(self.engine, "_uia_service", None)
+                if callable(fn):
+                    svc = fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            svc = None
+        return svc
+
+    async def _uia_candidates(self, query: str, **kwargs: Any) -> list[Any]:
+        svc = await self._uia_service_obj()
         if svc is None:
-            svc = self.engine._uia_service()
+            fn = getattr(self.engine, "_uia_service", None)
+            svc = fn() if callable(fn) else None
+        if svc is None:
+            return []
         return await svc.candidates(query, **kwargs)
 
     async def _native_ocr(self, frame) -> ocr.OcrResult | None:
@@ -794,6 +895,7 @@ class PiToolHost:
         ref: ControlRef | None = None,
         *,
         end_ref: ControlRef | None = None,
+        focus_ref: ControlRef | None = None,
     ):
         self._check_alive()
         self._ensure_mutating()
@@ -830,7 +932,24 @@ class PiToolHost:
                 self._retarget_command(cmd, fresh_ref, fresh, end_ref=fresh_end)
         elif fresh_ref is not None:
             self._retarget_command(cmd, fresh_ref, fresh)
+        if focus_ref is not None and self.live:
+            # A gate/confirmation can take time and steal focus; verify it once
+            # more on the fresh frame immediately before any keyboard input.
+            self._check_alive()
+            ok = await self._focus_target_ok(focus_ref, fresh)
+            action = {"type": "typed", "press": "pressed"}.get(cmd.verb, "sent")
+            if ok is None:
+                raise ToolError(
+                    f"Keyboard focus cannot be re-verified for {_short(focus_ref.text, 30)!r}; "
+                    f"click the field first. Nothing was {action}."
+                )
+            if not ok:
+                raise ToolError(
+                    f"Keyboard focus was lost for {_short(focus_ref.text, 30)!r}; "
+                    f"click the field first. Nothing was {action}."
+                )
         self._check_alive()
+        self.mutated = True
         try:
             return await self._execute(cmd, fresh)
         finally:
@@ -1165,6 +1284,75 @@ class PiToolHost:
             "isError": False,
         }
 
+    # ---------------- focus / hover ----------------
+    @staticmethod
+    def _has_target_args(args: dict[str, Any]) -> bool:
+        return any(
+            args.get(key) is not None and args.get(key) != ""
+            for key in ("control_id", "target", "x", "y")
+        )
+
+    @staticmethod
+    def _focus_payload(ref: ControlRef) -> dict[str, Any]:
+        coords = ref.source == "coords"
+        return {
+            "automation_id": "" if coords else ref.automation_id,
+            "text": "" if coords else ref.text,
+            "control_type": "" if coords else ref.control_type,
+            "x": float(ref.x),
+            "y": float(ref.y),
+            "w": float(ref.w),
+            "h": float(ref.h),
+            "source": ref.source,
+        }
+
+    async def _focus_target_ok(self, ref: ControlRef, frame) -> bool | None:
+        """Call the resolver's focus_target; None means unavailable."""
+        svc = await self._uia_service_obj()
+        focus_target = getattr(svc, "focus_target", None)
+        if not callable(focus_target):
+            return None
+        payload = self._focus_payload(ref)
+        try:
+            result = focus_target(
+                payload,
+                display=self._display_tuple(),
+                frame_w=int(frame.width),
+                frame_h=int(frame.height),
+            )
+            if hasattr(result, "__await__"):
+                result = await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        return bool(result)
+
+    async def _focus_before_input(self, args: dict[str, Any], frame, *, noun: str) -> ControlRef | None:
+        """Resolve an optional field target and verify keyboard focus before input.
+
+        Live mode requires the accessibility resolver's verified focus; if the
+        resolver cannot prove focus, input is refused fail-closed. Dry-run
+        still grounds the target but never touches real focus.
+        """
+        if not self._has_target_args(args):
+            return None
+        ref = await self._resolve_ref(args, frame)
+        if not self.live:
+            return ref
+        ok = await self._focus_target_ok(ref, frame)
+        if ok is None:
+            raise ToolError(
+                f"Keyboard focus cannot be verified for {_short(ref.text, 30)!r}; "
+                f"click the field first. Nothing was {noun}."
+            )
+        if not ok:
+            raise ToolError(
+                f"Could not verify keyboard focus on {_short(ref.text, 30)!r}; "
+                f"click the field first. Nothing was {noun}."
+            )
+        return ref
+
     async def desktop_type(self, args: dict[str, Any]) -> dict[str, Any]:
         text = args.get("text")
         if not isinstance(text, str) or not text:
@@ -1172,13 +1360,17 @@ class PiToolHost:
         if len(text) > 2000:
             raise ToolError("Text is too long (2000 characters max). Split it into smaller calls.")
         frame = await self._fresh_frame()
+        ref = await self._focus_before_input(args, frame, noun="typed")
         cmd = self._parse(f"type {quote(text)}", frame)
-        await self._mutate(cmd, frame, None)
+        await self._mutate(cmd, frame, None, focus_ref=ref)
         summary = f"Typed {len(text)} character{'s' if len(text) != 1 else ''}"
         self.last_summary = summary
+        details: dict[str, Any] = {"length": len(text), "live": self.live}
+        if ref is not None:
+            details["focus_target"] = self._as_details(ref)
         return {
             "text": self._dry_text(summary + "."),
-            "details": {"length": len(text), "live": self.live},
+            "details": details,
             "isError": False,
         }
 
@@ -1188,6 +1380,7 @@ class PiToolHost:
         if not keys or not re.fullmatch(r"[A-Za-z0-9_+\-]+", keys):
             raise ToolError("keys must be a key or chord like 'return', 'tab', 'ctrl+l' or 'alt+tab'.")
         frame = await self._fresh_frame()
+        ref = await self._focus_before_input(args, frame, noun="pressed")
         parsed = parse_line(f"press {keys}", width=int(frame.width), height=int(frame.height))
         if not isinstance(parsed, Command) and keys.lower() in ("enter", "esc"):
             keys = "return" if keys.lower() == "enter" else "escape"
@@ -1195,12 +1388,103 @@ class PiToolHost:
         if not isinstance(parsed, Command):
             reason = getattr(parsed, "reason", None) or f"unknown key in {raw!r}"
             raise ToolError(str(reason))
-        await self._mutate(parsed, frame, None)
+        await self._mutate(parsed, frame, None, focus_ref=ref)
         summary = f"Pressed {keys}"
         self.last_summary = summary
+        details: dict[str, Any] = {"keys": keys, "live": self.live}
+        if ref is not None:
+            details["focus_target"] = self._as_details(ref)
         return {
             "text": self._dry_text(summary + "."),
-            "details": {"keys": keys, "live": self.live},
+            "details": details,
+            "isError": False,
+        }
+
+    async def _ocr_lines_for_frame(self, frame) -> list[Any]:
+        res = await self.engine._read_ocr(frame)
+        if res is not None and not res.empty:
+            return list(res.lines)
+        native = await self._native_ocr(frame)
+        if native is not None:
+            return list(native.lines)
+        return []
+
+    @staticmethod
+    def _lines_near_point(lines: list[Any], px: float, py: float) -> list[tuple[float, str]]:
+        out: list[tuple[float, str]] = []
+        for line in lines:
+            try:
+                x, y, w, h = line.rect
+                text = " ".join(str(line.text or "").split())
+            except Exception:
+                continue
+            if not text or len(text) > 240:
+                continue
+            cx, cy = x + w / 2.0, y + h / 2.0
+            dx, dy = cx - px, cy - py
+            if abs(dx) > 260.0 or dy < -170.0 or dy > 190.0:
+                continue
+            out.append((math.hypot(dx, dy), text))
+        out.sort(key=lambda item: item[0])
+        return out
+
+    async def desktop_hover(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_mutating()
+        if not self.live:
+            raise ToolError("desktop_hover only runs in Drive (live) mode.")
+        frame = await self._fresh_frame()
+        ref = await self._resolve_ref(args, frame)
+        cx, cy = ref.center
+        ix, iy = int(round(cx)), int(round(cy))
+        if not (0 <= ix < int(frame.width) and 0 <= iy < int(frame.height)):
+            raise ToolError(
+                f"Target {_short(ref.text, 30)!r} is outside the screenshot; call desktop_observe again."
+            )
+        pre_lines = await self._ocr_lines_for_frame(frame)
+        pre_near = {text.casefold() for _, text in self._lines_near_point(pre_lines, ix, iy)}
+        cmd = self._parse(f"move {ix} {iy}", frame)
+        await self._gate(cmd, frame, ref)
+        self._check_alive()
+        res = await self.executor.execute(cmd, frame)
+        if res.error:
+            raise ToolError(str(res.error))
+        self.mutated = True
+        deadline = time.monotonic() + HOVER_DWELL_S
+        while True:
+            self._check_alive()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.05, remaining))
+        post_frame = await self._fresh_frame()
+        post_lines = await self._ocr_lines_for_frame(post_frame)
+        new_texts: list[str] = []
+        seen: set[str] = set()
+        for _dist, text in self._lines_near_point(post_lines, ix, iy):
+            key = text.casefold()
+            if key in pre_near or key in seen:
+                continue
+            seen.add(key)
+            new_texts.append(text)
+            if len(new_texts) >= 4:
+                break
+        tooltip = " | ".join(new_texts)[:320]
+        target_text = ref.text if ref.source != "coords" else f"({ix},{iy})"
+        summary = f"Hovered over {_short(target_text, 30)}"
+        self.last_summary = summary
+        if tooltip:
+            text = f"{summary} for {int(HOVER_DWELL_S * 1000)} ms; tooltip: {tooltip}"
+        else:
+            text = f"{summary} for {int(HOVER_DWELL_S * 1000)} ms; no new tooltip appeared."
+        return {
+            "text": text,
+            "details": {
+                "target": self._as_details(ref),
+                "pointer": [ix, iy],
+                "dwell_ms": int(HOVER_DWELL_S * 1000),
+                "tooltip": tooltip,
+                "live": self.live,
+            },
             "isError": False,
         }
 
@@ -1588,46 +1872,116 @@ class PiToolHost:
                 raise ToolError(f"step {i} ({tool}): {exc}") from None
             plan.append((tool, step_args))
 
+        if self.speculative:
+            blocked = [tool for tool, _ in plan if tool not in _SPECULATIVE_ALLOWED]
+            if blocked:
+                raise ToolError(
+                    f"Speculative run cannot run desktop_sequence: step {blocked[0]!r} has side effects; "
+                    "wait for the final request."
+                )
+
         records: list[dict[str, Any]] = []
         lines: list[str] = []
         retained: dict[int, dict[str, Any]] = {}
         ok = True
         stopped = False
-        for i, (tool, step_args) in enumerate(plan, 1):
-            self._check_alive()
+        denied = False
+        confirm_plan = [
+            {"tool": tool, "args": copy.deepcopy(step_args)} for tool, step_args in plan
+        ]
+        use_seq_confirm = bool(
+            self.live
+            and self.gate is not None
+            and hasattr(self.gate, "confirm")
+            and callable(getattr(self.engine, "_confirm_sequence", None))
+        )
+        original_confirm: Any = None
+        confirm_wrapped = False
+        if use_seq_confirm:
+            original_confirm = getattr(self.gate, "confirm", None)
+            decided: dict[str, bool | None] = {"ok": None}
+
+            async def _sequence_confirm(step_cmd, verdict) -> bool:
+                nonlocal denied
+                cached = decided["ok"]
+                if cached is not None:
+                    return cached
+                reason = str(getattr(verdict, "reason", "") or "")
+                try:
+                    outcome = self.engine._confirm_sequence(confirm_plan, step_cmd, reason)
+                    if hasattr(outcome, "__await__"):
+                        outcome = await outcome
+                    granted = bool(outcome)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    granted = False
+                decided["ok"] = granted
+                if not granted:
+                    denied = True
+                return granted
+
             try:
-                resolved_args = _resolve_step_refs(step_args, step_index=i, retained=retained)
-                if not isinstance(resolved_args, dict):
-                    raise ToolError(f"step {i} ({tool}): resolved args must be an object.")
-            except ToolError as exc:
-                res = {
-                    "text": f"Error: {exc}",
-                    "details": {"ok": False, "error": str(exc)},
-                    "isError": True,
-                }
-            else:
-                res = await self.call(tool, resolved_args, f"seq-{i}")
-            retained[i] = {key: val for key, val in res.items() if key != "images"}
-            step_ok = not bool(res.get("isError"))
-            text = str(res.get("text") or "")
-            rec: dict[str, Any] = {"index": i, "tool": tool, "ok": step_ok, "text": text}
-            if not step_ok:
-                err = (res.get("details") or {}).get("error")
-                if err:
-                    rec["error"] = str(err)
-            if res.get("images"):
-                rec["images_omitted"] = len(res.get("images") or [])
-            records.append(rec)
-            clipped = text if len(text) <= 400 else text[:399] + "…"
-            lines.append(f"{i}. {tool}: {'ok' if step_ok else 'ERROR'} — {clipped}")
-            if not step_ok:
-                ok = False
-                if stop_on_error:
+                setattr(self.gate, "confirm", _sequence_confirm)
+                confirm_wrapped = True
+            except Exception:
+                use_seq_confirm = False
+                confirm_wrapped = False
+
+        try:
+            for i, (tool, step_args) in enumerate(plan, 1):
+                self._check_alive()
+                if denied:
                     stopped = True
                     break
+                try:
+                    resolved_args = _resolve_step_refs(step_args, step_index=i, retained=retained)
+                    if not isinstance(resolved_args, dict):
+                        raise ToolError(f"step {i} ({tool}): resolved args must be an object.")
+                except ToolError as exc:
+                    res = {
+                        "text": f"Error: {exc}",
+                        "details": {"ok": False, "error": str(exc)},
+                        "isError": True,
+                    }
+                else:
+                    res = await self.call(tool, resolved_args, f"seq-{i}")
+                retained[i] = {key: val for key, val in res.items() if key != "images"}
+                step_ok = not bool(res.get("isError"))
+                text = str(res.get("text") or "")
+                rec: dict[str, Any] = {"index": i, "tool": tool, "ok": step_ok, "text": text}
+                if not step_ok:
+                    err = (res.get("details") or {}).get("error")
+                    if err:
+                        rec["error"] = str(err)
+                if res.get("images"):
+                    rec["images_omitted"] = len(res.get("images") or [])
+                records.append(rec)
+                clipped = text if len(text) <= 400 else text[:399] + "…"
+                lines.append(f"{i}. {tool}: {'ok' if step_ok else 'ERROR'} — {clipped}")
+                if not step_ok:
+                    ok = False
+                    if denied:
+                        stopped = True
+                        break
+                    if stop_on_error:
+                        stopped = True
+                        break
+        finally:
+            if confirm_wrapped and self.gate is not None:
+                try:
+                    setattr(self.gate, "confirm", original_confirm)
+                except Exception:
+                    pass
 
         if ok:
             head = f"Sequence completed: {len(records)}/{len(plan)} step(s) succeeded."
+        elif stopped and denied:
+            last = records[-1]["index"] if records else 0
+            head = (
+                f"Sequence stopped at step {last} of {len(plan)}: "
+                "confirmation declined; remaining steps aborted."
+            )
         elif stopped:
             head = f"Sequence stopped at step {records[-1]['index']} of {len(plan)}: {records[-1]['tool']} failed."
         else:

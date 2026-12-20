@@ -17,8 +17,10 @@ during the pause stays in the same utterance.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Awaitable, Callable
 
@@ -51,6 +53,10 @@ _INCOMPLETE_TAILS = frozenset({
     "um", "uh", "uhh", "hmm", "er", "erm", "maybe",
 })
 _WORD_RE = re.compile(r"[a-z0-9']+")
+# Monotonic across pipelines too: the long-lived loopback server orders
+# stale partials per utterance_id by partial_seq, and a reopened microphone
+# creates a fresh VoicePipeline in the same process.
+_PARTIAL_SEQ = itertools.count(1)
 
 
 def transcript_looks_incomplete(text: str) -> bool:
@@ -119,6 +125,42 @@ def stt_failure_reason(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+class _EarlySTT:
+    """STT view for EarlyTranscriber that routes early runs with priority "early".
+
+    Priority-aware loopback servers use the tag to drop stale partials once
+    the final is queued; plain STT implementations keep the transcribe() path.
+    """
+
+    def __init__(self, stt, utterance_id: str, next_seq: Callable[[], int]):
+        self._stt = stt
+        self.name = getattr(stt, "name", "stt")
+        self._utterance_id = utterance_id
+        self._next_seq = next_seq
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        pri = getattr(self._stt, "transcribe_with_priority", None)
+        if callable(pri):
+            return await pri(
+                pcm,
+                rate,
+                priority="early",
+                utterance_id=self._utterance_id,
+                partial_seq=self._next_seq(),
+            )
+        stream = getattr(self._stt, "transcribe_stream", None)
+        if callable(stream):
+            return await stream(
+                pcm,
+                rate,
+                on_partial=None,
+                priority="early",
+                utterance_id=self._utterance_id,
+                partial_seq=self._next_seq(),
+            )
+        return await self._stt.transcribe(pcm, rate)
+
+
 @dataclass
 class VoicePipeline:
     stt: STT
@@ -174,6 +216,104 @@ class VoicePipeline:
     # of being transcribed, judged or emitted (VoiceController bumps it when
     # the user mutes; an explicit push-to-talk release is preserved).
     discard_epoch: Callable[[], int] | None = None
+    # Spoken stop while a task is running: called with each partial transcript
+    # before min_words / the decider. True marks the utterance fired and
+    # suppresses its intent/final (the callback itself stopped the task).
+    fast_stop: Callable[[str], bool] | None = None
+    def _next_partial_seq(self) -> int:
+        return next(_PARTIAL_SEQ)
+
+    async def _transcribe(
+        self,
+        pcm: bytes,
+        rate: int,
+        *,
+        priority: str,
+        utterance_id: int | str,
+        use_stream: bool,
+        guard: Callable[[], bool] | None,
+        last_holder: list[str],
+        start: float,
+    ) -> str:
+        """Transcribe one request with streaming captions and priority.
+
+        Uses stt.transcribe_stream when available (partial/final streaming
+        captions), then stt.transcribe_with_priority, else stt.transcribe.
+        Streaming captions pass the same stale/mute guard as the result: an
+        in-flight caption after mute or utterance end never reaches the UI.
+        """
+        if use_stream:
+            stream_fn = getattr(self.stt, "transcribe_stream", None)
+            if callable(stream_fn):
+                spawned: list[asyncio.Task] = []
+                t0 = time.perf_counter()
+
+                def on_stream(raw) -> None:
+                    if guard is not None:
+                        try:
+                            if not guard():
+                                return
+                        except Exception:
+                            return
+                    try:
+                        cleaned = clean_transcript(raw)
+                    except Exception:
+                        return
+                    if not cleaned or cleaned == last_holder[0]:
+                        return
+                    last_holder[0] = cleaned
+                    self.events.append(
+                        VoiceEvent(
+                            "partial",
+                            cleaned,
+                            time.monotonic() - start,
+                            stt_ms=(time.perf_counter() - t0) * 1000,
+                        )
+                    )
+                    cb = self.on_partial
+                    if cb is None:
+                        return
+                    try:
+                        r = cb(cleaned)
+                    except Exception:
+                        return
+                    if asyncio.iscoroutine(r):
+                        try:
+                            task = asyncio.create_task(r)
+                        except RuntimeError:
+                            r.close()
+                        else:
+                            spawned.append(task)
+
+                try:
+                    text = await stream_fn(
+                        pcm,
+                        rate,
+                        on_partial=on_stream,
+                        priority=priority,
+                        utterance_id=str(utterance_id),
+                        partial_seq=self._next_partial_seq(),
+                    )
+                except BaseException:
+                    for task in spawned:
+                        if not task.done():
+                            task.cancel()
+                    if spawned:
+                        await asyncio.gather(*spawned, return_exceptions=True)
+                    raise
+                if spawned:
+                    await asyncio.gather(*spawned, return_exceptions=True)
+                return text
+        pri_fn = getattr(self.stt, "transcribe_with_priority", None)
+        if callable(pri_fn):
+            return await pri_fn(
+                pcm,
+                rate,
+                priority=priority,
+                utterance_id=str(utterance_id),
+                partial_seq=self._next_partial_seq(),
+            )
+        return await self.stt.transcribe(pcm, rate)
 
     async def _addressed(self, text: str) -> tuple[float | None, float]:
         """P(addressed to agent) for a final transcript."""
@@ -225,6 +365,13 @@ class VoicePipeline:
         last_partial = 0.0
         self.had_final_decision_failure = False
         self._fired = False
+        # Run-scoped utterance IDs: the loopback server keeps final/max_seq
+        # state by utterance_id across voice restarts, so a fresh pipeline
+        # must never reuse IDs from an earlier run.
+        run_id = uuid.uuid4().hex
+
+        def utterance_key(seq: int) -> str:
+            return f"{run_id}:{seq}"
         pending: asyncio.Task | None = None
         pending_fired = False
         pending_stage = ""  # "" | "stt" (decoding) | "judge" (intent check in flight)
@@ -236,12 +383,15 @@ class VoicePipeline:
         detached: set[asyncio.Task] = set()
         vad_epoch = self._epoch_now()
         utterance_epoch = vad_epoch
+        suppress_final = False  # fast_stop handled this utterance: no intent/final
 
         async def discard_buffered() -> None:
             """Drop pending work and buffered audio for an invalidated epoch."""
             nonlocal pending, pending_fired, pending_stage, accept_partials
             nonlocal early, partial_seen, utterance_seq, vad, vad_manual
+            nonlocal suppress_final
             accept_partials = False
+            suppress_final = False
             utterance_seq += 1  # stale partials can no longer match
             pending_fired = False
             pending_stage = ""
@@ -265,13 +415,40 @@ class VoicePipeline:
                 detached.clear()
 
         async def partial(pcm: bytes, rate: int, pcm_seq: int, pcm_epoch: int) -> None:
-            nonlocal pending_fired, pending_stage, partial_seen
+            nonlocal pending_fired, pending_stage, partial_seen, suppress_final
             if pcm_seq != utterance_seq or not accept_partials or self._epoch_now() > pcm_epoch:
                 return
             pending_stage = "stt"
             t0 = time.perf_counter()
+            last_holder = [""]
+            capture_seq = pcm_seq
+
+            def partial_guard() -> bool:
+                if pcm_seq != utterance_seq:
+                    return False
+                if self._epoch_now() > pcm_epoch:
+                    return False
+                if accept_partials:
+                    return True
+                return bool(
+                    self.late_partials
+                    and finalized_seq < capture_seq
+                    and not self._fired
+                )
+
             try:
-                text = clean_transcript(await self.stt.transcribe(pcm, rate))
+                text = clean_transcript(
+                    await self._transcribe(
+                        pcm,
+                        rate,
+                        priority="partial",
+                        utterance_id=utterance_key(pcm_seq),
+                        use_stream=True,
+                        guard=partial_guard,
+                        last_holder=last_holder,
+                        start=start,
+                    )
+                )
             except Exception:
                 if pcm_seq == utterance_seq and accept_partials:
                     pending_stage = ""
@@ -295,19 +472,42 @@ class VoicePipeline:
                     and finalized_seq < pcm_seq
                     and not self._fired
                 ):
-                    self.events.append(
-                        VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
-                    )
-                    await self._emit(self.on_partial, text)
+                    if last_holder[0] != text:
+                        self.events.append(
+                            VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
+                        )
+                        await self._emit(self.on_partial, text)
                 return
             pending_stage = ""
-            ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
-            self.events.append(ev)
+            streamed = last_holder[0]
+            if not (text and streamed == text):
+                ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
+                self.events.append(ev)
             if text:
                 partial_seen += 1
-                await self._emit(self.on_partial, text)
+                if streamed != text:
+                    await self._emit(self.on_partial, text)
             if self._epoch_now() > pcm_epoch or self._fired:
                 return
+            # Spoken stop: cheap callback before min_words/decider. True means
+            # the engine already stopped the task for this utterance, so mark
+            # fired and suppress its intent/final altogether.
+            if (
+                text
+                and self.fast_stop is not None
+                and accept_partials
+                and pcm_seq == utterance_seq
+                and not self._fired
+            ):
+                try:
+                    stop_fired = bool(self.fast_stop(text))
+                except Exception:
+                    stop_fired = False
+                if stop_fired and self._epoch_now() <= pcm_epoch:
+                    self._fired = True
+                    pending_fired = True
+                    suppress_final = True
+                    return
             # Tier-0 fast path: a strict local command can act on the first
             # partial, before the decider or final STT adds latency. Skip
             # empty/single-character fragments; the callback decides what
@@ -383,7 +583,8 @@ class VoicePipeline:
                 await self._emit(self.on_intent, text)
 
         async def finish_utterance(pcm: bytes, rate: int, pcm_seq: int, pcm_epoch: int) -> None:
-            nonlocal pending, accept_partials, early, pending_stage, finalized_seq
+            nonlocal pending, pending_fired, accept_partials, early, pending_stage, finalized_seq
+            nonlocal suppress_final
             # A recognizer or decider may still return a result when cancelled.
             accept_partials = False
             if self._epoch_now() > pcm_epoch:
@@ -398,6 +599,23 @@ class VoicePipeline:
                 if early is not None:
                     early.cancel()
                     early = None
+                return
+            # Spoken stop handled this utterance: drop pending work, skip the
+            # final transcription and emit no intent/final.
+            if suppress_final:
+                suppress_final = False
+                task, pending = pending, None
+                pending_stage = ""
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                if early is not None:
+                    early.cancel()
+                    early = None
+                finalized_seq = pcm_seq
+                self._fired = False
+                pending_fired = False
                 return
             # Stop unpublished partials. An intent callback that already
             # started may need the final transcript before it can return.
@@ -454,7 +672,9 @@ class VoicePipeline:
             await self._emit(self.on_processing, True)
             try:
                 current, early = early, None
-                await self._final(pcm, rate, start, current, pcm_epoch)
+                await self._final(
+                    pcm, rate, start, current, pcm_epoch, utterance_key(utterance_seq)
+                )
                 if self._epoch_now() <= pcm_epoch:
                     finalized_seq = pcm_seq
                     self._fired = False
@@ -514,10 +734,19 @@ class VoicePipeline:
                     if ev.kind == "start":
                         utterance_seq += 1
                         utterance_epoch = self._epoch_now()
+                        suppress_final = False
                         if self.early:
                             # Starts from the floor the VAD has learned, so a
                             # fan heard before the request is not taken for voice.
-                            early = EarlyTranscriber(self.stt, rate, noise_db=vad.noise_db)
+                            early = EarlyTranscriber(
+                                _EarlySTT(
+                                    self.stt,
+                                    utterance_key(utterance_seq),
+                                    self._next_partial_seq,
+                                ),
+                                rate,
+                                noise_db=vad.noise_db,
+                            )
                         fed = True  # this chunk is the VAD's pre-roll, not the pause
                         accept_partials = True
                         last_partial = time.monotonic()
@@ -575,6 +804,7 @@ class VoicePipeline:
         start: float,
         early: EarlyTranscriber | None = None,
         pcm_epoch: int | None = None,
+        utterance_id: int | str = "",
     ) -> None:
         def stale() -> bool:
             return pcm_epoch is not None and self._epoch_now() > pcm_epoch
@@ -593,7 +823,17 @@ class VoicePipeline:
             if stale():
                 return
             if text is None:
-                text = await self.stt.transcribe(pcm, rate)
+                last_holder = [""]
+                text = await self._transcribe(
+                    pcm,
+                    rate,
+                    priority="final",
+                    utterance_id=utterance_id,
+                    use_stream=True,
+                    guard=lambda: not stale(),
+                    last_holder=last_holder,
+                    start=start,
+                )
                 if stale():
                     return
             text = clean_transcript(text)

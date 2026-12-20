@@ -1,0 +1,89 @@
+name: Windows verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "airdrive/**"
+      - "services/**"
+      - "tests/**"
+      - "requirements*.txt"
+      - "install.ps1"
+      - "start-airdrive.ps1"
+      - "make-shortcuts.ps1"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "airdrive/**"
+      - "services/**"
+      - "tests/**"
+      - "requirements*.txt"
+      - "install.ps1"
+      - "start-airdrive.ps1"
+      - "make-shortcuts.ps1"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows install + smoke
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22.19
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Install AirDrive (Windows PowerShell 5.1, no models, non-interactive)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkipModels -NoPrompt
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Smoke imports and Pi bridge syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\.venv\Scripts\python.exe -c "import sys, PySide6, httpx, websockets, sounddevice, numpy, sherpa_onnx, mss, PIL, uiautomation, winrt.windows.media.ocr; from airdrive.app import load_settings; print('App imports OK:', sys.version.split()[0])"
+          if ($LASTEXITCODE -ne 0) { throw "Python smoke test failed" }
+          node --check .\airdrive\pi_runtime\bridge.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Pi bridge syntax check failed" }
+
+      - name: Assert desktop shortcut was created
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $desk = [Environment]::GetFolderPath("Desktop")
+          $lnk = Join-Path $desk "AirDrive.lnk"
+          if (-not (Test-Path $lnk)) { throw "AirDrive.lnk was not created at $lnk" }
+          $ws = New-Object -ComObject WScript.Shell
+          $sc = $ws.CreateShortcut($lnk)
+          if ($sc.TargetPath -notmatch "powershell") { throw "Unexpected shortcut target: $($sc.TargetPath)" }
+          if ($sc.Arguments -notmatch "start-airdrive\.ps1") { throw "Shortcut does not launch start-airdrive.ps1: $($sc.Arguments)" }
+          Write-Host "Shortcut OK: $lnk -> $($sc.TargetPath) $($sc.Arguments)"
+
+      - name: Install test runner and run installer tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv pip install --python .\.venv\Scripts\python.exe -r requirements-dev.txt
+          if ($LASTEXITCODE -ne 0) { throw "Installing test runner failed" }
+          .\.venv\Scripts\python.exe -m pytest -q tests/test_w1_install.py
+          if ($LASTEXITCODE -ne 0) { throw "Installer tests failed" }

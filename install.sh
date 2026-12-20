@@ -61,6 +61,114 @@ as_root() {
   else return 1; fi
 }
 
+disk_probe() {
+  local probe="$1"
+  while [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
+    probe="$(dirname "$probe")"
+  done
+  printf '%s\n' "$probe"
+}
+
+free_mb() {
+  df -Pm "$(disk_probe "$1")" 2>/dev/null | awk 'NR==2 {print $4}'
+}
+
+disk_device() {
+  df -Pm "$(disk_probe "$1")" 2>/dev/null | awk 'NR==2 {print $1}'
+}
+
+preflight_disk() {
+  [ "${AIRDRIVE_SKIP_DISK_CHECK:-0}" = "1" ] && return 0
+  local path="$1" need="$2" label="$3" free
+  free="$(free_mb "$path" || true)"
+  case "$free" in
+    ''|*[!0-9]*) warn "Could not determine free disk space for $path."; return 0 ;;
+  esac
+  if [ "$free" -lt "$need" ]; then
+    fail "Not enough free disk space for $label at $path (${free} MB free, ${need} MB required). Free up space and re-run ./install.sh."
+  fi
+  echo "Disk space OK for $label: ${free} MB free at $path"
+}
+
+model_present() {
+  local models_dir="$1" target="$2"
+  [ -d "$models_dir/$target" ] && [ -n "$(find "$models_dir/$target" -type f -print -quit 2>/dev/null || true)" ]
+}
+
+install_staged_venv() {
+  local target="$1" req="$2" what="$3" smoke="$4"
+  local parent leaf staging backup req_hash
+  req_hash="$(sha256sum "$req" | awk '{ print $1 }')"
+  if [ "$FORCE" -eq 0 ] && [ -x "$target/bin/python" ] && [ -f "$target/.airdrive-req-hash" ] \
+     && [ "$(cat "$target/.airdrive-req-hash" 2>/dev/null || true)" = "$req_hash" ]; then
+    if "$target/bin/python" -c "$smoke" >/dev/null 2>&1; then
+      echo "$what is up to date."
+      return 0
+    fi
+    warn "$what failed import validation; rebuilding in a staging environment."
+  fi
+  parent="$(dirname "$target")"
+  leaf="$(basename "$target")"
+  mkdir -p "$parent"
+  staging="$parent/$leaf.staging.$$"
+  backup="$parent/$leaf.backup.$$"
+  rm -rf "$staging" "$backup"
+  if ! "$UV" venv --python 3.12 "$staging"; then
+    rm -rf "$staging"
+    fail "$what: uv venv failed"
+  fi
+  if ! "$UV" pip install --python "$staging/bin/python" -r "$req"; then
+    rm -rf "$staging"
+    fail "$what: dependency install failed; existing environment left unchanged"
+  fi
+  if ! "$staging/bin/python" -c "$smoke" >/dev/null 2>&1; then
+    rm -rf "$staging"
+    fail "$what: new environment failed import validation ($smoke); existing environment left unchanged"
+  fi
+  printf '%s\n' "$req_hash" > "$staging/.airdrive-req-hash"
+  if [ -d "$target" ]; then
+    if ! mv "$target" "$backup"; then
+      rm -rf "$staging"
+      fail "$what: could not move existing environment aside"
+    fi
+  fi
+  if ! mv "$staging" "$target"; then
+    [ -d "$backup" ] && mv "$backup" "$target" || true
+    rm -rf "$staging"
+    fail "$what: could not activate new environment"
+  fi
+  rm -rf "$backup"
+}
+
+stop_services() {
+  local server="$SVC_DIR/server.py"
+  if [ -f "$server" ] && [ -x "$SVC_PY" ] && grep -q -- '--stop' "$server" 2>/dev/null; then
+    if have timeout; then
+      timeout 10 "$SVC_PY" "$server" --stop >/dev/null 2>&1 || true
+    else
+      "$SVC_PY" "$server" --stop >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ -f "$SVC_DIR/server.pid" ]; then
+    local pid
+    pid="$(cat "$SVC_DIR/server.pid" 2>/dev/null || true)"
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'server.py'; then
+          kill "$pid" 2>/dev/null || true
+        fi
+        ;;
+    esac
+    rm -f "$SVC_DIR/server.pid" 2>/dev/null || true
+  fi
+  if have pkill; then
+    pkill -f "$SVC_DIR/server.py" >/dev/null 2>&1 || true
+    pkill -f "airdrive-services/server.py" >/dev/null 2>&1 || true
+  fi
+  sleep 0.3 2>/dev/null || sleep 1
+}
+
 if [ "$(uname -s)" != "Linux" ]; then
   fail "install.sh is for Linux. On Windows use install.ps1."
 fi
@@ -82,6 +190,32 @@ if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
   if have apt-get; then
     warn "Debian GNOME: if 'GNOME on Xorg' is missing at login, run: sudo apt install gnome-session-xsession"
   fi
+fi
+
+# ------------------------------------------------------------------ disk preflight
+APP_MB=1600
+HOME_MB=1200
+if [ "$SKIP_NODE" -eq 0 ]; then HOME_MB=$((HOME_MB + 400)); fi
+if [ "$SKIP_MODELS" -eq 0 ] && [ "$STT_ENGINE" != "mimo" ]; then
+  MODEL_TARGET=""
+  MODEL_MB=0
+  case "$STT_ENGINE" in
+    cohere) MODEL_MB=2600; MODEL_TARGET="cohere-transcribe-2.0-int8" ;;
+    parakeet) MODEL_MB=900; MODEL_TARGET="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8" ;;
+    gigaam) MODEL_MB=500; MODEL_TARGET="gigaam-v4-rnnt-int8" ;;
+  esac
+  if [ -n "$MODEL_TARGET" ] && model_present "$HOME/airdrive-services/models" "$MODEL_TARGET"; then
+    MODEL_MB=0
+  fi
+  HOME_MB=$((HOME_MB + MODEL_MB))
+fi
+REPO_DEV="$(disk_device "$REPO" || true)"
+HOME_DEV="$(disk_device "$HOME" || true)"
+if [ -n "$REPO_DEV" ] && [ "$REPO_DEV" = "$HOME_DEV" ]; then
+  preflight_disk "$REPO" "$((APP_MB + HOME_MB))" "AirDrive app, services and speech models"
+else
+  preflight_disk "$REPO" "$APP_MB" "Python/Pi runtime on the app drive"
+  preflight_disk "$HOME" "$HOME_MB" "services and speech models"
 fi
 
 # ------------------------------------------------------------------ system deps
@@ -171,10 +305,23 @@ if [ "$SKIP_NODE" -eq 0 ]; then
       expected="$(awk -v f="$fname" '$2 == f { print $1 }' "$tmp/SHASUMS256.txt")"
       got="$(sha256sum "$tmp/$fname" | awk '{ print $1 }')"
       [ -z "$expected" ] || [ "$expected" = "$got" ] || fail "Node.js download checksum mismatch"
+    else
+      warn "Could not fetch Node.js SHASUMS256.txt; skipping checksum verification."
     fi
-    rm -rf "$node_dir"
-    mkdir -p "$node_dir"
-    tar -xzf "$tmp/$fname" -C "$node_dir" --strip-components=1
+    mkdir -p "$tmp/node-extract"
+    tar -xzf "$tmp/$fname" -C "$tmp/node-extract" --strip-components=1
+    old_node=""
+    if [ -d "$node_dir" ]; then
+      old_node="$HOME/.local/share/airdrive/node.old.$$"
+      rm -rf "$old_node"
+      mv "$node_dir" "$old_node"
+    fi
+    if ! mv "$tmp/node-extract" "$node_dir"; then
+      [ -n "$old_node" ] && mv "$old_node" "$node_dir" || true
+      rm -rf "$tmp"
+      fail "Could not activate the downloaded Node.js runtime"
+    fi
+    [ -n "$old_node" ] && rm -rf "$old_node"
     ln -sf "$node_dir/bin/node" "$HOME/.local/bin/node"
     ln -sf "$node_dir/bin/npm" "$HOME/.local/bin/npm"
     ln -sf "$node_dir/bin/npx" "$HOME/.local/bin/npx"
@@ -206,11 +353,7 @@ fi
 VENV_DIR="$REPO/.venv"
 APP_PY="$VENV_DIR/bin/python"
 step "Setting up the AirDrive Python environment"
-if [ "$FORCE" -eq 1 ] && [ -d "$VENV_DIR" ]; then rm -rf "$VENV_DIR"; fi
-if [ ! -x "$APP_PY" ]; then
-  "$UV" venv --python 3.12 "$VENV_DIR"
-fi
-"$UV" pip install --python "$APP_PY" -r "$REPO/requirements.txt"
+install_staged_venv "$VENV_DIR" "$REPO/requirements.txt" "AirDrive Python environment" 'import PySide6, httpx, sounddevice, numpy'
 
 # ------------------------------------------------------------------ Pi runtime
 PI_DIR="$REPO/airdrive/pi_runtime"
@@ -242,17 +385,14 @@ MODELS_DIR="$SVC_DIR/models"
 SVC_PY="$SVC_DIR/.venv/bin/python"
 step "Setting up loopback speech and model-proxy services"
 mkdir -p "$SVC_DIR" "$MODELS_DIR" "$SVC_DIR/hf-cache"
+stop_services
 for name in server.py requirements.txt download_models.py; do
   cp -f "$REPO/services/$name" "$SVC_DIR/$name"
 done
 if [ -f "$REPO/services/silero_vad.onnx" ] && { [ ! -f "$MODELS_DIR/silero_vad.onnx" ] || [ "$FORCE" -eq 1 ]; }; then
   cp -f "$REPO/services/silero_vad.onnx" "$MODELS_DIR/silero_vad.onnx"
 fi
-if [ "$FORCE" -eq 1 ] && [ -d "$SVC_DIR/.venv" ]; then rm -rf "$SVC_DIR/.venv"; fi
-if [ ! -x "$SVC_PY" ]; then
-  "$UV" venv --python 3.12 "$SVC_DIR/.venv"
-fi
-"$UV" pip install --python "$SVC_PY" -r "$SVC_DIR/requirements.txt"
+install_staged_venv "$SVC_DIR/.venv" "$SVC_DIR/requirements.txt" "services environment" 'import httpx, onnxruntime, sherpa_onnx, numpy'
 
 if [ "$SKIP_MODELS" -eq 0 ] && [ "$STT_ENGINE" != "mimo" ]; then
   step "Preparing local speech model: $STT_ENGINE"

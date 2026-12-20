@@ -194,9 +194,11 @@ def test_ensure_services_restarts_stale_and_passes_token(monkeypatch, tmp_path):
     monkeypatch.setattr(services, "TOKEN_PATH", tmp_path / "token")
     monkeypatch.delenv("AIRDRIVE_SERVICE_TOKEN", raising=False)
     calls = []
+    monkeypatch.setattr(services, "server_build_id", lambda path=None: "build-x")
     monkeypatch.setattr(services, "services_ready", lambda: True)
     monkeypatch.setattr(services, "health_info",
-                        lambda: {"engine": "parakeet", "model": "parakeet-tdt-0.6b-v2-int8"})
+                        lambda: {"engine": "parakeet", "model": "parakeet-tdt-0.6b-v2-int8",
+                                 "language": "en", "build_id": "build-x"})
     monkeypatch.setattr(services, "current_stt_model",
                         lambda: "parakeet-tdt-0.6b-v2-int8")
     monkeypatch.setattr(services, "stop_all_servers", lambda: calls.append("stop"))

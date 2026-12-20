@@ -130,7 +130,9 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":
-        text = a["text"]
+        # CRLF (and lone CR) are one line break: never type two Returns for a
+        # Windows-style line ending, and never split \r\n across chunks.
+        text = str(a["text"] or "").replace("\r\n", "\n").replace("\r", "\n")
         evs = []
         for i in range(0, len(text), TYPE_CHUNK):
             evs.append(OSEvent("unicode", text=text[i : i + TYPE_CHUNK], flags=f))

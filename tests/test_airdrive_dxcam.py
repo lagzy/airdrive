@@ -213,11 +213,13 @@ def test_grab_converts_bgra_to_rgb_and_uses_cached_dxcam_frame(monkeypatch):
     camera = mod._cameras[0]
     assert camera.grab_kwargs == [{"new_frame_only": False}]
 
-    # An unchanged/static screen still returns the cached image, reusing the camera.
+    # After the first frame, dxcam is asked only for new frames. A fake camera
+    # that always returns its frame still converts (an unchanged screen returns
+    # None from real dxcam and is handled by the Capturer fast path).
     second = backend.grab(display, max_edge=1280)
     assert second.size == (3, 2)
     assert len(mod._creates) == 1
-    assert camera.grab_kwargs == [{"new_frame_only": False}, {"new_frame_only": False}]
+    assert camera.grab_kwargs == [{"new_frame_only": False}, {"new_frame_only": True}]
 
 
 def test_grab_downscales_to_max_edge_and_preserves_aspect(monkeypatch):

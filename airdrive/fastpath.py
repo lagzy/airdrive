@@ -109,6 +109,123 @@ _LABEL_RE = re.compile(r"^label\s+(.+)$", re.I | re.S)
 _SCREENSHOT_RE = re.compile(r"^(?:(?:take|copy)\s+(?:a\s+)?)?screenshot$", re.I)
 _CLICK_SELECTION_RE = re.compile(r"^click(?:\s+number)?(?:\s+(.+))?$", re.I)
 
+# Natural label clicks: "click the Save button", "double-click X",
+# "right-click X". Bare clicks, numbered selections and coordinate clicks are
+# matched/excluded above and never reach this pattern.
+_CLICK_LABEL_RE = re.compile(
+    r"^(?:(?P<modifier>double|right)[\s-]+)?click(?:\s+on)?\s+(?P<label>.+)$",
+    re.I | re.S,
+)
+_CLICK_LABEL_STOPWORDS = frozenset({"here", "there", "it", "that", "this", "them", "those"})
+_ORDINAL_SELECTION = frozenset(
+    {
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "eighth",
+        "ninth",
+        "tenth",
+    }
+)
+
+# Whole-phrase system commands (F4). Kept exact so longer requests stay tasks.
+_SYS_VOLUME_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:turn|crank|bring|bump)\s+)?(?:the\s+)?(?:volume|sound)\s+(up|down)"
+    r"(?:\s+(?:by\s+)?(\d{1,2}))?"
+    r"|(?:turn|crank|bring|bump)\s+(?:the\s+)?(up|down)\s+(?:the\s+)?(?:volume|sound)"
+    r"(?:\s+(?:by\s+)?(\d{1,2}))?"
+    r")$"
+)
+_SYS_VOLUME_VERB_RE = re.compile(
+    r"^(increase|raise|boost|lower|decrease|reduce)\s+(?:the\s+)?(?:volume|sound)"
+    r"(?:\s+(?:by\s+)?(\d{1,2}))?$"
+)
+_SYS_MUTE_RE = re.compile(r"^mute(?:\s+(?:the\s+)?(?:volume|sound|audio|everything|it))?$")
+_SYS_LOCK_RE = re.compile(
+    r"^(?:lock|lock\s+(?:the\s+|my\s+|this\s+)?"
+    r"(?:screen|computer|pc|desktop|workstation|machine|system|windows))$"
+)
+_SYS_BATTERY_RE = re.compile(
+    r"^(?:"
+    r"battery(?:\s+(?:status|level|percentage|percent|charge))?"
+    r"|(?:check|show|read|tell\s+me)\s+(?:the\s+)?battery"
+    r"(?:\s+(?:status|level|percentage|percent|charge))?"
+    r"|(?:what(?:'s|s)?|what\s+is|how(?:'s|s)?|how\s+is)\s+(?:the\s+)?battery"
+    r"(?:\s+(?:status|level|percentage|percent|charge))?"
+    r"|how\s+much\s+battery(?:\s+(?:is\s+)?(?:left|remaining|do\s+(?:i|we)\s+have))?"
+    r")$"
+)
+_SYS_SWITCH_RE = re.compile(
+    r"^(?:"
+    r"(?:switch|cycle)\s+(?:(?:to|between|through)\s+)?(?:the\s+)?(?:next\s+)?windows?"
+    r"|(?:switch|cycle)\s+(?:(?:to|between|through)\s+)?(?:the\s+)?"
+    r"(next|previous|prev|other|another)\s+window"
+    r"|(?:go\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+window"
+    r")$"
+)
+_SYS_MOVE_TO_MONITOR_RE = re.compile(
+    r"^(?:"
+    r"move\s+(?:(?:the|this|that|current|active)\s+)*window\s+(?:to|onto)\s+(?:the\s+)?"
+    r"(?P<before>.+?)\s+(?:monitor|screen|display)"
+    r"|move\s+(?:(?:the|this|that|current|active)\s+)*window\s+(?:to|onto)\s+(?:the\s+)?"
+    r"(?:monitor|screen|display)\s+(?P<after>.+)"
+    r")$"
+)
+_SYS_MOVE_WINDOW_RE = re.compile(
+    r"^(?:move|snap)\s+(?:(?:the|this|that|current|active)\s+)*window"
+    r"(?:\s+(?:to|onto|into))?\s+(?:the\s+)?(left|right|top|bottom)"
+    r"(?:\s+(?:half|side|edge))?$"
+)
+_SYS_WINDOW_ACTION_RE = re.compile(
+    r"^(minimize|maximize|restore)(?:\s+(?:(?:the|this|that|current|active)\s+)*"
+    r"(?:window|app|application|it))?$"
+)
+_SYS_WINDOW_NAMED_RE = re.compile(
+    r"^(minimize|maximize|restore)\s+(?:the\s+)?(.+?)\s+(?:window|app|application)$"
+)
+_MONITOR_SPEC_ALIASES = {
+    "primary": "primary",
+    "main": "primary",
+    "next": "next",
+    "other": "next",
+    "another": "next",
+    "previous": "previous",
+    "prev": "previous",
+    "last": "previous",
+    "left": "left",
+    "right": "right",
+}
+_MONITOR_SPEC_NUMBERS = {
+    "first": "1",
+    "1st": "1",
+    "second": "2",
+    "2nd": "2",
+    "third": "3",
+    "3rd": "3",
+    "fourth": "4",
+    "4th": "4",
+    "fifth": "5",
+    "5th": "5",
+    "sixth": "6",
+    "6th": "6",
+    "seventh": "7",
+    "7th": "7",
+    "eighth": "8",
+    "8th": "8",
+    "ninth": "9",
+    "9th": "9",
+    "tenth": "10",
+    "10th": "10",
+}
+_GENERIC_WINDOW_TARGETS = frozenset(
+    {"", "window", "app", "application", "active", "current", "this", "that", "it"}
+)
+
 
 @dataclass
 class ParsedLocal:
@@ -140,6 +257,131 @@ def clean_spoken(text: str) -> str:
     s = re.sub(r"[.!?。！？]+$", "", s)
     s = re.sub(r"[,]?\s+please$", "", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def _parse_monitor_spec(raw: str) -> str | None:
+    s = " ".join(str(raw or "").lower().replace("-", " ").split())
+    s = re.sub(r"^(?:the\s+|monitor\s+|screen\s+|display\s+)+", "", s).strip()
+    s = re.sub(r"\s+(?:monitor|screen|display)$", "", s).strip()
+    if s in _MONITOR_SPEC_ALIASES:
+        return _MONITOR_SPEC_ALIASES[s]
+    if s in _MONITOR_SPEC_NUMBERS:
+        return _MONITOR_SPEC_NUMBERS[s]
+    if re.fullmatch(r"\d{1,2}", s):
+        n = int(s)
+        return str(n) if 1 <= n <= 16 else None
+    v = _word_number(s)
+    if v is not None and 1 <= v <= 16:
+        return str(v)
+    return None
+
+
+def _parse_system_command(spoken: str) -> ParsedLocal | None:
+    def make(action: str, target: str = "") -> ParsedLocal:
+        return ParsedLocal("system", raw=spoken, action=action, text=target)
+
+    m = _SYS_VOLUME_RE.fullmatch(spoken)
+    if m:
+        direction = m.group(1) or m.group(3)
+        amount = m.group(2) or m.group(4)
+        if amount is not None:
+            steps = int(amount)
+            if not 1 <= steps <= 50:
+                return None
+            target = str(steps)
+        else:
+            target = ""
+        return make("volume_up" if direction == "up" else "volume_down", target)
+    m = _SYS_VOLUME_VERB_RE.fullmatch(spoken)
+    if m:
+        verb = m.group(1)
+        amount = m.group(2)
+        if amount is not None:
+            steps = int(amount)
+            if not 1 <= steps <= 50:
+                return None
+            target = str(steps)
+        else:
+            target = ""
+        action = "volume_up" if verb in ("increase", "raise", "boost") else "volume_down"
+        return make(action, target)
+    if _SYS_MUTE_RE.fullmatch(spoken):
+        return make("mute")
+    if _SYS_LOCK_RE.fullmatch(spoken):
+        return make("lock")
+    if _SYS_BATTERY_RE.fullmatch(spoken):
+        return make("battery")
+    m = _SYS_SWITCH_RE.fullmatch(spoken)
+    if m:
+        direction = (m.group(1) or m.group(2) or "").strip()
+        return make("switch_window", "previous" if direction in ("previous", "prev") else "next")
+    m = _SYS_MOVE_TO_MONITOR_RE.fullmatch(spoken)
+    if m:
+        spec = _parse_monitor_spec(m.group("before") or m.group("after") or "")
+        return make("move_to_monitor", spec) if spec else None
+    m = _SYS_MOVE_WINDOW_RE.fullmatch(spoken)
+    if m:
+        return make("move_window", m.group(1))
+    m = _SYS_WINDOW_ACTION_RE.fullmatch(spoken)
+    if m:
+        return make(m.group(1))
+    m = _SYS_WINDOW_NAMED_RE.fullmatch(spoken)
+    if m:
+        action = m.group(1)
+        target = m.group(2).strip()
+        if target.casefold() in _GENERIC_WINDOW_TARGETS:
+            return make(action)
+        if 0 < len(target) <= 120:
+            return make(action, target)
+    return None
+
+
+def _parse_click_label(cleaned: str, spoken: str) -> ParsedLocal | None:
+    m = _CLICK_LABEL_RE.match(cleaned)
+    if not m:
+        return None
+    modifier = (m.group("modifier") or "").lower()
+    action = {"": "click", "double": "double", "right": "right"}[modifier]
+    label = re.sub(r"[.!?。！？]+$", "", m.group("label").strip()).strip()
+    label = re.sub(r"[,]?\s+please$", "", label, flags=re.I).strip()
+    label = re.sub(r"[.!?。！？]+$", "", label).strip()
+    if re.match(r"^(?:in|inside|within)\s+", label, re.I):
+        label = re.sub(r"^(?:in|inside|within)\s+", "", label, flags=re.I).strip()
+    if label.lower().startswith("the "):
+        label = label[4:].strip()
+    if not label or len(label) > 80:
+        return None
+    low = label.casefold()
+    if low in _CLICK_LABEL_STOPWORDS:
+        return None
+    # Pointer/coordinate expressions are never label clicks.
+    if re.match(r"^(?:at\s+|in\s+)?(?:[-+]?\d+\s*,\s*[-+]?\d+|[-+]?\d+\s+[-+]?\d+)(?:\s|$)", low):
+        return None
+    if re.match(r"^(?:at\s+)?(?:coordinates?|coords?|x\s*,?\s*y|position|point)\b", low):
+        return None
+    if re.match(r"^at\s+", low):
+        return None
+    if re.fullmatch(r"\d+", low):
+        return None
+    if re.match(r"^(?:number|no\.?|#)\s*\d+\b", low):
+        return None
+    core = re.sub(
+        r"\s+(?:button|tab|link|icon|checkbox|check\s*box|menu|item|field|option|radio|box)$",
+        "",
+        low,
+    ).strip()
+    if not core:
+        return None
+    if re.fullmatch(r"\d+", core) or re.match(r"^\d+(?:st|nd|rd|th)\b", core):
+        return None
+    if core in _ORDINAL_SELECTION or parse_selection(core) is not None:
+        return None
+    # Compound requests stay with the planner.
+    if re.search(r"[,;:!?]", core) or re.search(r"\b(?:and|then)\b", core):
+        return None
+    if not re.search(r"[a-z0-9]", core):
+        return None
+    return ParsedLocal("clicklabel", raw=spoken, action=action, text=label)
 
 
 def _word_number(text: str) -> int | None:
@@ -364,4 +606,14 @@ def parse_local(
                 name = str(intent.text or "").strip().rstrip(" .!?")
                 intent = replace(intent, text=name)
             return ParsedLocal("instant", raw=cleaned, intent=intent)
+
+    # 9. Local system commands (volume/mute/lock/battery/window management).
+    system = _parse_system_command(spoken)
+    if system is not None:
+        return system
+
+    # 10. Natural label clicks handled by the engine on a fresh frame.
+    click_label = _parse_click_label(cleaned, spoken)
+    if click_label is not None:
+        return click_label
     return None

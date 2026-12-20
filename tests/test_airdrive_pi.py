@@ -55,7 +55,7 @@ def test_models_config_targets_local_proxy_with_vision_and_compat():
 def test_thinking_level_mapping():
     assert pi_thinking_level("muse-ember-1.1", "low") == "low"
     assert pi_thinking_level("muse-ember-1.1", "minimal") == "minimal"
-    assert pi_thinking_level("muse-ember-1.1", "") == "off"
+    assert pi_thinking_level("muse-ember-1.1", "") == "low"  # model default effort
     assert pi_thinking_level("gpt-6-luna", "none") == "off"
     assert pi_thinking_level("muse-ember-1.1", "bogus") == "low"  # catalog default
 

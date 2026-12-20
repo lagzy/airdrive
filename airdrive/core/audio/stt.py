@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import io
 import ipaddress
+import json
 import math
 import re
 import time
@@ -38,6 +40,14 @@ from .local_speech import LocalSpeechError, LocalTranscription, is_local
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
+_PRIORITIES = frozenset({"final", "early", "partial"})
+
+
+def _priority_value(priority: str | None) -> str:
+    text = str(priority or "").strip().lower()
+    if not text:
+        return "final"
+    return text if text in _PRIORITIES else "partial"
 
 # Codes for the languages the docs and the app offer. Any ISO 639-1 code works.
 LANGUAGES = {
@@ -306,6 +316,53 @@ class LocalWhisper(OpenAITranscription):
             token = ""
         return {"authorization": f"Bearer {token}"} if token else {}
 
+    def _raise_transport_error(self, exc: httpx.TransportError):
+        # The message is the whole hint the app's 40-character overlay
+        # shows; brain.log gets the detail. Only the loopback host and
+        # port are named, never the URL's path or query.
+        where = httpx.URL(self.base_url).netloc.decode("ascii")
+        raise LocalSpeechError(
+            "No local Whisper server. See Settings.",
+            f"No local Whisper server answers at {where} ({type(exc).__name__}). Start it as in "
+            "the README section Voice that stays on your Mac, pick a speech model on this Mac, or turn off Voice stays on this Mac "
+            "in Settings > Voice.",
+        ) from exc
+
+    def _check_status(self, resp) -> None:
+        status = int(getattr(resp, "status_code", 200) or 200)
+        if getattr(resp, "is_redirect", False) or 300 <= status < 400:
+            # The audio reached the loopback server; only the redirect is not followed.
+            raise LocalSpeechError(
+                f"Local Whisper redirected (HTTP {status}).",
+                f"Local Whisper redirected (HTTP {status}); not followed.",
+            )
+        if status >= 400:
+            # No server text: it can echo the transcript or the request.
+            raise LocalSpeechError(
+                f"Local Whisper error (HTTP {status}).",
+                f"Local Whisper error (HTTP {status}). Try again or type.",
+            )
+
+    @staticmethod
+    def _read_json_text(resp) -> str:
+        try:
+            data = resp.json()
+            return (data.get("text") or "").strip()
+        except (ValueError, AttributeError):
+            raise LocalSpeechError(
+                "Local Whisper answer unreadable.", "Local Whisper returned an unreadable answer."
+            ) from None
+
+    def _priority_form(self, priority: str, utterance_id: str, partial_seq: int) -> dict[str, str]:
+        data = self.form()
+        data["priority"] = _priority_value(priority)
+        data["utterance_id"] = str(utterance_id or "")
+        try:
+            data["partial_seq"] = str(int(partial_seq or 0))
+        except (TypeError, ValueError):
+            data["partial_seq"] = "0"
+        return data
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         from .sources import resample
 
@@ -320,35 +377,121 @@ class LocalWhisper(OpenAITranscription):
                 headers=self._auth_headers(),
             )
         except httpx.TransportError as exc:
-            # The message is the whole hint the app's 40-character overlay
-            # shows; brain.log gets the detail. Only the loopback host and
-            # port are named, never the URL's path or query.
-            where = httpx.URL(self.base_url).netloc.decode("ascii")
-            raise LocalSpeechError(
-                "No local Whisper server. See Settings.",
-                f"No local Whisper server answers at {where} ({type(exc).__name__}). Start it as in "
-                "the README section Voice that stays on your Mac, pick a speech model on this Mac, or turn off Voice stays on this Mac "
-                "in Settings > Voice.",
-            ) from exc
+            self._raise_transport_error(exc)
         self.last_ms = (time.perf_counter() - t0) * 1000
-        if resp.is_redirect or 300 <= resp.status_code < 400:
-            # The audio reached the loopback server; only the redirect is not followed.
-            raise LocalSpeechError(
-                f"Local Whisper redirected (HTTP {resp.status_code}).",
-                f"Local Whisper redirected (HTTP {resp.status_code}); not followed.",
-            )
-        if resp.status_code >= 400:
-            # No server text: it can echo the transcript or the request.
-            raise LocalSpeechError(
-                f"Local Whisper error (HTTP {resp.status_code}).",
-                f"Local Whisper error (HTTP {resp.status_code}). Try again or type.",
-            )
+        self._check_status(resp)
+        return self._read_json_text(resp)
+
+    async def transcribe_with_priority(
+        self,
+        pcm: bytes,
+        rate: int,
+        *,
+        priority: str = "final",
+        utterance_id: str = "",
+        partial_seq: int = 0,
+    ) -> str:
+        """Transcribe with queue priority; stale partials come back as ""."""
+        from .sources import resample
+
+        t0 = time.perf_counter()
+        data = self._priority_form(priority, utterance_id, partial_seq)
+        self.last_request = data
+        wav = pcm_to_wav(resample(pcm, rate, LOCAL_RATE), LOCAL_RATE)
+        url = f"{self.base_url}/audio/transcriptions"
         try:
-            return (resp.json().get("text") or "").strip()
-        except (ValueError, AttributeError):
-            raise LocalSpeechError(
-                "Local Whisper answer unreadable.", "Local Whisper returned an unreadable answer."
-            ) from None
+            resp = await self._client().post(
+                url, data=data, files={"file": ("audio.wav", wav, "audio/wav")},
+                headers=self._auth_headers(),
+            )
+        except httpx.TransportError as exc:
+            self._raise_transport_error(exc)
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        self._check_status(resp)
+        return self._read_json_text(resp)
+
+    async def transcribe_stream(
+        self,
+        pcm: bytes,
+        rate: int,
+        *,
+        on_partial=None,
+        priority: str = "final",
+        utterance_id: str = "",
+        partial_seq: int = 0,
+    ) -> str:
+        """Transcribe via the SSE stream, calling on_partial(accumulated_text)."""
+        from .sources import resample
+
+        t0 = time.perf_counter()
+        data = self._priority_form(priority, utterance_id, partial_seq)
+        data["stream"] = "1"
+        self.last_request = data
+        wav = pcm_to_wav(resample(pcm, rate, LOCAL_RATE), LOCAL_RATE)
+        url = f"{self.base_url}/audio/transcriptions"
+        try:
+            async with self._client().stream(
+                "POST", url, data=data, files={"file": ("audio.wav", wav, "audio/wav")},
+                headers=self._auth_headers(),
+            ) as resp:
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                self._check_status(resp)
+                return await self._consume_stream(resp, on_partial, t0)
+        except httpx.TransportError as exc:
+            self._raise_transport_error(exc)
+
+    async def _consume_stream(self, resp, on_partial, t0: float) -> str:
+        accumulated = ""
+        last_emitted = None
+        final_text: str | None = None
+        async for raw in _sse_lines(resp):
+            line = raw.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("error"):
+                raise LocalSpeechError(
+                    "Local Whisper error (stream).",
+                    "Local Whisper stream failed; try again or type.",
+                )
+            text = event.get("text")
+            if isinstance(text, str):
+                accumulated = text
+            if event.get("done"):
+                final_text = accumulated
+                break
+            if on_partial is not None and accumulated and accumulated != last_emitted:
+                last_emitted = accumulated
+                result = on_partial(accumulated)
+                if inspect.isawaitable(result):
+                    await result
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        return (final_text if final_text is not None else accumulated).strip()
+
+
+async def _sse_lines(resp):
+    """Yield SSE lines from an httpx-like response, with a bytes fallback."""
+    aiter_lines = getattr(resp, "aiter_lines", None)
+    if callable(aiter_lines):
+        async for line in aiter_lines():
+            yield line
+        return
+    buf = ""
+    async for chunk in resp.aiter_bytes():
+        buf += chunk.decode("utf-8", "replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            yield line.rstrip("\r")
+    if buf:
+        yield buf.rstrip("\r")
 
 
 async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:

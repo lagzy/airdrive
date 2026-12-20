@@ -21,7 +21,9 @@ import sys
 import threading
 import time
 import traceback
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
+from difflib import SequenceMatcher
+from enum import Enum
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,18 @@ from .llm import (
 from .pi_harness import PiHarness, PiService, pi_available
 from .pi_tools import PiToolHost
 from .voice import VoiceController
+
+try:  # W1Capture owns window_mask; optional during partial checkouts.
+    from airdrive.core.capture import window_mask as _window_mask_module
+except Exception:  # pragma: no cover - module landed with W1Capture
+    _window_mask_module = None
+window_mask = _window_mask_module
+
+try:  # W1Fastpath owns system_actions; optional during partial checkouts.
+    from airdrive import system_actions as _system_actions_module
+except Exception:  # pragma: no cover - module landed with W1Fastpath
+    _system_actions_module = None
+system_actions = _system_actions_module
 
 SPEED_FACTOR = {"deliberate": 1.35, "balanced": 1.0, "fast": 0.55}
 CONFIRM_TIMEOUT_S = 28.0
@@ -144,12 +158,106 @@ def short(text: str, n: int = 26) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
+class LocalOutcome(str, Enum):
+    """Structured result of a zero-AI local fast-path attempt."""
+
+    HANDLED = "handled"  # handled locally (success or terminal local stop)
+    MISS = "miss"        # not found/ambiguous/guide-defer; let the planner try
+    FAILED = "failed"    # terminal local failure; never forward to the planner
+
+    def __bool__(self) -> bool:
+        return self is not LocalOutcome.MISS
+
+
 class _LocalFailure(RuntimeError):
-    """A friendly local-command failure (shown as a notice, not sent to AI)."""
+    """A friendly local-command failure (shown as a notice or handed to planner)."""
+
+
+class _LocalTerminalFailure(_LocalFailure):
+    """A local failure that must stop locally (never fall through to planner)."""
 
 
 class _LocalStopped(Exception):
     """Stop button/Esc stopped a local instant or workflow task."""
+
+
+def coerce_local_outcome(value: Any) -> LocalOutcome:
+    """Normalize handler returns / legacy bools to a structured outcome."""
+    if isinstance(value, LocalOutcome):
+        return value
+    if isinstance(value, bool):
+        return LocalOutcome.HANDLED if value else LocalOutcome.MISS
+    if value is None:
+        return LocalOutcome.MISS
+    if isinstance(value, str):
+        try:
+            return LocalOutcome(value.strip().lower())
+        except Exception:
+            return LocalOutcome.HANDLED if value else LocalOutcome.MISS
+    return LocalOutcome.HANDLED if value else LocalOutcome.MISS
+
+
+_SAFE_REVERSIBLE_COMBOS = frozenset(
+    {
+        ("control", "tab"),
+        ("control", "shift", "tab"),
+        ("cmd", "tab"),
+        ("cmd", "shift", "tab"),
+        ("control", "="),
+        ("control", "-"),
+        ("control", "0"),
+        ("cmd", "="),
+        ("cmd", "-"),
+        ("cmd", "0"),
+        ("pageup",),
+        ("pagedown",),
+        ("control", "pageup"),
+        ("control", "pagedown"),
+        ("alt", "left"),
+        ("alt", "right"),
+    }
+)
+_KEY_TOKEN_ALIASES = {
+    "ctrl": "control",
+    "ctl": "control",
+    "command": "cmd",
+    "meta": "cmd",
+    "super": "cmd",
+    "win": "cmd",
+    "option": "alt",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
+    "page_up": "pageup",
+    "page_down": "pagedown",
+    "equal": "=",
+    "equals": "=",
+    "arrowleft": "left",
+    "arrowright": "right",
+}
+
+
+def _normalize_key_token(key: Any) -> str:
+    token = str(key or "").strip().lower()
+    return _KEY_TOKEN_ALIASES.get(token, token)
+
+
+_DEFERRED_PARTIAL_KINDS = frozenset(
+    {"clicklabel", "system", "workflow", "numbers", "screenshot", "label"}
+)
+
+_SYSTEM_LABELS = {
+    "volume_up": "Volume up",
+    "volume_down": "Volume down",
+    "mute": "Mute",
+    "lock": "Lock screen",
+    "battery": "Check battery",
+    "minimize": "Minimize window",
+    "maximize": "Maximize window",
+    "restore": "Restore window",
+    "switch_window": "Switch window",
+    "move_window": "Move window",
+    "move_to_monitor": "Move to monitor",
+}
 
 
 class _MonitorFailure(RuntimeError):
@@ -521,6 +629,13 @@ class AirDriveEngine:
         self._workflows_path = workflows.default_path()
         self._recent_tasks: deque[tuple[str, str]] = deque(maxlen=6)
         self._partial_started: tuple[str, float] | None = None
+        self._local_acted = False
+        self._fast_intent_state: tuple[str, tuple, int] | None = None
+        self._coalesced_steer: tuple[str, float] | None = None
+        self._coalesced_steer_task: asyncio.Task | None = None
+        self._active_pi_host: Any | None = None
+        self._pi_speculative = False
+        self._pi_provisional_text: str | None = None
         self._bootstrap_ok = False
         self._boot_done = False
         self._boot_pending_text: str | None = None
@@ -801,9 +916,29 @@ class AirDriveEngine:
     def _set_state(self, state: str, detail: str = "") -> None:
         self.bridge.state_changed.emit(state, detail)
 
+    def _set_capturer_fps(self, value: float) -> None:
+        capturer = getattr(self, "capturer", None)
+        setter = getattr(capturer, "set_fps", None)
+        if callable(setter):
+            try:
+                setter(float(value))
+            except Exception:
+                pass
+
+    def _capturer_high_fps(self) -> None:
+        try:
+            base = float(getattr(getattr(self, "cfg", None), "fps", 6.0) or 6.0)
+        except Exception:
+            base = 6.0
+        self._set_capturer_fps(max(base, 6.0))
+
+    def _capturer_idle_fps(self) -> None:
+        self._set_capturer_fps(1.0)
+
     def _idle_state(self) -> None:
         if self._task_active:
             return
+        self._capturer_idle_fps()
         if self._voice_processing_on:
             self._set_state("processing", "Processing speech…")
             return
@@ -861,9 +996,21 @@ class AirDriveEngine:
         spec = STT_MODELS.get(self.stt_model, STT_MODELS["parakeet"])
         self.cfg.stt = spec["spec"]
         try:
+            from airdrive.core.audio.stt import normalize_language
+            try:
+                self.cfg.stt_language = normalize_language(
+                    getattr(self.cfg, "stt_language", "")
+                )
+            except Exception:
+                pass
+        except Exception:
+            pass
+        stt_language = self._stt_language()
+        try:
             self._set_state("thinking", f"Starting local speech engine ({spec['label']})…")
             self._services_proc = await asyncio.to_thread(
-                services.ensure_services, self._log, 50.0, spec["engine"], spec["model"]
+                services.ensure_services, self._log, 50.0, spec["engine"], spec["model"],
+                language=stt_language,
             )
         except Exception as exc:
             _debug(f"services: {exc}")
@@ -876,15 +1023,6 @@ class AirDriveEngine:
         except Exception:
             pass
         self._tune_for_stt_model()
-
-        try:
-            from airdrive.core.audio.stt import normalize_language
-            try:
-                self.cfg.stt_language = normalize_language(self.cfg.stt_language)
-            except Exception:
-                pass
-        except Exception:
-            pass
 
         # AirDrive Settings LLM choice (planner model + reasoning effort)
         # overrides config.toml's provider spec and reasoning_effort.
@@ -917,11 +1055,26 @@ class AirDriveEngine:
             return
         self.killswitch_global = KillSwitch()
         self.ring = FrameRing(self.cfg.ring_size)
+        masker = None
+        try:
+            mod = window_mask
+            if mod is None:
+                from airdrive.core.capture import window_mask as mod  # type: ignore[no-redef]
+            masker = mod.make_masker(self.cfg)
+        except Exception as exc:
+            _debug(f"window mask unavailable: {type(exc).__name__}: {exc}")
+            if getattr(self.cfg, "mask_sensitive_windows", False) and getattr(
+                self.cfg, "sensitive_window_apps", None
+            ):
+                self.bridge.error.emit(f"Sensitive-window masking failed: {exc}")
+                self._set_state("error", "Sensitive-window masking unavailable")
+                return
         self.capturer = Capturer(
             backend, self.display, self.clock, self.ring,
             fps=self.cfg.fps, max_edge=self.cfg.max_edge, jpeg_quality=self.cfg.jpeg_quality,
             gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
             on_capture_lost=self._on_capture_lost,
+            masker=masker,
         )
         self.capturer.start()
         self._log(f"capture: {backend.name} display {self.display.display_id} "
@@ -939,6 +1092,16 @@ class AirDriveEngine:
         self._start_voice()
         self._idle_state()
         self._bootstrap_ok = True
+
+    def _stt_language(self) -> str:
+        """Normalized STT language forwarded to local services ("" = auto)."""
+        try:
+            from airdrive.core.audio.stt import normalize_language
+
+            return normalize_language(getattr(getattr(self, "cfg", None), "stt_language", "") or "")
+        except Exception:
+            value = getattr(getattr(self, "cfg", None), "stt_language", "") or ""
+            return str(value).strip().lower() or ""
 
     def _tune_for_stt_model(self, model: str | None = None) -> None:
         """Per-model voice tuning.
@@ -1050,7 +1213,8 @@ class AirDriveEngine:
                 stopped_services = True
                 await asyncio.to_thread(services.stop_all_servers)
                 self._services_proc = await asyncio.to_thread(
-                    services.ensure_services, self._log, 50.0, spec["engine"], spec["model"]
+                    services.ensure_services, self._log, 50.0, spec["engine"], spec["model"],
+                    language=self._stt_language(),
                 )
                 if self._shutdown_requested:
                     return
@@ -1092,6 +1256,7 @@ class AirDriveEngine:
                             50.0,
                             old_spec["engine"],
                             old_spec["model"],
+                            language=self._stt_language(),
                         )
                     except Exception as restore_exc:
                         _debug(f"restore previous speech service failed: {restore_exc}")
@@ -1165,6 +1330,7 @@ class AirDriveEngine:
             manual=lambda: self.talk_mode == "ptt",
             wav_path=wav_path or self.voice_file,
             fast_intent=self._voice_fast_intent,
+            fast_stop=self._voice_fast_stop,
         )
         self._apply_mute()
         self._voice_task = asyncio.create_task(self._voice.run())
@@ -1261,6 +1427,15 @@ class AirDriveEngine:
         if self.talk_mode == "ptt":
             muted = muted or not self._ptt_held
         if self._voice is not None:
+            ptt_held = getattr(self._voice, "set_ptt_held", None)
+            if callable(ptt_held):
+                try:
+                    ptt_held(
+                        bool(self._ptt_held),
+                        allow_preroll=not (self.muted_user or self.voice_mode == "typing"),
+                    )
+                except Exception:
+                    pass
             self._voice.set_muted(muted)
         if not self._task_active:
             self._idle_state()
@@ -1296,6 +1471,15 @@ class AirDriveEngine:
             return
         self._ptt_held = False
         if self._voice is not None:
+            ptt_held = getattr(self._voice, "set_ptt_held", None)
+            if callable(ptt_held):
+                try:
+                    ptt_held(
+                        False,
+                        allow_preroll=not (self.muted_user or self.voice_mode == "typing"),
+                    )
+                except Exception:
+                    pass
             self._voice.set_muted(True)
             self._voice.flush_now()
         if not self._task_active:
@@ -1344,6 +1528,133 @@ class AirDriveEngine:
 
     def _note_voice_partial_handled(self, text: str) -> None:
         self._last_voice_steer = (self._norm_voice_steer(text), time.monotonic())
+
+    def _reset_fast_intent_state(self) -> None:
+        self._fast_intent_state = None
+
+    @staticmethod
+    def _fuzzy_same(a: str, b: str, threshold: float = 0.8) -> bool:
+        """True when two partial/final transcripts are the same utterance."""
+        try:
+            na = fastpath.clean_spoken(a)
+        except Exception:
+            na = " ".join(str(a or "").split()).lower()
+        try:
+            nb = fastpath.clean_spoken(b)
+        except Exception:
+            nb = " ".join(str(b or "").split()).lower()
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        ta, tb = na.split(), nb.split()
+        if ta and tb:
+            ca, cb = Counter(ta), Counter(tb)
+            overlap = sum((ca & cb).values())
+            dice = 2.0 * overlap / float(len(ta) + len(tb))
+            if dice >= threshold:
+                return True
+            if SequenceMatcher(None, ta, tb).ratio() >= threshold:
+                return True
+        return SequenceMatcher(None, na, nb).ratio() >= threshold
+
+    @staticmethod
+    def _parsed_intent_key(parsed: Any) -> tuple:
+        intent = getattr(parsed, "intent", None)
+        if intent is not None:
+            return (
+                "instant",
+                getattr(intent, "kind", ""),
+                getattr(intent, "text", ""),
+                tuple(getattr(intent, "keys", ()) or ()),
+                getattr(intent, "dx", 0),
+                getattr(intent, "dy", 0),
+                getattr(intent, "button", "left"),
+                getattr(intent, "count", 1),
+                getattr(intent, "scale", 1.0),
+                getattr(intent, "pages", 0.0),
+            )
+        return (
+            getattr(parsed, "kind", ""),
+            getattr(parsed, "action", ""),
+            getattr(parsed, "text", ""),
+            getattr(parsed, "number", None),
+            getattr(parsed, "raw", ""),
+        )
+
+    @staticmethod
+    def _safe_reversible_keys(keys: Any) -> bool:
+        try:
+            tokens = tuple(_normalize_key_token(k) for k in (keys or ()))
+        except Exception:
+            return False
+        return bool(tokens) and tokens in _SAFE_REVERSIBLE_COMBOS
+
+    def _clear_coalesced_steer(self) -> None:
+        task = getattr(self, "_coalesced_steer_task", None)
+        self._coalesced_steer_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except Exception:
+                current = None
+            if task is not current:
+                task.cancel()
+        self._coalesced_steer = None
+
+    def _take_coalesced_steer(self) -> str | None:
+        task = getattr(self, "_coalesced_steer_task", None)
+        self._coalesced_steer_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except Exception:
+                current = None
+            if task is not current:
+                task.cancel()
+        pending = getattr(self, "_coalesced_steer", None)
+        self._coalesced_steer = None
+        if pending is None:
+            return None
+        return str(pending[0] or "").strip() or None
+
+    def _flush_coalesced_steer_now(self) -> None:
+        pending = self._take_coalesced_steer()
+        if pending and self._task_active and not self._shutdown_requested:
+            self._forward_voice_steer(pending)
+
+    def _schedule_coalesced_steer(self, text: str) -> None:
+        """Buffer provisional mid-run partial steers (~0.5 s, newest wins)."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        now = time.monotonic()
+        existing = getattr(self, "_coalesced_steer", None)
+        if existing is None:
+            self._coalesced_steer = (text, now)
+        else:
+            self._coalesced_steer = (text, existing[1])
+        task = getattr(self, "_coalesced_steer_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            self._coalesced_steer_task = asyncio.create_task(
+                self._flush_coalesced_steer_after(0.5)
+            )
+        except RuntimeError:
+            self._coalesced_steer = None
+            self._forward_voice_steer(text)
+
+    async def _flush_coalesced_steer_after(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(max(0.0, float(delay)))
+            self._coalesced_steer_task = None
+            pending = self._take_coalesced_steer()
+            if pending is None or self._shutdown_requested or not self._task_active:
+                return
+            self._forward_voice_steer(pending)
+        except asyncio.CancelledError:
+            pass
 
     def _queue_pending_input(self, text: str, brain=None) -> _PendingInput | None:
         """Remember a spoken/typed instruction for the active task in order."""
@@ -1403,10 +1714,16 @@ class AirDriveEngine:
         late = entry.text.strip()
         if not late:
             return task_text, from_partial, False
-        if late != task_text.strip():
+        same = late == task_text.strip()
+        if not same:
+            started = getattr(self, "_partial_started", None)
+            within = started is None or (time.monotonic() - started[1] <= 6.0)
+            if within and self._fuzzy_same(late, task_text):
+                same = True
+        if not same:
             return late, False, True
-        # The authoritative final matches the provisional task text; earlier
-        # queued instructions stay ordered behind it.
+        # The authoritative final matches (or paraphrases) the provisional
+        # task text; earlier queued instructions stay ordered behind it.
         return task_text, False, False
 
     def _monitor_problem(self, monitor) -> str | None:
@@ -1461,9 +1778,18 @@ class AirDriveEngine:
 
     def _forward_voice_steer(self, text: str) -> bool:
         """Forward a provisional mid-run utterance to the active task brain."""
+        text = str(text or "").strip()
+        if not text:
+            return False
         brain = self._active_brain
         if brain is None:
-            return False
+            if not self._task_active:
+                return False
+            # Task is active but its brain is being swapped/restarted: keep
+            # the instruction for the next running loop or follow-up.
+            self._queue_pending_input(text)
+            self._note_voice_partial_handled(text)
+            return True
         if getattr(brain, "_running", False):
             try:
                 brain.add_utterance(text)
@@ -1477,17 +1803,19 @@ class AirDriveEngine:
         return True
 
     def _voice_fast_intent(self, text: str) -> bool:
-        """Tier-0 partial fast path: only strict, safe/reversible local commands.
+        """Tier-0 partial fast path: strict, stateful, reversible commands only.
 
-        Runs synchronously on an early partial transcript (before the decider)
-        and mirrors the local parser arguments of ``_try_local_task``. Anything
-        mutating, ambiguous or unrecognized returns False so the normal
-        decider/final path handles it.
+        Reversible scroll/zoom/tab/page commands may fire on the first partial.
+        Consequential open/point commands require two consecutive partials with
+        identical clean text + parse result. State resets per utterance, final
+        and task.
         """
         if getattr(self, "_shutdown_requested", False):
+            self._reset_fast_intent_state()
             return False
         text = (text or "").strip()
         if not text:
+            self._reset_fast_intent_state()
             return False
         try:
             numbers_active = self._numbers_active()
@@ -1505,40 +1833,123 @@ class AirDriveEngine:
                 numbers_active=numbers_active,
             )
         except Exception:
+            self._reset_fast_intent_state()
             return False
         if parsed is None:
+            self._reset_fast_intent_state()
             return False
+        replayable = False
+        consequential = False
         if parsed.kind == "point":
-            return True
-        if parsed.kind == "instant":
+            consequential = True
+        elif parsed.kind == "instant":
             if mode == "guide":
+                self._reset_fast_intent_state()
                 return False  # Guide answers with the planner, never acts locally
-            intent = parsed.intent
-            return intent is not None and intent.kind in ("scroll", "open")
-        # numbers / label / screenshot / workflow and anything else: decider path
+            intent = getattr(parsed, "intent", None)
+            if intent is None:
+                self._reset_fast_intent_state()
+                return False
+            kind = getattr(intent, "kind", "")
+            if kind == "scroll":
+                replayable = True
+            elif kind == "press" and self._safe_reversible_keys(
+                getattr(intent, "keys", ()) or ()
+            ):
+                replayable = True
+            elif kind == "open":
+                consequential = True
+            else:
+                self._reset_fast_intent_state()
+                return False
+        else:
+            # numbers / label / screenshot / workflow / clicklabel / system:
+            # the decider or final path handles these.
+            self._reset_fast_intent_state()
+            return False
+
+        if replayable:
+            self._reset_fast_intent_state()
+            return True
+        if not consequential:
+            self._reset_fast_intent_state()
+            return False
+        try:
+            clean = fastpath.clean_spoken(text)
+        except Exception:
+            clean = self._norm_voice_steer(text)
+        key = (clean, self._parsed_intent_key(parsed))
+        prev = getattr(self, "_fast_intent_state", None)
+        if prev is not None and prev[0] == key[0] and prev[1] == key[1]:
+            count = int(prev[2]) + 1
+            self._fast_intent_state = (key[0], key[1], count)
+            return count >= 2
+        self._fast_intent_state = (key[0], key[1], 1)
         return False
+
+    def _voice_fast_stop(self, text: str) -> bool:
+        """V3: spoken stop on a partial bypasses decider/coalescing and stops now."""
+        if getattr(self, "_shutdown_requested", False):
+            return False
+        if not self._task_active:
+            return False
+        if not self._is_voice_stop(text):
+            return False
+        self._reset_fast_intent_state()
+        self._clear_coalesced_steer()
+        self._note_voice_partial_handled(text)
+        self._log(f"voice stop partial: {self._utterance_tag(text)}")
+        try:
+            self.stop_task()
+        except Exception:
+            pass
+        return True
 
     async def _voice_intent(self, text: str) -> None:
         text = (text or "").strip()
         if not text or self._shutdown_requested:
             return
+        self._reset_fast_intent_state()
         self.bridge.transcript.emit("you", text)
         self._log(f"voice intent: {self._utterance_tag(text)}")
         if self._task_active:
             if self._is_voice_stop(text):
+                self._clear_coalesced_steer()
                 self._note_voice_partial_handled(text)
                 self._log(f"voice stop intent: {self._utterance_tag(text)}")
                 self.stop_task()
                 return
-            # Mid-run provisional utterance: steer immediately instead of
-            # waiting for the final transcript; _voice_final dedups it.
-            self._forward_voice_steer(text)
+            # Mid-run provisional utterance: coalesce briefly (newest wins)
+            # before steering the active brain; final flushes/dedups it.
+            self._schedule_coalesced_steer(text)
             return
         if self._is_voice_stop(text):
             # A bare stop with no task is not a new task; remember it so the
             # matching final does not start one either.
             self._note_voice_partial_handled(text)
             self._log(f"voice stop intent (no active task): {self._utterance_tag(text)}")
+            return
+        # Consequential local side effects (label click, system actions,
+        # workflows, numbers, screenshots) only act on the final transcript.
+        # Wait for _voice_final instead of starting from a partial.
+        try:
+            prelim = fastpath.parse_local(
+                text,
+                mode=getattr(self, "mode", "drive"),
+                voice=True,
+                platform=local_platform(),
+                last_scroll=getattr(self, "_last_scroll", None),
+                now=time.monotonic(),
+                numbers_active=self._numbers_active(),
+            )
+        except Exception:
+            prelim = None
+        prelim_kind = getattr(prelim, "kind", "") if prelim is not None else ""
+        if prelim_kind in _DEFERRED_PARTIAL_KINDS:
+            _debug(
+                f"voice {prelim_kind} intent waits for final transcript: "
+                f"{self._utterance_tag(text)}"
+            )
             return
         self._start_task(text, from_voice=True, from_partial=True)
         self._partial_started = (fastpath.clean_spoken(text), time.monotonic())
@@ -1547,15 +1958,76 @@ class AirDriveEngine:
         text = (text or "").strip()
         if not text or self._shutdown_requested:
             return
+        self._reset_fast_intent_state()
         self.bridge.transcript.emit("you", text)
         self._log(f"voice final: {self._utterance_tag(text)}")
         self._voice_ok = True
+
+        # S4: a partial-started Pi task ran speculatively until this final.
+        # A matching final unblocks directly; a differing final must land as an
+        # urgent steer BEFORE tools are unblocked so no in-flight provisional
+        # call can slip through ahead of the correction.
+        provisional = getattr(self, "_pi_provisional_text", None)
+        if self._task_active and provisional is not None:
+            host = getattr(self, "_active_pi_host", None)
+            same = self._fuzzy_same(text, provisional)
+            if host is not None and getattr(self, "_pi_speculative", False):
+                if same:
+                    self._unblock_speculative_host(host)
+                    self._pi_provisional_text = None
+                    _debug(f"voice final confirms provisional task: {self._utterance_tag(text)}")
+                    return
+                harness = self._active_brain
+                steered = False
+                steer_fn = getattr(harness, "steer_urgent", None)
+                if callable(steer_fn):
+                    try:
+                        result = steer_fn(text)
+                        if hasattr(result, "__await__"):
+                            result = await result
+                        steered = bool(result)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        steered = False
+                if steered:
+                    self._unblock_speculative_host(host)
+                    self._pi_provisional_text = None
+                    self._note_voice_partial_handled(text)
+                    _debug(
+                        f"voice final differed and was steered before unblocking: "
+                        f"{self._utterance_tag(text)}"
+                    )
+                    return
+                # The running harness could not accept the urgent steer while
+                # gated: keep the host speculative (no side effects), and let
+                # the final run as its own normal follow-up task.
+                self._pi_provisional_text = None
+                self._note_voice_partial_handled(text)
+                self._queue_pending_input(text)
+                _debug(
+                    f"voice final deferred to follow-up while host stays gated: "
+                    f"{self._utterance_tag(text)}"
+                )
+                return
+            self._pi_speculative = False
+            self._pi_provisional_text = None
+            if same:
+                _debug(f"voice final confirms provisional task: {self._utterance_tag(text)}")
+                return
+            _debug(f"voice final differs from provisional; steering: {self._utterance_tag(text)}")
+            self._forward_voice_steer(text)
+            return
+
+        # Flush any buffered partial steer first so final dedup sees it.
+        if self._task_active:
+            self._flush_coalesced_steer_now()
         last = getattr(self, "_last_voice_steer", None)
         if last is not None:
             self._last_voice_steer = None
             if (
                 time.monotonic() - last[1] <= 6.0
-                and self._norm_voice_steer(text) == last[0]
+                and self._fuzzy_same(text, last[0])
             ):
                 # Same utterance as the provisional partial we already
                 # forwarded (or a stop we already acted on).
@@ -1576,7 +2048,7 @@ class AirDriveEngine:
             if (
                 started is not None
                 and time.monotonic() - started[1] < 6.0
-                and fastpath.clean_spoken(text) == started[0]
+                and self._fuzzy_same(text, started[0])
             ):
                 # That partial already started (and likely finished) this exact
                 # utterance; never run the same fast command twice.
@@ -1649,6 +2121,98 @@ class AirDriveEngine:
                 self._confirm_fut = None
             self.bridge.confirm_closed.emit()
 
+    @classmethod
+    def _format_sequence_value(cls, value: Any) -> str:
+        """Render one sequence argument in full; dynamic refs stay explicit."""
+        if isinstance(value, dict):
+            if "$from_step" in value:
+                source = value.get("$from_step")
+                path = value.get("path", "")
+                return f"<result of step {source}: {path}>"
+            if not value:
+                return "{}"
+            body = ", ".join(
+                f"{key}: {cls._format_sequence_value(item)}"
+                for key, item in value.items()
+            )
+            return "{ " + body + " }"
+        if isinstance(value, (list, tuple)):
+            return "[" + ", ".join(cls._format_sequence_value(item) for item in value) + "]"
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, str):
+            if any(ord(ch) < 32 for ch in value):
+                return repr(value)
+            return value
+        return str(value)
+
+    @classmethod
+    def _format_sequence_plan(cls, plan: Any) -> str:
+        try:
+            steps = list(plan or [])
+        except Exception:
+            steps = []
+        lines: list[str] = []
+        for i, step in enumerate(steps, 1):
+            tool = "step"
+            args: dict[str, Any] = {}
+            if isinstance(step, dict):
+                tool = str(step.get("tool") or step.get("name") or "step").strip() or "step"
+                raw_args = step.get("args")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+            elif isinstance(step, (tuple, list)) and len(step) >= 2:
+                tool = str(step[0] or "step").strip() or "step"
+                if isinstance(step[1], dict):
+                    args = step[1]
+            elif hasattr(step, "verb"):
+                tool = humanize_cmd(step)
+            else:
+                lines.append(f"{i}. {step}")
+                continue
+            detail_parts = [
+                f"{key}={cls._format_sequence_value(value)}"
+                for key, value in args.items()
+            ]
+            detail = " ".join(detail_parts)
+            lines.append(f"{i}. {tool} {detail}".rstrip())
+        if not lines:
+            return "Confirm this action?"
+        return "Confirm sequence:\n" + "\n".join(lines)
+
+    async def _confirm_sequence(self, plan, cmd, reason) -> bool:
+        """F8: confirm a whole Pi desktop_sequence through one GUI prompt."""
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._confirm_fut = fut
+        reason_text = str(reason or "").strip()
+        if not reason_text and cmd is not None:
+            reason_text = str(getattr(cmd, "raw", None) or cmd)
+        text = self._format_sequence_plan(plan)
+        if reason_text:
+            text = f"{text}\nReason: {reason_text}"
+        self.bridge.confirm_request.emit(text, reason_text, CONFIRM_TIMEOUT_S)
+        try:
+            return bool(await asyncio.wait_for(fut, timeout=CONFIRM_TIMEOUT_S))
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return False
+        finally:
+            if self._confirm_fut is fut:
+                self._confirm_fut = None
+            self.bridge.confirm_closed.emit()
+
+    def _unblock_speculative_host(self, host) -> None:
+        if host is not None:
+            setter = getattr(host, "set_speculative", None)
+            if callable(setter):
+                try:
+                    setter(False)
+                except Exception:
+                    pass
+        self._pi_speculative = False
+
     def _answer_confirm(self, ok: bool) -> None:
         fut = self._confirm_fut
         if fut is not None and not fut.done():
@@ -1677,6 +2241,12 @@ class AirDriveEngine:
         self._task_active = True
         self._task_started = time.monotonic()
         self._last_voice_steer = None
+        self._clear_coalesced_steer()
+        self._reset_fast_intent_state()
+        self._active_pi_host = None
+        self._pi_speculative = False
+        self._pi_provisional_text = None
+        self._capturer_high_fps()
         self._voice_processing_on = False
         self._steps = []
         self._last_step = None
@@ -2110,20 +2680,36 @@ class AirDriveEngine:
             raise _LocalStopped()
 
     async def _run_command_list(
-        self, commands: list[Command], frame, executor: AirDriveExecutor, ks: KillSwitch
+        self,
+        commands: list[Command],
+        frame,
+        executor: AirDriveExecutor,
+        ks: KillSwitch,
+        *,
+        pre_confirmed: bool = False,
     ) -> None:
         if frame is None:
             raise _LocalFailure("No screen frame is available yet.")
         for cmd in commands:
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
-            await self._maybe_confirm_local(cmd)
+            if not pre_confirmed:
+                await self._maybe_confirm_local(cmd)
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
             self._local_acted = True
-            res = await executor.execute(cmd, frame)
+            try:
+                res = await executor.execute(cmd, frame)
+            except asyncio.CancelledError:
+                raise
+            except _LocalStopped:
+                raise
+            except Exception as exc:
+                # A command was already started: this is terminal, never a
+                # silent fall-through to the planner.
+                raise _LocalTerminalFailure(f"{type(exc).__name__}: {exc}") from None
             if res.error:
-                raise _LocalFailure(str(res.error))
+                raise _LocalTerminalFailure(str(res.error))
             if cmd.verb == "scroll":
                 try:
                     dx = int(cmd.args.get("dx", 0) or 0)
@@ -2135,10 +2721,10 @@ class AirDriveEngine:
             if ks.stopped:
                 raise _LocalStopped()
 
-    async def _handle_instant(self, parsed: fastpath.ParsedLocal, mode: str) -> bool:
+    async def _handle_instant(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
         intent = parsed.intent
         if intent is None:
-            return False
+            return LocalOutcome.MISS
         frame = await self._fresh_frame(1.0)
         if frame is None:
             raise _LocalFailure("No screen frame is available yet.")
@@ -2166,15 +2752,15 @@ class AirDriveEngine:
             summary = "Done"
         self._set_state("done", summary)
         self._remember_task(parsed.raw, summary)
-        return True
+        return LocalOutcome.HANDLED
 
-    async def _handle_point(self, parsed: fastpath.ParsedLocal, mode: str) -> bool:
+    async def _handle_point(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
         if self._numbers_active():
             self._clear_numbers()
         label = parsed.text
         frame = await self._fresh_frame(1.0)
         if frame is None:
-            return False
+            return LocalOutcome.MISS
         target = None
         res = await self._read_ocr(frame)
         if not res.empty:
@@ -2191,7 +2777,7 @@ class AirDriveEngine:
                 frame = refreshed
                 target = await self._read_uia(label, frame)
         if target is None:
-            return False  # still ambiguous/not found: let the planner handle it
+            return LocalOutcome.MISS  # ambiguous/not found: let the planner handle it
         highlight = parsed.action == "highlight"
         step_label = ("Highlight " if highlight else "Point to ") + short(label, 24)
         self._step_start(step_label)
@@ -2199,6 +2785,7 @@ class AirDriveEngine:
         ok = False
         try:
             cx, cy = target.center
+            self._local_acted = True
             try:
                 self.bridge.pointer.emit(float(cx), float(cy), frame.width, frame.height)
             except Exception:
@@ -2208,7 +2795,6 @@ class AirDriveEngine:
                     self.bridge.agent_action.emit("Point", float(cx), float(cy), frame.width, frame.height)
             except Exception:
                 pass
-            self._local_acted = True
             cmd = None
             if highlight:
                 line = (
@@ -2236,11 +2822,11 @@ class AirDriveEngine:
             self._set_state("done", summary)
             self._remember_task(parsed.raw, summary)
             ok = True
-            return True
+            return LocalOutcome.HANDLED
         finally:
             self._step_end(ok, time.monotonic() - t0)
 
-    async def _handle_label(self, parsed: fastpath.ParsedLocal, mode: str) -> bool:
+    async def _handle_label(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
         if self._numbers_active():
             self._clear_numbers()
         frame = await self._fresh_frame(1.0)
@@ -2261,11 +2847,11 @@ class AirDriveEngine:
             self._set_state("done", summary)
             self._remember_task(parsed.raw, summary)
             ok = True
-            return True
+            return LocalOutcome.HANDLED
         finally:
             self._step_end(ok, time.monotonic() - t0)
 
-    async def _handle_screenshot(self, mode: str) -> bool:
+    async def _handle_screenshot(self, mode: str) -> LocalOutcome:
         if self._numbers_active():
             self._clear_numbers()
         frame = await self._fresh_frame(1.0)
@@ -2288,16 +2874,16 @@ class AirDriveEngine:
         summary = "Screenshot copied to clipboard" if mode != "dry-run" else "Screenshot recorded"
         self._set_state("done", summary)
         self._remember_task("screenshot", summary)
-        return True
+        return LocalOutcome.HANDLED
 
-    async def _handle_numbers(self, parsed: fastpath.ParsedLocal, mode: str) -> bool:
+    async def _handle_numbers(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
         action = parsed.action
         if action == "hide":
             self._clear_numbers()
             self._step_start("Hide numbers")
             self._step_end(True, 0.0)
             self._set_state("done", "Numbers hidden")
-            return True
+            return LocalOutcome.HANDLED
         if action == "show":
             self._clear_numbers()
             frame = await self._fresh_frame(1.0)
@@ -2314,7 +2900,6 @@ class AirDriveEngine:
                 layout = ocr.layout_numbers(items, frame.width, frame.height)
                 if not layout:
                     raise _LocalFailure("No readable controls were found on screen.")
-                self._local_acted = True
                 self._numbers_targets = layout
                 self._numbers_expires = time.monotonic() + 20.0
                 self.bridge.numbers.emit({
@@ -2335,18 +2920,28 @@ class AirDriveEngine:
                 pass
             self._set_state("done", "Numbers shown")
             self._remember_task(parsed.raw, "Showed numbers")
-            return True
+            return LocalOutcome.HANDLED
 
-        # click N
+        # click N / bare click while numbers are active
+        n = int(parsed.number or 0)
         if mode == "guide":
             self._clear_numbers()
             raise _LocalFailure("Guide mode never clicks. Switch to Drive to act.")
         if not self._numbers_active():
             self._clear_numbers()
             raise _LocalFailure('No numbers are showing. Say "show numbers" first.')
+        if n <= 0:
+            # Bare "click" with numbers showing: never guess a target or fail
+            # terminally; keep the overlay and tell the user how to choose.
+            msg = 'Say or type “click 1” to choose a numbered control, or “hide numbers”.'
+            try:
+                self.bridge.say_text.emit(msg)
+            except Exception:
+                pass
+            self._set_state("idle", "Choose a number")
+            self._remember_task(getattr(parsed, "raw", "click"), "Numbers hint")
+            return LocalOutcome.HANDLED
         targets = list(self._numbers_targets)
-        n = int(parsed.number or 0)
-        self._local_acted = True
         self._clear_numbers()
         target = next((t for t in targets if t.number == n), None)
         if target is None:
@@ -2375,7 +2970,274 @@ class AirDriveEngine:
         summary = f"Clicked {short(hit.text, 22)}"
         self._set_state("done", summary)
         self._remember_task(parsed.raw, summary)
-        return True
+        return LocalOutcome.HANDLED
+
+    async def _read_uia_unique(self, label: str, frame) -> uia.UiaTarget | None:
+        """Return an accessible control only when exactly one candidate matches."""
+        if frame is None:
+            return None
+        disp = getattr(self, "display", None)
+        if disp is None:
+            return None
+        try:
+            svc = await self._ensure_uia_service_async()
+        except Exception:
+            return None
+        display = (
+            float(disp.x),
+            float(disp.y),
+            float(disp.width_pt),
+            float(disp.height_pt),
+        )
+        frame_w, frame_h = int(frame.width), int(frame.height)
+        candidates = getattr(svc, "candidates", None)
+        if callable(candidates):
+            try:
+                out = candidates(
+                    label, display=display, frame_w=frame_w, frame_h=frame_h
+                )
+                if hasattr(out, "__await__"):
+                    out = await out
+            except Exception:
+                return None
+            if not out:
+                return None
+            unique: dict[tuple, Any] = {}
+            for target in list(out):
+                key = (
+                    int(round(float(getattr(target, "x", 0) or 0))),
+                    int(round(float(getattr(target, "y", 0) or 0))),
+                    int(round(float(getattr(target, "w", 0) or 0))),
+                    int(round(float(getattr(target, "h", 0) or 0))),
+                    str(getattr(target, "text", "") or ""),
+                    str(getattr(target, "automation_id", "") or ""),
+                )
+                unique.setdefault(key, target)
+            if len(unique) == 1:
+                return next(iter(unique.values()))
+            return None
+        find = getattr(svc, "find", None)
+        if callable(find):
+            try:
+                out = find(
+                    label, display=display, frame_w=frame_w, frame_h=frame_h
+                )
+                if hasattr(out, "__await__"):
+                    out = await out
+                return out
+            except Exception:
+                return None
+        return None
+
+    async def _locate_click_target(self, label: str, frame):
+        """Unique OCR -> native OCR fallback -> unique UIA; never guess."""
+        if frame is None:
+            return None, None
+        res = await self._read_ocr(frame)
+        if not res.empty:
+            hit = ocr.find_label(res, label)
+            if hit is not None:
+                return hit, frame
+        native = await self._read_ocr_native(frame)
+        if not native.empty:
+            hit = ocr.find_label(native, label)
+            if hit is not None:
+                return hit, frame
+        refreshed = await self._fresh_frame(0.5)
+        if refreshed is not None:
+            frame = refreshed
+        hit = await self._read_uia_unique(label, frame)
+        if hit is not None:
+            return hit, frame
+        return None, frame
+
+    @staticmethod
+    def _clicklabel_command(action: str, cx: float, cy: float, frame):
+        x, y = int(round(cx)), int(round(cy))
+        if action == "double":
+            line = f"double {x} {y}"
+        elif action == "right":
+            line = f"click {x} {y} right"
+        else:
+            line = f"click {x} {y}"
+        cmd = parse_line(line, width=int(frame.width), height=int(frame.height))
+        return cmd if isinstance(cmd, Command) else None
+
+    def _local_safety_gate(self, *, live: bool):
+        cfg = getattr(self, "cfg", None)
+        confirm_mode = getattr(self, "confirm_mode", "yolo")
+        confirmations = (
+            True
+            if confirm_mode == "risky"
+            else (bool(getattr(cfg, "confirmations", False)) and not live)
+        )
+        return SafetyGate(
+            getattr(self, "decider", None),
+            threshold=float(getattr(cfg, "risk_threshold", 0.6) or 0.6),
+            timeout_s=float(getattr(cfg, "risk_timeout_s", 2.5) or 2.5),
+            mode=str(getattr(cfg, "risk_check", "mutating") or "mutating"),
+            confirm=self._gui_confirm,
+            live=live,
+            confirmations=confirmations,
+            fast_path=bool(getattr(cfg, "risk_fast_path", True)),
+            platform=local_platform(),
+        )
+
+    async def _gate_local_click(self, cmd: Command, frame, *, label: str, live: bool) -> None:
+        try:
+            gate = self._local_safety_gate(live=live)
+            try:
+                app = open_targets.foreground_app_name()
+            except Exception:
+                app = None
+            assessed = await gate.assess(cmd, frame, under=label, app=app)
+            if (
+                live
+                and getattr(self, "confirm_mode", "yolo") == "risky"
+                and getattr(assessed, "action", "") == "allow"
+            ):
+                # "Ask when risky" reviews every local mutating command.
+                from airdrive.core.safety.gate import Verdict
+
+                if not await self._gui_confirm(
+                    cmd, Verdict("confirm", f"local {cmd.verb} command")
+                ):
+                    raise _LocalStopped()
+            verdict = await gate.finalize(cmd, assessed)
+            if getattr(verdict, "action", "") != "deny":
+                return
+            reason = str(getattr(verdict, "reason", "") or "not allowed")
+            if "not confirmed" in reason.lower():
+                raise _LocalStopped()
+            raise _LocalTerminalFailure(f"Blocked by safety: {reason}")
+        except (_LocalStopped, _LocalTerminalFailure, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            raise _LocalTerminalFailure(
+                f"Safety check failed: {type(exc).__name__}: {exc}"
+            ) from None
+
+    async def _handle_clicklabel(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
+        """S8: click the uniquely matched OCR/accessibility control by label."""
+        if mode == "guide" or getattr(self, "mode", "drive") == "guide":
+            return LocalOutcome.MISS
+        label = str(getattr(parsed, "text", "") or "").strip()
+        action = str(getattr(parsed, "action", "click") or "click").strip().lower()
+        if not label or action not in ("click", "double", "right"):
+            return LocalOutcome.MISS
+        if self._numbers_active():
+            self._clear_numbers()
+        frame = await self._fresh_frame(1.0)
+        if frame is None:
+            return LocalOutcome.MISS
+        target, found_frame = await self._locate_click_target(label, frame)
+        if target is None or found_frame is None:
+            return LocalOutcome.MISS  # not found/ambiguous: planner, never guess
+        action_label = {
+            "click": "Click",
+            "double": "Double-click",
+            "right": "Right-click",
+        }[action]
+        summary_verb = {
+            "click": "Clicked",
+            "double": "Double-clicked",
+            "right": "Right-clicked",
+        }[action]
+        self._step_start(f"{action_label} {short(label, 24)}")
+        t0 = time.monotonic()
+        ok = False
+        try:
+            cx, cy = target.center
+            cmd = self._clicklabel_command(action, cx, cy, found_frame)
+            if cmd is None:
+                raise _LocalFailure("Could not click that control.")
+            await self._gate_local_click(
+                cmd, found_frame, label=label, live=(mode == "drive")
+            )
+            # Gate/confirmation can take seconds: click on a fresh frame after
+            # re-grounding the same unique target; never use stale coordinates.
+            fresh = await self._fresh_frame(1.0)
+            if fresh is None:
+                raise _LocalTerminalFailure("No screen frame is available yet.")
+            fresh_target, _ = await self._locate_click_target(label, fresh)
+            if fresh_target is None:
+                return LocalOutcome.MISS
+            fcx, fcy = fresh_target.center
+            fresh_cmd = self._clicklabel_command(action, fcx, fcy, fresh)
+            if fresh_cmd is None:
+                raise _LocalFailure("Could not click that control.")
+            executor, ks = self._make_local_executor(live=(mode == "drive"))
+            try:
+                await self._run_command_list(
+                    [fresh_cmd], fresh, executor, ks, pre_confirmed=True
+                )
+            finally:
+                try:
+                    executor.release_all()
+                except Exception:
+                    pass
+            summary = f"{summary_verb} {short(label, 22)}"
+            self._set_state("done", summary)
+            self._remember_task(getattr(parsed, "raw", label), summary)
+            ok = True
+            return LocalOutcome.HANDLED
+        finally:
+            self._step_end(ok, time.monotonic() - t0)
+
+    def _system_perform(self, action: str, target: str) -> Any:
+        mod = system_actions
+        if mod is None:
+            try:
+                from airdrive import system_actions as mod
+            except Exception as exc:
+                raise RuntimeError(f"system actions unavailable: {exc}") from None
+            globals()["system_actions"] = mod
+        fn = getattr(mod, "perform", None)
+        if not callable(fn):
+            raise RuntimeError("system actions unavailable")
+        return fn(action, target)
+
+    async def _handle_system(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
+        """F4: execute/preview an allow-listed system action."""
+        if mode == "guide" or getattr(self, "mode", "drive") == "guide":
+            return LocalOutcome.MISS
+        action = str(getattr(parsed, "action", "") or "").strip().lower()
+        target = str(getattr(parsed, "text", "") or "").strip()
+        if not action:
+            raise _LocalFailure("Unknown system command.")
+        label = _SYSTEM_LABELS.get(action, action.replace("_", " ").capitalize())
+        if self._numbers_active():
+            self._clear_numbers()
+        self._step_start(label)
+        t0 = time.monotonic()
+        ok = False
+        try:
+            if mode == "dry-run":
+                summary = f"Dry-run: would {label.lower()}"
+                if target:
+                    summary += f" ({short(target, 24)})"
+                ok = True
+            else:
+                try:
+                    msg = self._system_perform(action, target)
+                    if hasattr(msg, "__await__"):
+                        msg = await msg
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    detail = str(exc) or type(exc).__name__
+                    raise _LocalTerminalFailure(detail) from None
+                summary = str(msg or "").strip() or f"{label} done"
+                ok = True
+            try:
+                self.bridge.say_text.emit(summary)
+            except Exception:
+                pass
+            self._set_state("done", summary)
+            self._remember_task(getattr(parsed, "raw", action), summary)
+            return LocalOutcome.HANDLED
+        finally:
+            self._step_end(ok, time.monotonic() - t0)
 
     async def _find_label_current(self, label: str, *, timeout: float = 0.0):
         """Wait up to `timeout` for exactly one OCR match; returns (hit, frame)."""
@@ -2502,12 +3364,15 @@ class AirDriveEngine:
 
     async def _handle_workflow(
         self, parsed: fastpath.ParsedLocal, *, from_voice: bool, mode: str
-    ) -> bool:
+    ) -> LocalOutcome:
         if self._numbers_active():
             self._clear_numbers()
-        req = parsed.workflow_req
-        if req is None:
-            return False
+        req = getattr(parsed, "workflow_req", None)
+        if req is None or getattr(req, "op", "") == "error" or getattr(req, "error", ""):
+            # Workflow prefixes are reserved: malformed requests must never
+            # leak through to the planner.
+            detail = getattr(req, "error", "") or "Check the workflow name and arguments."
+            raise _LocalTerminalFailure(str(detail))
         if mode == "guide" and req.op == "run":
             raise _LocalFailure("Guide mode never acts. Switch to Drive to run workflows.")
         if req.op in ("list", "save", "delete"):
@@ -2529,7 +3394,7 @@ class AirDriveEngine:
                 pass
             self._set_state("done", msg)
             self._remember_task(parsed.raw, msg)
-            return True
+            return LocalOutcome.HANDLED
 
         try:
             outcome = workflows.execute_request(req, self._workflows_path, voice=from_voice)
@@ -2550,19 +3415,18 @@ class AirDriveEngine:
             pass
         self._set_state("done", "Workflow complete")
         self._remember_task(parsed.raw, msg)
-        return True
+        return LocalOutcome.HANDLED
 
-    async def _try_local_task(self, task_text: str, *, from_voice: bool) -> bool:
+    async def _try_local_task(self, task_text: str, *, from_voice: bool) -> LocalOutcome:
         """Run a zero-AI local command/workflow if the text matches exactly.
 
-        Returns True when handled (success, or a local error after an action
-        already started); False falls through to the normal planner unchanged,
-        including when the local path failed before performing any action.
+        Returns a structured LocalOutcome: HANDLED (success or terminal local
+        stop), MISS (not-found/ambiguous/guide-defer -> planner), or FAILED
+        (terminal local error; never forwarded to the planner).
         """
         if not self._bootstrap_ok:
             self._local_fail("AirDrive engine is not ready. Check the log and restart.")
-            return True
-        self._local_acted = False
+            return LocalOutcome.FAILED
         mode = self.mode
         parsed = fastpath.parse_local(
             task_text,
@@ -2576,55 +3440,76 @@ class AirDriveEngine:
         if parsed is None:
             if self._numbers_active():
                 self._clear_numbers()
-            return False
+            return LocalOutcome.MISS
         try:
-            if parsed.kind == "numbers":
-                return await self._handle_numbers(parsed, mode)
-            if parsed.kind == "point":
-                return await self._handle_point(parsed, mode)
-            if parsed.kind == "label":
-                return await self._handle_label(parsed, mode)
-            if parsed.kind == "screenshot":
+            self._local_acted = False
+            kind = getattr(parsed, "kind", "")
+            if kind == "numbers":
+                return coerce_local_outcome(await self._handle_numbers(parsed, mode))
+            if kind == "point":
+                return coerce_local_outcome(await self._handle_point(parsed, mode))
+            if kind == "label":
+                return coerce_local_outcome(await self._handle_label(parsed, mode))
+            if kind == "screenshot":
                 if mode == "guide":
-                    return False  # Guide never copies the screen; let the planner teach instead
-                return await self._handle_screenshot(mode)
-            if parsed.kind == "workflow":
-                return await self._handle_workflow(parsed, from_voice=from_voice, mode=mode)
-            if parsed.kind == "instant":
+                    return LocalOutcome.MISS  # Guide never copies the screen
+                return coerce_local_outcome(await self._handle_screenshot(mode))
+            if kind == "clicklabel":
                 if mode == "guide":
-                    return False  # Guide answers/teaches with the planner
-                intent = parsed.intent
-                if intent is not None and intent.kind == "open":
+                    return LocalOutcome.MISS  # Guide teaches; never clicks
+                return coerce_local_outcome(await self._handle_clicklabel(parsed, mode))
+            if kind == "system":
+                if mode == "guide":
+                    return LocalOutcome.MISS
+                return coerce_local_outcome(await self._handle_system(parsed, mode))
+            if kind == "workflow":
+                return coerce_local_outcome(
+                    await self._handle_workflow(parsed, from_voice=from_voice, mode=mode)
+                )
+            if kind == "instant":
+                if mode == "guide":
+                    return LocalOutcome.MISS  # Guide answers/teaches with the planner
+                intent = getattr(parsed, "intent", None)
+                if intent is not None and getattr(intent, "kind", "") == "open":
                     try:
                         open_targets.resolve_target(intent.text)
                     except open_targets.OpenTargetNotFound:
                         # Unlisted app: let the planner open it through the
                         # Start menu/launcher instead of failing locally.
-                        return False
+                        return LocalOutcome.MISS
                 if self._numbers_active():
                     self._clear_numbers()
-                return await self._handle_instant(parsed, mode)
-            return False
+                return coerce_local_outcome(await self._handle_instant(parsed, mode))
+            return LocalOutcome.MISS
         except _LocalStopped:
             if not self._shutdown_requested:
                 self._set_state("idle", "Stopped")
-            return True
+            return LocalOutcome.HANDLED
+        except _LocalTerminalFailure as exc:
+            if not self._shutdown_requested:
+                self._local_fail(str(exc))
+            return LocalOutcome.FAILED
         except _LocalFailure as exc:
-            if not self._local_acted and not self._shutdown_requested:
+            if self._local_acted and not self._shutdown_requested:
+                _debug(f"local fastpath failed after acting ({exc}); stopping")
+                self._local_fail(str(exc))
+                return LocalOutcome.FAILED
+            if not self._shutdown_requested:
                 _debug(f"local fastpath failed before acting ({exc}); handing to planner")
                 self._log(f"local fastpath missed ({exc}); using planner")
-                return False
-            self._local_fail(str(exc))
-            return True
+                return LocalOutcome.MISS
+            return LocalOutcome.MISS
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _debug("local task error:\n" + traceback.format_exc())
-            if not self._local_acted and not self._shutdown_requested:
+            if self._local_acted and not self._shutdown_requested:
+                self._local_fail(f"{type(exc).__name__}: {exc}")
+                return LocalOutcome.FAILED
+            if not self._shutdown_requested:
                 self._log(f"local fastpath error before acting ({type(exc).__name__}: {exc}); using planner")
-                return False
-            self._local_fail(f"{type(exc).__name__}: {exc}")
-            return True
+                return LocalOutcome.MISS
+            return LocalOutcome.MISS
 
     async def _ensure_pi_service(self) -> PiService | None:
         """Start (or restart) the persistent Pi sidecar, or return None to fall back."""
@@ -2663,6 +3548,19 @@ class AirDriveEngine:
         except Exception as exc:
             _debug(f"pi warm failed: {exc}")
 
+    async def _restart_pi_service(self) -> PiService | None:
+        """Close the current Pi sidecar and start a fresh one for a retry."""
+        old = getattr(self, "_pi_service", None)
+        self._pi_service = None
+        if old is not None:
+            close = getattr(old, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    pass
+        return await self._ensure_pi_service()
+
     async def _task_body_pi(
         self, task_text: str, *, from_voice: bool, from_partial: bool
     ) -> bool:
@@ -2686,6 +3584,7 @@ class AirDriveEngine:
         monitor = None
         executor = None
         harness = None
+        host = None
         late_to_run: list[str] = []
         try:
             # A final transcript that landed while the previous setup ran is
@@ -2723,26 +3622,6 @@ class AirDriveEngine:
                 fast_path=self.cfg.risk_fast_path,
                 platform=local_platform(),
             )
-            host = PiToolHost(
-                self,
-                executor=executor,
-                killswitch=killswitch,
-                gate=gate,
-                mode=mode,
-                task_text=task_text,
-            )
-            harness = PiHarness(
-                service,
-                engine=self,
-                host=host,
-                model=self.planner_model,
-                effort=self.reasoning_effort,
-                mode=mode,
-                custom_instructions=self.custom_instructions,
-                max_seconds=float(getattr(self.cfg, "max_seconds", 120.0)),
-                killswitch=killswitch,
-                from_voice=from_voice,
-            )
 
             loop = asyncio.get_running_loop()
             executor.user_event_count = lambda: monitor.user_events if monitor is not None else 0
@@ -2770,10 +3649,20 @@ class AirDriveEngine:
                     raise _MonitorFailure(f"Input monitor: {problem}")
                 executor.monitor = monitor
 
-            self._active_brain = harness
             self._active_killswitch = killswitch
             self._active_monitor = monitor
             self._active_executor = executor
+            self._active_brain = None
+
+            # Track a partial-started task that has not received its final
+            # yet. If the final arrived before run (consumed above), the task
+            # is not speculative at all.
+            if from_partial:
+                self._pi_provisional_text = task_text
+            else:
+                self._pi_provisional_text = None
+            self._pi_speculative = False
+            self._active_pi_host = None
 
             # Anything the user said during setup that is not part of the
             # partial upgrade is extra context for this same request.
@@ -2785,7 +3674,10 @@ class AirDriveEngine:
                         + "\nAdditional instruction from the user (follow it too; newest wins on conflict): "
                         + late
                     )
-                    host.task_text = task_text
+                    # If a final for the partial arrived before run, never
+                    # enter speculative mode.
+                    if from_partial and self._fuzzy_same(late, self._pi_provisional_text or ""):
+                        self._pi_provisional_text = None
 
             _debug(
                 f"task start (pi, mode={mode}, model={self.planner_model}): "
@@ -2793,8 +3685,89 @@ class AirDriveEngine:
             )
             self.bridge.transcript.emit("task", task_text)
 
-            result = await harness.run(task_text)
-            late_to_run = harness.take_late_utterances()
+            current_service = service
+            result = None
+            attempt = 0
+            while True:
+                host = PiToolHost(
+                    self,
+                    executor=executor,
+                    killswitch=killswitch,
+                    gate=gate,
+                    mode=mode,
+                    task_text=task_text,
+                )
+                harness = PiHarness(
+                    current_service,
+                    engine=self,
+                    host=host,
+                    model=self.planner_model,
+                    effort=self.reasoning_effort,
+                    mode=mode,
+                    custom_instructions=self.custom_instructions,
+                    max_seconds=float(getattr(self.cfg, "max_seconds", 120.0)),
+                    killswitch=killswitch,
+                    from_voice=from_voice,
+                )
+                self._active_brain = harness
+                self._active_pi_host = host
+                # S4: start speculative only from a partial before final.
+                if self._pi_provisional_text is not None:
+                    setter = getattr(host, "set_speculative", None)
+                    if callable(setter):
+                        try:
+                            setter(True)
+                            self._pi_speculative = True
+                        except Exception:
+                            self._pi_speculative = False
+                else:
+                    self._pi_speculative = False
+                if attempt > 0:
+                    # Pending instructions/steers that arrived during the
+                    # clean restart belong to this retried attempt.
+                    retry_pending = self._take_pending_inputs()
+                    for pending_text in retry_pending:
+                        late = pending_text.strip()
+                        if late and late != task_text.strip():
+                            task_text = (
+                                task_text
+                                + "\nAdditional instruction from the user (follow it too; newest wins on conflict): "
+                                + late
+                            )
+                            host.task_text = task_text
+                    _debug(
+                        f"task retry (pi, mode={mode}, model={self.planner_model}): "
+                        f"{self._utterance_tag(task_text)}"
+                    )
+                result = await harness.run(task_text)
+                late_to_run.extend(harness.take_late_utterances())
+                mutated = bool(getattr(host, "mutated", False))
+                can_retry = (
+                    attempt == 0
+                    and getattr(result, "status", "") == "error"
+                    and not mutated
+                    and not getattr(harness, "_stopped", False)
+                    and not killswitch.stopped
+                    and not self._shutdown_requested
+                )
+                if not can_retry:
+                    break
+                _debug("pi error before any mutation; restarting sidecar for one retry")
+                if self._pi_speculative:
+                    setter = getattr(host, "set_speculative", None)
+                    if callable(setter):
+                        try:
+                            setter(False)
+                        except Exception:
+                            pass
+                self._pi_speculative = False
+                self._active_pi_host = None
+                self._active_brain = None
+                attempt = 1
+                new_service = await self._restart_pi_service()
+                if new_service is None:
+                    break
+                current_service = new_service
 
             status = result.status
             summary = result.summary or ""
@@ -2840,6 +3813,21 @@ class AirDriveEngine:
                     late_to_run.extend(harness.take_late_utterances())
             except Exception:
                 pass
+            if host is not None and getattr(self, "_pi_speculative", False):
+                setter = getattr(host, "set_speculative", None)
+                if callable(setter):
+                    try:
+                        setter(False)
+                    except Exception:
+                        pass
+            if getattr(self, "_pi_provisional_text", None) is not None:
+                # A speculative run ended gated before its authoritative final
+                # arrived. Do not let _partial_started dedup drop that final:
+                # it must start a normal, non-speculative task.
+                self._partial_started = None
+            self._active_pi_host = None
+            self._pi_speculative = False
+            self._pi_provisional_text = None
             self._active_brain = None
             self._active_killswitch = None
             self._active_executor = None
@@ -2856,7 +3844,9 @@ class AirDriveEngine:
                 pass
             remaining = self._take_pending_inputs()
             self._task_active = False
+            self._clear_coalesced_steer()
             self._last_step = None
+            self._capturer_idle_fps()
             pending_stt = self._pending_stt_model
             self._pending_stt_model = None
             if pending_stt and pending_stt != self.stt_model and not self._shutdown_requested:
@@ -2889,7 +3879,9 @@ class AirDriveEngine:
             self.bridge.task_changed.emit(task_text)
 
         try:
-            handled_local = await self._try_local_task(task_text, from_voice=from_voice)
+            local_outcome = coerce_local_outcome(
+                await self._try_local_task(task_text, from_voice=from_voice)
+            )
         except BaseException:
             # Local handlers own their executor/monitor lifecycle, but the
             # task flag belongs to _task_body: always release it on failure or
@@ -2900,15 +3892,19 @@ class AirDriveEngine:
             self._active_executor = None
             self._active_killswitch = None
             self._last_step = None
+            self._clear_coalesced_steer()
+            self._capturer_idle_fps()
             self._schedule_followups(remaining, task_text)
             raise
-        if handled_local:
+        if local_outcome in (LocalOutcome.HANDLED, LocalOutcome.FAILED):
             remaining = self._take_pending_inputs()
             self._active_brain = None
             self._active_executor = None
             self._active_killswitch = None
             self._task_active = False
+            self._clear_coalesced_steer()
             self._last_step = None
+            self._capturer_idle_fps()
             self._voice_processing_on = False
             pending_stt = self._pending_stt_model
             self._pending_stt_model = None
@@ -3205,7 +4201,12 @@ class AirDriveEngine:
                 pass
             remaining = self._take_pending_inputs()
             self._task_active = False
+            self._clear_coalesced_steer()
+            self._active_pi_host = None
+            self._pi_speculative = False
+            self._pi_provisional_text = None
             self._last_step = None
+            self._capturer_idle_fps()
             pending_stt = self._pending_stt_model
             self._pending_stt_model = None
             if pending_stt and pending_stt != self.stt_model and not self._shutdown_requested:
@@ -3236,6 +4237,17 @@ class AirDriveEngine:
 
     async def _stop_task_async(self, force_after: float = 5.0) -> None:
         self._clear_numbers()
+        self._reset_fast_intent_state()
+        self._clear_coalesced_steer()
+        host = getattr(self, "_active_pi_host", None)
+        if host is not None and getattr(self, "_pi_speculative", False):
+            setter = getattr(host, "set_speculative", None)
+            if callable(setter):
+                try:
+                    setter(False)
+                except Exception:
+                    pass
+        self._pi_speculative = False
         brain = self._active_brain
         ks = self._active_killswitch
         fut = self._confirm_fut

@@ -26,6 +26,8 @@ from airdrive.core.audio.voice import VoicePipeline
 __all__ = ["VoiceController", "mic_level_from_db"]
 
 _LEVEL_EVERY_S = 0.05  # ~20 updates/s for the capsule waveform
+_PTT_PREROLL_S = 0.300  # RAM ring kept while push-to-talk is up
+_PTT_TAIL_S = 0.150  # post-release audio kept before the flush sentinel
 
 
 def mic_level_from_db(db: float) -> float:
@@ -72,6 +74,7 @@ class VoiceController:
         wav_path=None,
         stt=None,
         fast_intent=None,
+        fast_stop=None,
     ):
         self.cfg = cfg
         self.decider = decider
@@ -87,6 +90,18 @@ class VoiceController:
         self.wav_path = wav_path
         self._stt = stt
         self.fast_intent = fast_intent
+        self.fast_stop = fast_stop
+        # Push-to-talk pre-roll ring and release tail (see set_ptt_held).
+        self._ptt_tracking = False
+        self._ptt_held = False
+        self._ptt_allow_preroll = True
+        self._ptt_just_held = False
+        self._ptt_tail_active = False
+        self._ptt_tail_elapsed = 0.0
+        self._ptt_tail_epoch = 0
+        self._ptt_release_flush_pending = False
+        self._preroll_pcm = bytearray()
+        self._preroll_rate = 0
         self._mic_resolved = False
         self._mic_index: int | None = None
         self.stop_event = asyncio.Event()
@@ -154,6 +169,69 @@ class VoiceController:
                     self._drop_before_epoch = self._pending_drop_epoch
                 self._pending_drop_epoch = None
 
+    def _preroll_clear_locked(self) -> None:
+        self._preroll_pcm.clear()
+        self._preroll_rate = 0
+
+    def _preroll_add_locked(self, pcm: bytes, rate: int) -> None:
+        if not pcm or rate <= 0:
+            return
+        if int(rate) != self._preroll_rate:
+            self._preroll_pcm.clear()
+            self._preroll_rate = int(rate)
+        self._preroll_pcm.extend(pcm)
+        limit = max(2, int(self._preroll_rate * _PTT_PREROLL_S) * 2)
+        excess = len(self._preroll_pcm) - limit
+        if excess > 0:
+            # Drop whole samples from the oldest end of the ring.
+            del self._preroll_pcm[: (excess + 1) & ~1]
+
+    def set_ptt_held(self, held: bool, *, allow_preroll: bool = True) -> None:
+        """Track push-to-talk key state for the ~300 ms pre-roll and ~150 ms tail.
+
+        While PTT is up and `allow_preroll` is true (not user-muted or typing),
+        the capture pump keeps the last 300 ms of PCM in RAM and prepends it
+        when a hold starts, so the first syllable is not clipped. On release
+        ~150 ms of audio is kept before the flush sentinel finalizes the hold.
+        Controllers that never call this keep the Wave 0 behavior unchanged.
+        """
+        held = bool(held)
+        allow = bool(allow_preroll)
+        with self._state_lock:
+            was = self._ptt_held
+            self._ptt_tracking = True
+            self._ptt_held = held
+            self._ptt_allow_preroll = allow
+            if held and not was:
+                # A quick re-press while a release tail is pending must still
+                # finalize the previous hold (flush sentinel before the new hold).
+                self._ptt_release_flush_pending = bool(self._ptt_tail_active)
+                self._ptt_tail_active = False
+                self._ptt_tail_elapsed = 0.0
+                if allow:
+                    self._ptt_just_held = True
+                else:
+                    self._ptt_just_held = False
+                    self._preroll_clear_locked()
+            elif not held and was:
+                self._ptt_just_held = False
+                if allow:
+                    self._ptt_tail_active = True
+                    self._ptt_tail_elapsed = 0.0
+                    self._ptt_tail_epoch = self._mute_epoch
+                    self._ptt_release_flush_pending = True
+                else:
+                    self._ptt_tail_active = False
+                    self._ptt_tail_elapsed = 0.0
+                    self._ptt_release_flush_pending = False
+                self._preroll_clear_locked()
+            elif not allow:
+                self._ptt_just_held = False
+                self._ptt_tail_active = False
+                self._ptt_tail_elapsed = 0.0
+                self._ptt_release_flush_pending = False
+                self._preroll_clear_locked()
+
     def flush_now(self) -> None:
         """Finalize the current utterance now (push-to-talk release).
 
@@ -168,6 +246,11 @@ class VoiceController:
 
     def set_stop(self) -> None:
         self._stop_flag.set()
+        with self._state_lock:
+            self._preroll_clear_locked()
+            self._ptt_tail_active = False
+            self._ptt_just_held = False
+            self._ptt_release_flush_pending = False
         loop = self._loop
         if loop is not None and not loop.is_closed():
             try:
@@ -220,6 +303,56 @@ class VoiceController:
                 async for pcm, rate in inner:
                     if self._stopping():
                         break
+                    pre = b""
+                    pre_rate = rate
+                    tail_chunk = False
+                    tail_epoch = 0
+                    flush_after_tail = False
+                    flush_before_pre = False
+                    with self._state_lock:
+                        tracking = self._ptt_tracking
+                        held = self._ptt_held
+                        allow = self._ptt_allow_preroll
+                        if self._ptt_just_held:
+                            self._ptt_just_held = False
+                            if self._ptt_release_flush_pending:
+                                self._ptt_release_flush_pending = False
+                                self._flush.clear()
+                                flush_before_pre = True
+                            pre = bytes(self._preroll_pcm)
+                            pre_rate = self._preroll_rate or rate
+                            self._preroll_clear_locked()
+                        elif self._ptt_tail_active and not held:
+                            tail_chunk = True
+                            tail_epoch = self._ptt_tail_epoch
+                            secs = (len(pcm) / 2.0 / rate) if rate > 0 else 0.0
+                            self._ptt_tail_elapsed += secs
+                            if self._ptt_tail_elapsed >= _PTT_TAIL_S:
+                                self._ptt_tail_active = False
+                                self._ptt_tail_elapsed = 0.0
+                                self._ptt_release_flush_pending = False
+                                self._flush.clear()
+                                flush_after_tail = True
+                        if (
+                            tracking
+                            and not held
+                            and allow
+                            and not tail_chunk
+                            and not self._ptt_tail_active
+                        ):
+                            self._preroll_add_locked(pcm, rate)
+                    if flush_before_pre:
+                        q.put_nowait(("flush", rate))
+                    if pre:
+                        with self._state_lock:
+                            ring_epoch = self._mute_epoch
+                        q.put_nowait(("pcm", pre, pre_rate, ring_epoch))
+                    if tail_chunk:
+                        if pcm:
+                            q.put_nowait(("pcm", pcm, rate, tail_epoch))
+                        if flush_after_tail:
+                            q.put_nowait(("flush", rate))
+                        continue
                     if self._flush.is_set():
                         self._flush.clear()
                         q.put_nowait(("flush", rate))
@@ -309,6 +442,7 @@ class VoiceController:
             on_processing=self.on_processing,
             late_partials=self.late_partials,
             fast_intent=self.fast_intent,
+            fast_stop=self.fast_stop,
             discard_epoch=self._effective_drop_epoch,
         )
 
@@ -366,6 +500,11 @@ class VoiceController:
                 except asyncio.CancelledError:
                     raise
         finally:
+            with self._state_lock:
+                self._preroll_clear_locked()
+                self._ptt_tail_active = False
+                self._ptt_just_held = False
+                self._ptt_release_flush_pending = False
             aclose = getattr(stt, "aclose", None)
             if aclose is not None:
                 try:

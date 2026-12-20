@@ -25,6 +25,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,8 +43,45 @@ _SUPPORTED_TYPES = {
     "RadioButtonControl",
     "SplitButtonControl",
     "TreeItemControl",
+    "EditControl",
+    "ComboBoxControl",
+    "DataItemControl",
+    "ImageControl",
+    "TextControl",
+    "CustomControl",
+    "SliderControl",
+    "SpinnerControl",
+    "ThumbControl",
+    "HeaderItemControl",
+    "MenuBarControl",
+    "ToolBarControl",
+    "TreeControl",
+    "ListControl",
+    "TabControl",
+    "DocumentControl",
+    "GroupControl",
 }
 _SUFFIX = re.compile(r" (?:button|tab|link|icon|app|application|shortcut|item)$")
+_EXCLUDED_LINUX_ROLES = {"application", "frame", "window", "unknown"}
+_SUPPORTED_LINUX_ROLES = {
+    "push button", "button", "link", "label", "text", "entry", "edit",
+    "list item", "menu item", "check box", "radio button", "toggle button",
+    "page tab", "tab", "combo box", "table cell", "tree item", "icon",
+}
+_FOCUS_VERIFY_WAIT_S = 0.14
+_FOCUS_POLL_S = 0.015
+_COORD_TEXT = re.compile(r"^\s*\(\s*[-+]?\d+(?:\.\d+)?\s*,\s*[-+]?\d+(?:\.\d+)?\s*\)\s*$")
+_COORD_SKIP_TYPES = frozenset(
+    {
+        "GroupControl",
+        "DocumentControl",
+        "TreeControl",
+        "ListControl",
+        "TabControl",
+        "MenuBarControl",
+        "ToolBarControl",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +101,10 @@ class UiaTarget:
     screen_w: float = 0.0
     screen_h: float = 0.0
     source: str = "uia"
+    enabled: bool = True
+    focused: bool = False
+    help: str = ""
+    description: str = ""
 
     @property
     def center(self) -> tuple[float, float]:
@@ -186,18 +229,35 @@ def rank_controls(
             continue
         if c.get("offscreen"):
             continue
+        enabled = c.get("is_enabled", c.get("enabled", True))
+        if enabled is not None and not bool(enabled):
+            # Never arm a control UIA says is disabled.
+            continue
+        focused = bool(c.get("focused", c.get("focus", False)))
         cx, cy = x + w / 2.0, y + h / 2.0
         if not (dx <= cx <= dx + dw and dy <= cy <= dy + dh):
             continue
-        s = _score(str(c.get("name", "")), str(c.get("automation_id", "")), names, target_norm, tokens)
+        name = str(c.get("name", ""))
+        aid = str(c.get("automation_id", ""))
+        s = _score(name, aid, names, target_norm, tokens)
+        if s < 50.0:
+            # Help text / description can label icon-only or custom controls.
+            for meta, cap in ((str(c.get("help", "") or ""), 82.0), (str(c.get("description", "") or ""), 76.0)):
+                if not meta:
+                    continue
+                ms = _score(meta, aid, names, target_norm, tokens)
+                if ms > 0:
+                    s = max(s, min(cap, ms * 0.82))
         if s < 50.0:
             continue
+        if focused:
+            s += 2.0
         key = (
             round(x),
             round(y),
             round(w),
             round(h),
-            str(c.get("automation_id", "")),
+            aid,
         )
         prev = best_by_key.get(key)
         if prev is not None and prev[0] >= s:
@@ -206,22 +266,275 @@ def rank_controls(
         best_by_key[key] = (
             s,
             UiaTarget(
-                text=str(c.get("name") or target),
+                text=name or target,
                 x=(sx - dx) * fw / dw,
                 y=(sy - dy) * fh / dh,
                 w=sw * fw / dw,
                 h=sh * fh / dh,
-                automation_id=str(c.get("automation_id", "")),
+                automation_id=aid,
                 control_type=str(c.get("control_type", "")),
                 score=s,
                 screen_x=sx,
                 screen_y=sy,
                 screen_w=sw,
                 screen_h=sh,
+                enabled=True,
+                focused=focused,
+                help=str(c.get("help", "") or ""),
+                description=str(c.get("description", "") or ""),
             ),
         )
     ranked = sorted(best_by_key.values(), key=lambda pair: pair[0], reverse=True)
     return ranked
+
+
+# ---------------------------------------------------------------- focus refs
+def _ref_get(ref: Any, *names: str) -> Any:
+    if ref is None:
+        return None
+    if isinstance(ref, Mapping):
+        for name in names:
+            if name in ref and ref[name] is not None:
+                return ref[name]
+    for name in names:
+        try:
+            value = getattr(ref, name, None)
+        except Exception:
+            value = None
+        if value is not None:
+            return value
+    return None
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def ref_fields(ref: Any) -> dict[str, Any] | None:
+    """Normalize a mapping/object control reference (frame-space rect)."""
+    if ref is None:
+        return None
+    aid = str(_ref_get(ref, "automation_id", "automationId") or "")
+    text = str(_ref_get(ref, "text", "name", "label") or "")
+    ctype = str(_ref_get(ref, "control_type", "controlType", "role") or "")
+    source = str(_ref_get(ref, "source", "kind") or "")
+    x = _opt_float(_ref_get(ref, "x"))
+    y = _opt_float(_ref_get(ref, "y"))
+    w = _opt_float(_ref_get(ref, "w", "width"))
+    h = _opt_float(_ref_get(ref, "h", "height"))
+    has_rect = x is not None and y is not None
+    if not (aid or text or has_rect):
+        return None
+    return {
+        "automation_id": aid,
+        "text": text,
+        "control_type": ctype,
+        "source": source,
+        "x": x,
+        "y": y,
+        "w": w,
+        "h": h,
+        "has_rect": has_rect,
+        "raw": ref,
+    }
+
+
+def _is_coord_ref(ref: Any, data: dict[str, Any]) -> bool:
+    """True for an x/y coopoint reference rather than a named control."""
+    source = str(_ref_get(ref, "source", "kind") or data.get("source") or "").strip().lower()
+    if source == "coords":
+        return bool(data.get("has_rect"))
+    if data.get("automation_id"):
+        return False
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return bool(data.get("has_rect"))
+    if _COORD_TEXT.match(text):
+        return bool(data.get("has_rect"))
+    return False
+
+
+def _point_candidates(ref: dict[str, Any], display: Any, frame_w: int, frame_h: int) -> list[tuple[float, float]]:
+    if not ref.get("has_rect"):
+        return []
+    # A coordinate ref's x/y is the point itself (ControlRef uses w=h=1 for
+    # a point); do not shift it to the centre of the 1x1 box.
+    px, py = float(ref["x"]), float(ref["y"])
+    try:
+        dx, dy, dw, dh = (float(v) for v in display)
+    except Exception:
+        dx = dy = dw = dh = 0.0
+    fw, fh = float(frame_w), float(frame_h)
+    if dw > 0 and dh > 0 and fw > 0 and fh > 0:
+        return [(dx + px * dw / fw, dy + py * dh / fh)]
+    return [(px, py)]
+
+
+def _rect_to_screen(ref: dict[str, Any], display: Any, frame_w: int, frame_h: int) -> tuple[float, float, float, float] | None:
+    if not ref.get("has_rect"):
+        return None
+    x, y = float(ref["x"]), float(ref["y"])
+    w = float(ref["w"]) if ref.get("w") is not None else 0.0
+    h = float(ref["h"]) if ref.get("h") is not None else 0.0
+    try:
+        dx, dy, dw, dh = (float(v) for v in display)
+    except Exception:
+        dx = dy = 0.0
+        dw = dh = 0.0
+    fw, fh = float(frame_w), float(frame_h)
+    if dw > 0 and dh > 0 and fw > 0 and fh > 0:
+        return (dx + x * dw / fw, dy + y * dh / fh, w * dw / fw, h * dh / fh)
+    return (x, y, w, h)
+
+
+def _rect_candidates(ref: dict[str, Any], display: Any, frame_w: int, frame_h: int) -> list[tuple[float, float, float, float]]:
+    """Screen-space rects: converted frame rect plus raw rect fallback."""
+    rect = _rect_to_screen(ref, display, frame_w, frame_h)
+    if rect is None:
+        return []
+    out = [rect]
+    raw = (
+        float(ref["x"]),
+        float(ref["y"]),
+        float(ref["w"]) if ref.get("w") is not None else 0.0,
+        float(ref["h"]) if ref.get("h") is not None else 0.0,
+    )
+    if any(abs(a - b) > 0.01 for a, b in zip(rect, raw)):
+        out.append(raw)
+    return out
+
+
+def _text_matches_ref(row_name: str, wanted: str) -> bool:
+    rn = _norm(row_name)
+    if not rn:
+        return False
+    names = _target_names(wanted)
+    if rn in names:
+        return True
+    if rn == _norm(wanted):
+        return True
+    # Also accept a row whose own suffix-stripped form matches the wanted one.
+    return bool(_target_names(row_name) & names)
+
+
+def _type_matches_ref(row_type: str, wanted: str) -> bool:
+    a = _norm(row_type)
+    b = _norm(wanted)
+    if not b or not a:
+        return True
+    if a == b:
+        return True
+    ca = a[:-7].strip() if a.endswith("control") else a
+    cb = b[:-7].strip() if b.endswith("control") else b
+    if ca == cb:
+        return True
+    ta, tb = set(ca.split()), set(cb.split())
+    return bool(ta & tb) and (ta <= tb or tb <= ta)
+
+
+def _rect_matches_ref(row: dict[str, Any], rect: tuple[float, float, float, float]) -> bool:
+    try:
+        rx, ry, rw, rh = (float(row.get(k, 0.0)) for k in ("x", "y", "w", "h"))
+    except (TypeError, ValueError):
+        return False
+    fx, fy, fw, fh = rect
+    tol = max(8.0, 0.5 * min(max(1.0, rw), max(1.0, rh), max(1.0, fw or rw), max(1.0, fh or rh)))
+    rcx, rcy = rx + rw / 2.0, ry + rh / 2.0
+    if fw > 0 and fh > 0:
+        fcx, fcy = fx + fw / 2.0, fy + fh / 2.0
+        if abs(rcx - fcx) <= tol and abs(rcy - fcy) <= tol:
+            return True
+        ix = max(0.0, min(rx + rw, fx + fw) - max(rx, fx))
+        iy = max(0.0, min(ry + rh, fy + fh) - max(ry, fy))
+        inter = ix * iy
+        smaller = min(max(1.0, rw * rh), max(1.0, fw * fh))
+        return inter / smaller >= 0.5
+    # Point reference.
+    return abs(rcx - fx) <= tol and abs(rcy - fy) <= tol
+
+
+def _row_matches_ref(row: dict[str, Any], ref: dict[str, Any], rect: tuple[float, float, float, float] | None) -> bool:
+    aid_req = _norm(ref.get("automation_id"))
+    text_req = str(ref.get("text") or "")
+    row_name = str(row.get("name") or row.get("text") or "")
+    row_aid = _norm(row.get("automation_id"))
+    if aid_req:
+        if row_aid:
+            if row_aid != aid_req:
+                return False
+        elif text_req:
+            if not _text_matches_ref(row_name, text_req):
+                return False
+        else:
+            return False
+    elif text_req:
+        if not _text_matches_ref(row_name, text_req):
+            return False
+    else:
+        # Coordinates alone are not an identity: fail closed.
+        return False
+    ctype_req = str(ref.get("control_type") or "")
+    row_type = str(row.get("control_type") or row.get("role") or "")
+    if ctype_req and row_type and not _type_matches_ref(row_type, ctype_req):
+        return False
+    if rect is not None and not _rect_matches_ref(row, rect):
+        return False
+    return True
+
+
+def _row_contains_point(row: dict[str, Any], point: tuple[float, float]) -> bool:
+    try:
+        rx, ry, rw, rh = (float(row.get(k, 0.0)) for k in ("x", "y", "w", "h"))
+    except (TypeError, ValueError):
+        return False
+    if rw <= 0.0 or rh <= 0.0:
+        return False
+    px, py = point
+    return rx - 0.01 <= px <= rx + rw + 0.01 and ry - 0.01 <= py <= ry + rh + 0.01
+
+
+def _coord_point_matches(
+    entries: list[tuple[Any, dict[str, Any]]],
+    points: list[tuple[float, float]],
+) -> list[tuple[Any, dict[str, Any]]]:
+    """Controls containing a point; the unique smallest (deepest) one wins."""
+    candidates: list[tuple[Any, dict[str, Any]]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for ctrl, row in entries:
+        enabled = row.get("enabled", row.get("is_enabled", True))
+        if enabled is not None and not bool(enabled):
+            continue
+        rtype = str(row.get("control_type") or row.get("role") or "")
+        if rtype in _COORD_SKIP_TYPES:
+            continue
+        if not any(_row_contains_point(row, point) for point in points):
+            continue
+        key = (
+            round(float(row.get("x", 0.0))),
+            round(float(row.get("y", 0.0))),
+            round(float(row.get("w", 0.0))),
+            round(float(row.get("h", 0.0))),
+            _norm(row.get("automation_id")),
+            _norm(row.get("name")),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append((ctrl, row))
+    if not candidates:
+        return []
+    def area(row: dict[str, Any]) -> float:
+        try:
+            return max(0.0, float(row.get("w", 0.0))) * max(0.0, float(row.get("h", 0.0)))
+        except (TypeError, ValueError):
+            return 0.0
+    best_area = min(area(row) for _ctrl, row in candidates)
+    return [(ctrl, row) for ctrl, row in candidates if abs(area(row) - best_area) <= 1e-6]
 
 
 def match_controls(
@@ -336,10 +649,12 @@ class UiaResolver:
             try:
                 if kind == "candidates":
                     result = self._candidates_sync(auto, root, target, display, frame_w, frame_h)
+                elif kind == "focus":
+                    result = self._focus_sync(auto, root, target, display, frame_w, frame_h)
                 else:
                     result = self._find_sync(auto, root, target, display, frame_w, frame_h)
             except Exception:
-                result = [] if kind == "candidates" else None
+                result = [] if kind == "candidates" else False if kind == "focus" else None
 
             def _finish(res=result, loop=loop, fut=fut) -> None:
                 if fut.done():
@@ -355,44 +670,184 @@ class UiaResolver:
                 pass
 
     @staticmethod
-    def _walk(ctrl, max_depth: int, limit: int, budget_s: float) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        stack: list[tuple[Any, int]] = [(ctrl, 0)]
-        deadline = time.monotonic() + max(0.05, budget_s)
-        while stack and len(out) < limit:
-            if time.monotonic() >= deadline:
-                break
-            node, depth = stack.pop()
+    def _control_text(ch, *names: str) -> str:
+        for name in names:
             try:
-                children = node.GetChildren()
+                value = getattr(ch, name, "")
+                if callable(value):
+                    value = value()
+                if value:
+                    return str(value)
             except Exception:
                 continue
-            if not children:
+        return ""
+
+    @staticmethod
+    def _control_bool(ch, name: str, default: bool = False) -> bool:
+        try:
+            value = getattr(ch, name)
+            if callable(value):
+                value = value()
+            return bool(value)
+        except Exception:
+            return default
+
+    @staticmethod
+    def _scroll_into_view(ch) -> bool:
+        patterns = []
+        try:
+            getter = getattr(ch, "GetScrollItemPattern", None)
+            patterns.append(getter() if callable(getter) else getter)
+        except Exception:
+            pass
+        try:
+            patterns.append(getattr(ch, "ScrollItemPattern", None))
+        except Exception:
+            pass
+        try:
+            get_pattern = getattr(ch, "GetPattern", None)
+            if callable(get_pattern):
+                # UIA_ScrollItemPatternId
+                patterns.append(get_pattern(10017))
+        except Exception:
+            pass
+        for pattern in patterns:
+            if pattern is None:
                 continue
-            for ch in children:
-                if len(out) >= limit or time.monotonic() >= deadline:
-                    break
+            try:
+                fn = getattr(pattern, "ScrollIntoView", None)
+                if callable(fn):
+                    fn()
+                    return True
+            except Exception:
+                continue
+        try:
+            direct = getattr(ch, "ScrollIntoView", None)
+            if callable(direct):
+                direct()
+                return True
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def _node_row(cls, ch, ctype: str) -> dict[str, Any] | None:
+        def read_rect():
+            r = ch.BoundingRectangle
+            return float(r.left), float(r.top), float(r.width()), float(r.height())
+
+        offscreen = cls._control_bool(ch, "IsOffscreen", False)
+        try:
+            x, y, w, h = read_rect()
+        except Exception:
+            return None
+        if (offscreen or w <= 2.0 or h <= 2.0) and cls._scroll_into_view(ch):
+            # Bring offscreen controls into view and re-read their live state.
+            try:
+                refresh = getattr(ch, "Refresh", None)
+                if callable(refresh):
+                    refresh()
+            except Exception:
+                pass
+            offscreen = cls._control_bool(ch, "IsOffscreen", False)
+            try:
+                x, y, w, h = read_rect()
+            except Exception:
+                return None
+        if w <= 2.0 or h <= 2.0:
+            return None
+        name = cls._control_text(ch, "Name")
+        aid = cls._control_text(ch, "AutomationId")
+        row: dict[str, Any] = {
+            "name": name,
+            "automation_id": aid,
+            "control_type": ctype,
+            "x": x, "y": y, "w": w, "h": h,
+            "offscreen": offscreen,
+            "enabled": cls._control_bool(ch, "IsEnabled", True),
+            "focused": cls._control_bool(ch, "HasKeyboardFocus", False),
+            "help": cls._control_text(ch, "HelpText", "Help"),
+            "description": cls._control_text(ch, "FullDescription", "Description"),
+        }
+        return row
+
+    @staticmethod
+    def _iter_nodes(roots: list[Any], max_depth: int, limit: int, budget_s: float):
+        """Yield (control, depth) breadth-first, round-robin across roots."""
+        queues: list[deque] = []
+        for root in roots:
+            if root is None:
+                continue
+            q: deque = deque()
+            try:
+                children = root.GetChildren()
+            except Exception:
+                children = None
+            for ch in children or []:
+                q.append((ch, 1))
+            if q:
+                queues.append(q)
+        deadline = time.monotonic() + max(0.05, budget_s)
+        visited_cap = max(limit * 4, 500)
+        visited = 0
+        index = 0
+        while queues and visited < visited_cap:
+            if time.monotonic() >= deadline:
+                break
+            pos = index % len(queues)
+            q = queues[pos]
+            if not q:
+                queues.pop(pos)
+                continue
+            node, depth = q.popleft()
+            index += 1
+            visited += 1
+            yield node, depth
+            if depth < max_depth:
                 try:
-                    ctype = ch.ControlTypeName
+                    children = node.GetChildren()
                 except Exception:
-                    continue
-                try:
-                    if ctype in _SUPPORTED_TYPES:
-                        r = ch.BoundingRectangle
-                        x, y = float(r.left), float(r.top)
-                        w, h = float(r.width()), float(r.height())
-                        if w > 2.0 and h > 2.0:
-                            out.append({
-                                "name": ch.Name or "",
-                                "automation_id": ch.AutomationId or "",
-                                "control_type": ctype,
-                                "x": x, "y": y, "w": w, "h": h,
-                                "offscreen": bool(getattr(ch, "IsOffscreen", False)),
-                            })
-                except Exception:
-                    pass
-                if depth < max_depth:
-                    stack.append((ch, depth + 1))
+                    children = None
+                if children:
+                    for ch in children:
+                        q.append((ch, depth + 1))
+
+    @staticmethod
+    def _walk_many(roots: list[Any], max_depth: int, limit: int, budget_s: float) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for node, _depth in UiaResolver._iter_nodes(roots, max_depth, limit, budget_s):
+            if len(out) >= limit:
+                break
+            try:
+                ctype = str(node.ControlTypeName)
+            except Exception:
+                continue
+            if ctype not in _SUPPORTED_TYPES:
+                continue
+            row = UiaResolver._node_row(node, ctype)
+            if row is not None:
+                out.append(row)
+        return out
+
+    @staticmethod
+    def _walk(ctrl, max_depth: int, limit: int, budget_s: float) -> list[dict[str, Any]]:
+        return UiaResolver._walk_many([ctrl], max_depth, limit, budget_s)
+
+    @staticmethod
+    def _walk_refs_many(roots: list[Any], max_depth: int, limit: int, budget_s: float) -> list[tuple[Any, dict[str, Any]]]:
+        out: list[tuple[Any, dict[str, Any]]] = []
+        for node, _depth in UiaResolver._iter_nodes(roots, max_depth, limit, budget_s):
+            if len(out) >= limit:
+                break
+            try:
+                ctype = str(node.ControlTypeName)
+            except Exception:
+                continue
+            if ctype not in _SUPPORTED_TYPES:
+                continue
+            row = UiaResolver._node_row(node, ctype)
+            if row is not None:
+                out.append((node, row))
         return out
 
     @staticmethod
@@ -425,6 +880,52 @@ class UiaResolver:
             pass
         return []
 
+    _EXTRA_TRAY_CLASSES = (
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "TaskListThumbnailWnd",
+    )
+
+    def _extra_roots(self, root) -> list[Any]:
+        """Showing tray siblings, overflow popups and top-level windows."""
+        roots: list[Any] = []
+        tray = None
+        try:
+            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
+        except Exception:
+            pass
+        for cls in self._EXTRA_TRAY_CLASSES:
+            try:
+                c = root.Control(searchDepth=2, ClassName=cls)
+            except Exception:
+                c = None
+            if c is not None and c is not tray and all(c is not x for x in roots):
+                roots.append(c)
+        getter = getattr(root, "GetChildren", None)
+        if callable(getter):
+            try:
+                children = getter()
+            except Exception:
+                children = None
+            for child in children or []:
+                if child is None or child is tray or any(child is x for x in roots):
+                    continue
+                try:
+                    offscreen = bool(getattr(child, "IsOffscreen", False))
+                except Exception:
+                    offscreen = False
+                if offscreen:
+                    continue
+                roots.append(child)
+        return roots
+
+    def _walk_extra(self, auto, root) -> list[dict[str, Any]]:
+        roots = self._extra_roots(root)
+        if not roots:
+            return []
+        return self._walk_many(roots, 4, 220, 0.75)
+
     def _snapshot(
         self,
         auto,
@@ -456,6 +957,12 @@ class UiaResolver:
             tray = self._walk_tray(root)
         if need_fg and fg is None:
             fg = self._walk_fg(auto)
+            try:
+                extra = self._walk_extra(auto, root)
+            except Exception:
+                extra = []
+            if extra:
+                fg = list(fg) + list(extra)
         elif fg is None:
             fg = []
         fg_walked = bool(need_fg or fg_walked_before)
@@ -567,6 +1074,272 @@ class UiaResolver:
         except Exception:
             return []
 
+    def _focus_roots(self, auto, root) -> list[Any]:
+        roots: list[Any] = []
+
+        def add(obj) -> None:
+            if obj is not None and all(obj is not x for x in roots):
+                roots.append(obj)
+
+        try:
+            add(root.Control(searchDepth=2, ClassName="Shell_TrayWnd"))
+        except Exception:
+            pass
+        for cls in self._EXTRA_TRAY_CLASSES:
+            try:
+                add(root.Control(searchDepth=2, ClassName=cls))
+            except Exception:
+                pass
+        getter = getattr(root, "GetChildren", None)
+        if callable(getter):
+            try:
+                children = getter()
+            except Exception:
+                children = None
+            for child in children or []:
+                try:
+                    offscreen = bool(getattr(child, "IsOffscreen", False))
+                except Exception:
+                    offscreen = False
+                if not offscreen:
+                    add(child)
+        try:
+            add(auto.GetForegroundControl())
+        except Exception:
+            pass
+        if not roots:
+            add(root)
+        return roots
+
+    @staticmethod
+    def _focused_rect_matches(focused, row: dict[str, Any]) -> bool:
+        """False only when the focused control exposes a different rectangle."""
+        try:
+            r = getattr(focused, "BoundingRectangle")
+            rect = (float(r.left), float(r.top), float(r.width()), float(r.height()))
+        except Exception:
+            fx = getattr(focused, "x", None)
+            fy = getattr(focused, "y", None)
+            fw = getattr(focused, "w", None)
+            fh = getattr(focused, "h", None)
+            try:
+                if fx is None or fy is None:
+                    return True
+                rect = (float(fx), float(fy), float(fw or 0.0), float(fh or 0.0))
+            except Exception:
+                return True
+        return _rect_matches_ref(row, rect)
+
+    @classmethod
+    def _control_identity_matches(cls, focused, ctrl, row: dict[str, Any]) -> bool:
+        if focused is ctrl:
+            return True
+        try:
+            if focused == ctrl:
+                return True
+        except Exception:
+            pass
+        ftype = str(getattr(focused, "ControlTypeName", "") or getattr(focused, "control_type", "") or "")
+        rtype = str(row.get("control_type") or "")
+        if ftype and rtype and not _type_matches_ref(rtype, ftype):
+            return False
+        faid = _norm(getattr(focused, "AutomationId", "") or "")
+        raid = _norm(row.get("automation_id"))
+        if faid and raid and faid == raid:
+            return cls._focused_rect_matches(focused, row)
+        fname = str(getattr(focused, "Name", "") or getattr(focused, "text", "") or "")
+        rname = str(row.get("name") or row.get("text") or "")
+        if fname and rname and _norm(fname) == _norm(rname):
+            return cls._focused_rect_matches(focused, row)
+        return False
+
+    @classmethod
+    def _control_focused(cls, auto, ctrl, row: dict[str, Any]) -> bool:
+        try:
+            hk = getattr(ctrl, "HasKeyboardFocus", None)
+            if callable(hk):
+                hk = hk()
+            if bool(hk):
+                return True
+        except Exception:
+            pass
+        getter = getattr(auto, "GetFocusedControl", None)
+        if callable(getter):
+            try:
+                focused = getter()
+            except Exception:
+                focused = None
+            if focused is not None and cls._control_identity_matches(focused, ctrl, row):
+                return True
+        return False
+
+    @staticmethod
+    def _object_rect(obj) -> tuple[float, float, float, float] | None:
+        try:
+            r = getattr(obj, "BoundingRectangle")
+            return float(r.left), float(r.top), float(r.width()), float(r.height())
+        except Exception:
+            pass
+        fx = getattr(obj, "x", None)
+        fy = getattr(obj, "y", None)
+        try:
+            if fx is None or fy is None:
+                return None
+            return float(fx), float(fy), float(getattr(obj, "w", 0.0) or 0.0), float(getattr(obj, "h", 0.0) or 0.0)
+        except Exception:
+            return None
+
+    @classmethod
+    def _object_contains_points(cls, obj, points: list[tuple[float, float]], row: dict[str, Any] | None = None) -> bool:
+        rect = cls._object_rect(obj)
+        if rect is not None:
+            rrow = {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}
+            if any(_row_contains_point(rrow, point) for point in points):
+                return True
+            return False
+        if row is not None:
+            return any(_row_contains_point(row, point) for point in points)
+        return False
+
+    @staticmethod
+    def _focused_has_identity(obj) -> bool:
+        return bool(
+            getattr(obj, "AutomationId", "")
+            or getattr(obj, "Name", "")
+            or getattr(obj, "ControlTypeName", "")
+            or getattr(obj, "automation_id", "")
+            or getattr(obj, "text", "")
+            or getattr(obj, "control_type", "")
+        )
+
+    @classmethod
+    def _coord_control_focused(cls, auto, ctrl, row: dict[str, Any], points: list[tuple[float, float]]) -> bool:
+        getter = getattr(auto, "GetFocusedControl", None)
+        if callable(getter):
+            try:
+                focused = getter()
+            except Exception:
+                focused = None
+            if focused is not None:
+                if cls._control_identity_matches(focused, ctrl, row):
+                    return cls._object_contains_points(focused, points, row)
+                if not cls._focused_has_identity(focused):
+                    return cls._object_contains_points(focused, points, row)
+                # A different identified control got focus: fail closed.
+                return False
+        try:
+            hk = getattr(ctrl, "HasKeyboardFocus", None)
+            if callable(hk):
+                hk = hk()
+            if bool(hk):
+                return cls._object_contains_points(ctrl, points, row)
+        except Exception:
+            pass
+        return False
+
+    def _focus_sync(
+        self,
+        auto,
+        root,
+        ref: Any,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+    ) -> bool:
+        data = ref_fields(ref)
+        if data is None:
+            return False
+        coords_mode = _is_coord_ref(ref, data)
+        points: list[tuple[float, float]] = []
+        rects: list[tuple[float, float, float, float]] = []
+        if coords_mode:
+            points = _point_candidates(data, display, frame_w, frame_h)
+            if not points:
+                return False
+        else:
+            rects = _rect_candidates(data, display, frame_w, frame_h)
+        roots = self._focus_roots(auto, root)
+        if not roots:
+            return False
+        try:
+            entries = self._walk_refs_many(roots, 5, 400, 1.1)
+        except Exception:
+            return False
+        if coords_mode:
+            matches = _coord_point_matches(entries, points)
+        else:
+            matches = []
+            seen: set[tuple[Any, ...]] = set()
+            for ctrl, row in entries:
+                if not any(_row_matches_ref(row, data, rect) for rect in (rects or [None])):
+                    continue
+                key = (
+                    round(float(row.get("x", 0.0))),
+                    round(float(row.get("y", 0.0))),
+                    round(float(row.get("w", 0.0))),
+                    round(float(row.get("h", 0.0))),
+                    _norm(row.get("automation_id")),
+                    _norm(row.get("name")),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                matches.append((ctrl, row))
+        if len(matches) != 1:
+            return False
+        ctrl, row = matches[0]
+        set_focus = getattr(ctrl, "SetFocus", None)
+        if not callable(set_focus):
+            return False
+        try:
+            set_focus()
+        except Exception:
+            return False
+        deadline = time.monotonic() + _FOCUS_VERIFY_WAIT_S
+        while True:
+            if coords_mode:
+                focused_ok = self._coord_control_focused(auto, ctrl, row, points)
+            else:
+                focused_ok = self._control_focused(auto, ctrl, row)
+            if focused_ok:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_FOCUS_POLL_S)
+
+    async def focus_target(
+        self,
+        ref: Any,
+        *,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+        timeout: float = 2.6,
+    ) -> bool:
+        data = ref_fields(ref)
+        if data is None:
+            return False
+        self.start()
+        if self._closed or self._error is not None or not self.available:
+            return False
+        payload = {
+            "automation_id": data.get("automation_id", ""),
+            "text": data.get("text", ""),
+            "control_type": data.get("control_type", ""),
+            "source": data.get("source", ""),
+            "x": data.get("x"),
+            "y": data.get("y"),
+            "w": data.get("w"),
+            "h": data.get("h"),
+        }
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._queue.put(("focus", loop, fut, payload, tuple(display), int(frame_w), int(frame_h)))
+        try:
+            return bool(await asyncio.wait_for(fut, timeout=timeout))
+        except Exception:
+            return False
+
 
 class LinuxAtspiResolver:
     """AT-SPI2 accessibility bridge for Linux via the system Python + pyatspi.
@@ -641,6 +1414,10 @@ class LinuxAtspiResolver:
     def close(self) -> None:
         self._closed = True
 
+    def invalidate(self) -> None:
+        self._cache_at = 0.0
+        self._cache = []
+
     async def _controls(self, timeout: float = 2.2) -> list[dict[str, Any]]:
         self.start()
         if not self.available or not self._python:
@@ -687,10 +1464,15 @@ class LinuxAtspiResolver:
                 rows.append({
                     "name": str(item.get("name") or ""),
                     "role": str(item.get("role") or ""),
+                    "automation_id": str(item.get("automation_id") or ""),
                     "x": float(item.get("x", 0.0)),
                     "y": float(item.get("y", 0.0)),
                     "w": float(item.get("w", 0.0)),
                     "h": float(item.get("h", 0.0)),
+                    "enabled": bool(item.get("enabled", item.get("is_enabled", True))),
+                    "focused": bool(item.get("focused", item.get("focus", False))),
+                    "help": str(item.get("help") or ""),
+                    "description": str(item.get("description") or ""),
                 })
             except (TypeError, ValueError):
                 continue
@@ -700,10 +1482,11 @@ class LinuxAtspiResolver:
 
     @staticmethod
     def _rows(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [
-            {
+        rows: list[dict[str, Any]] = []
+        for c in controls:
+            row: dict[str, Any] = {
                 "name": c.get("name", ""),
-                "automation_id": "",
+                "automation_id": c.get("automation_id", ""),
                 "control_type": c.get("role", ""),
                 "x": c.get("x", 0.0),
                 "y": c.get("y", 0.0),
@@ -711,8 +1494,13 @@ class LinuxAtspiResolver:
                 "h": c.get("h", 0.0),
                 "offscreen": False,
             }
-            for c in controls
-        ]
+            # Metadata is passed through when the helper supplied it, keeping
+            # the legacy row shape for plain {name, role, x, y, w, h} inputs.
+            for key in ("enabled", "focused", "focus", "help", "description"):
+                if key in c:
+                    row[key] = c[key]
+            rows.append(row)
+        return rows
 
     async def find(
         self,
@@ -758,6 +1546,72 @@ class LinuxAtspiResolver:
             frame_h=int(frame_h),
         )
         return [item for _, item in ranked[:16]]
+
+    async def focus_target(
+        self,
+        ref: Any,
+        *,
+        display: tuple[float, float, float, float],
+        frame_w: int,
+        frame_h: int,
+        timeout: float = 2.6,
+    ) -> bool:
+        data = ref_fields(ref)
+        if data is None:
+            return False
+        self.start()
+        if not self.available or not self._python:
+            return False
+        payload = {
+            "ref": {
+                "automation_id": data.get("automation_id", ""),
+                "text": data.get("text", ""),
+                "control_type": data.get("control_type", ""),
+                "source": data.get("source", ""),
+                "x": data.get("x"),
+                "y": data.get("y"),
+                "w": data.get("w"),
+                "h": data.get("h"),
+            },
+            "display": [float(v) for v in display],
+            "frame_w": int(frame_w),
+            "frame_h": int(frame_h),
+        }
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._python,
+                str(self._helper),
+                "--focus",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, _err = await asyncio.wait_for(
+                proc.communicate(json.dumps(payload).encode("utf-8")),
+                timeout=timeout,
+            )
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            return False
+        if proc.returncode != 0:
+            return False
+        try:
+            result = json.loads((out or b"").decode("utf-8", "replace"))
+        except Exception:
+            return False
+        ok = bool(isinstance(result, dict) and result.get("ok") is True)
+        if ok:
+            self.invalidate()
+        return ok
 
 
 def make_resolver():

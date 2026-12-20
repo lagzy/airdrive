@@ -36,6 +36,7 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
 
 $RepoUrl = "https://github.com/lagzy/airdrive.git"
 $ZipUrl = "https://github.com/lagzy/airdrive/archive/refs/heads/main.zip"
+$NodeVersion = "22.19.0"
 
 if (-not $SttEngine -and $env:AIRDRIVE_STT) { $SttEngine = $env:AIRDRIVE_STT.Trim().ToLower() }
 if (-not $SttEngine) { $SttEngine = "parakeet" }
@@ -46,8 +47,17 @@ if ($SttEngine -notin @("cohere", "parakeet", "gigaam", "mimo")) {
 function Refresh-Path {
     $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $user = [Environment]::GetEnvironmentVariable("Path", "User")
+    $current = $env:Path
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $parts = @()
-    foreach ($p in @($machine, $user)) { if ($p) { $parts += $p } }
+    foreach ($block in @($machine, $user, $current)) {
+        if (-not $block) { continue }
+        foreach ($p in ($block -split ";")) {
+            $entry = $p.Trim()
+            if (-not $entry) { continue }
+            if ($seen.Add($entry)) { $parts += $entry }
+        }
+    }
     $env:Path = $parts -join ";"
 }
 
@@ -72,12 +82,18 @@ function Invoke-External {
     }
 }
 
+function Get-PortableNodeDir {
+    if ($env:LOCALAPPDATA) { return (Join-Path $env:LOCALAPPDATA "Programs\nodejs") }
+    return (Join-Path $HOME "AppData\Local\Programs\nodejs")
+}
+
 function Find-NodePath {
     $cmd = Get-Command node -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $candidates = @(
         (Join-Path $env:ProgramFiles "nodejs\node.exe"),
-        (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe")
+        (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe"),
+        (Join-Path (Get-PortableNodeDir) "node.exe")
     )
     foreach ($p in $candidates) {
         if ($p -and (Test-Path $p)) { return $p }
@@ -98,6 +114,238 @@ function Test-NodeVersion([string]$NodePath) {
 
 function Get-UserEnvValue([string]$Name) {
     return [Environment]::GetEnvironmentVariable($Name, "User")
+}
+
+function Add-UserPath([string]$Dir) {
+    if (-not $Dir) { return }
+    $trimmed = $Dir.TrimEnd('\')
+    $current = Get-UserEnvValue "Path"
+    $parts = @()
+    if ($current) {
+        $parts = @($current -split ';' | Where-Object { $_ -and ($_.Trim().TrimEnd('\') -ine $trimmed) })
+    }
+    $newPath = (($parts + $trimmed) -join ';')
+    try { [Environment]::SetEnvironmentVariable("Path", $newPath, "User") } catch {}
+    $inProcess = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ieq $trimmed })
+    if ($inProcess.Count -eq 0) { $env:Path = "$trimmed;$env:Path" }
+}
+
+function Get-FreeSpaceMB([string]$Path) {
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $root = [System.IO.Path]::GetPathRoot($full)
+        $drive = New-Object System.IO.DriveInfo($root)
+        return [int][math]::Floor($drive.AvailableFreeSpace / 1MB)
+    } catch {
+        return $null
+    }
+}
+
+function Assert-DiskSpace([string]$Path, [int]$RequiredMB, [string]$What) {
+    if ($env:AIRDRIVE_SKIP_DISK_CHECK -eq "1") { return }
+    $free = Get-FreeSpaceMB $Path
+    if ($null -eq $free) {
+        Write-Host "Note: could not check free disk space for $Path." -ForegroundColor DarkYellow
+        return
+    }
+    if ($free -lt $RequiredMB) {
+        Fail "Not enough free disk space for $What at $Path ($free MB free, $RequiredMB MB required). Free up space and re-run install.ps1."
+    }
+    Write-Host "Disk space OK for ${What}: $free MB free at $Path"
+}
+
+function Install-StagedVenv {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uv,
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$RequirementsFile,
+        [Parameter(Mandatory = $true)][string]$What,
+        [Parameter(Mandatory = $true)][string]$Smoke
+    )
+    $reqHash = (Get-FileHash -Path $RequirementsFile -Algorithm SHA256).Hash.ToLower()
+    $marker = Join-Path $TargetDir ".airdrive-req-hash"
+    $targetPy = Join-Path $TargetDir "Scripts\python.exe"
+    if ((-not $Force) -and (Test-Path $targetPy) -and (Test-Path $marker)) {
+        $existingHash = (Get-Content -Path $marker -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($existingHash -and ($existingHash.Trim().ToLower() -eq $reqHash)) {
+            $existingOk = $false
+            try {
+                & $targetPy -c $Smoke *> $null
+                $existingOk = ($LASTEXITCODE -eq 0)
+            } catch {
+                $existingOk = $false
+            }
+            if ($existingOk) {
+                Write-Host "$What is up to date."
+                return
+            }
+            Write-Host "$What failed import validation; rebuilding in a staging environment." -ForegroundColor DarkYellow
+        }
+    }
+    $parent = Split-Path -Path $TargetDir -Parent
+    if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    $leaf = Split-Path -Path $TargetDir -Leaf
+    $id = [guid]::NewGuid().ToString("N")
+    $staging = Join-Path $parent ("$leaf.staging-$id")
+    $backup = Join-Path $parent ("$leaf.backup-$id")
+    $swapped = $false
+    try {
+        Invoke-External -File $Uv -Arguments @("venv", "--python", "3.12", $staging) -What "$What (uv venv)"
+        $stagingPy = Join-Path $staging "Scripts\python.exe"
+        if (-not (Test-Path $stagingPy)) { Fail "$What did not produce a Python executable." }
+        Invoke-External -File $Uv -Arguments @(
+            "pip", "install", "--python", $stagingPy, "-r", $RequirementsFile
+        ) -What "installing $What dependencies"
+        $smokeOk = $false
+        try {
+            & $stagingPy -c $Smoke *> $null
+            $smokeOk = ($LASTEXITCODE -eq 0)
+        } catch {
+            $smokeOk = $false
+        }
+        if (-not $smokeOk) {
+            Fail "$What failed import validation ($Smoke). Existing environment was left unchanged."
+        }
+        [IO.File]::WriteAllText((Join-Path $staging ".airdrive-req-hash"), "$reqHash`n", (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path $TargetDir) {
+            Move-Item -Path $TargetDir -Destination $backup -Force
+        }
+        Move-Item -Path $staging -Destination $TargetDir -Force
+        $swapped = $true
+        if (Test-Path $backup) { Remove-Item -Path $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    } catch {
+        $err = $_
+        if (-not $swapped) {
+            if ((Test-Path $backup) -and (-not (Test-Path $TargetDir))) {
+                try { Move-Item -Path $backup -Destination $TargetDir -Force } catch {}
+            }
+            if (Test-Path $staging) { Remove-Item -Path $staging -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        throw $err
+    }
+}
+
+function Stop-AirDriveServices {
+    param([string]$SvcDir, [string]$SvcPy)
+    $server = Join-Path $SvcDir "server.py"
+    $svcPattern = "*airdrive-services*server.py*"
+    $localPattern = "*" + $SvcDir + "*server.py*"
+    if ((Test-Path $server) -and $SvcPy -and (Test-Path $SvcPy)) {
+        $supportsStop = $false
+        try {
+            $serverText = Get-Content -Path $server -Raw -ErrorAction SilentlyContinue
+            if ($serverText -and ($serverText -match '--stop')) { $supportsStop = $true }
+        } catch {}
+        if ($supportsStop) {
+            $proc = $null
+            try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $SvcPy
+                $psi.Arguments = '"' + $server + '" --stop'
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                if ($proc) {
+                    $null = $proc.StandardOutput.ReadToEndAsync()
+                    $null = $proc.StandardError.ReadToEndAsync()
+                    if (-not $proc.WaitForExit(10000)) {
+                        try { $proc.Kill() } catch {}
+                    }
+                }
+            } catch {
+            } finally {
+                if ($proc) { try { $proc.Dispose() } catch {} }
+            }
+        }
+    }
+    $pidFile = Join-Path $SvcDir "server.pid"
+    if (Test-Path $pidFile) {
+        try {
+            $pidText = (Get-Content -Path $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            $pidValue = 0
+            if ($pidText -and [int]::TryParse($pidText.Trim(), [ref]$pidValue) -and $pidValue -gt 0) {
+                $verifiedPid = $false
+                try {
+                    $procInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue" -ErrorAction SilentlyContinue
+                    if ($procInfo -and $procInfo.CommandLine) {
+                        if (($procInfo.CommandLine -like $svcPattern) -or ($procInfo.CommandLine -like $localPattern)) {
+                            $verifiedPid = $true
+                        }
+                    }
+                } catch {}
+                if ($verifiedPid) { Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue }
+            }
+        } catch {}
+        Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
+    }
+    try {
+        $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.CommandLine -and (($_.CommandLine -like $svcPattern) -or ($_.CommandLine -like $localPattern))
+        })
+        foreach ($p in $procs) {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+    Start-Sleep -Milliseconds 300
+}
+
+function Install-PortableNode {
+    param([string]$Version)
+    $base = "https://nodejs.org/dist/v$Version"
+    $fname = "node-v$Version-win-x64.zip"
+    $dest = Get-PortableNodeDir
+    $parent = Split-Path -Path $dest -Parent
+    if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    $id = [guid]::NewGuid().ToString("N")
+    $tmpRoot = Join-Path $env:TEMP "airdrive-node-$id"
+    $zip = Join-Path $tmpRoot $fname
+    $shasums = Join-Path $tmpRoot "SHASUMS256.txt"
+    $staging = Join-Path $parent "nodejs.staging-$id"
+    $newDir = Join-Path $parent "nodejs.new-$id"
+    $backup = Join-Path $parent "nodejs.backup-$id"
+    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+    try {
+        Write-Host "Downloading Node.js $Version..."
+        Invoke-WebRequest -Uri "$base/$fname" -OutFile $zip -UseBasicParsing
+        try {
+            Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -OutFile $shasums -UseBasicParsing
+        } catch {
+            Fail "Could not download Node.js SHASUMS256.txt to verify the download."
+        }
+        $expected = $null
+        foreach ($line in (Get-Content -Path $shasums)) {
+            $parts = $line -split '\s+', 2
+            if ($parts.Count -eq 2 -and $parts[1].Trim() -eq $fname) {
+                $expected = $parts[0].Trim().ToLower()
+                break
+            }
+        }
+        if (-not $expected) { Fail "Could not find $fname in Node.js SHASUMS256.txt." }
+        $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+        if ($actual -ne $expected) {
+            Fail "Node.js download checksum mismatch (expected $expected, got $actual)."
+        }
+        Write-Host "Node.js download checksum verified (SHA256)."
+        New-Item -ItemType Directory -Force -Path $staging | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $staging -Force
+        $src = Get-ChildItem -Path $staging -Directory | Select-Object -First 1
+        if (-not $src) { Fail "Node.js archive was empty." }
+        Move-Item -Path $src.FullName -Destination $newDir -Force
+        if (Test-Path $dest) { Move-Item -Path $dest -Destination $backup -Force }
+        try {
+            Move-Item -Path $newDir -Destination $dest -Force
+        } catch {
+            if ((Test-Path $backup) -and (-not (Test-Path $dest))) {
+                try { Move-Item -Path $backup -Destination $dest -Force } catch {}
+            }
+            throw
+        }
+        if (Test-Path $backup) { Remove-Item -Path $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    } finally {
+        Remove-Item -Path $tmpRoot, $staging, $newDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # When run via `irm ... | iex` or from a downloaded copy outside the repo, fetch
@@ -176,6 +424,43 @@ if ($env:OS -ne "Windows_NT") {
 
 Refresh-Path
 
+# ----------------------------------------------------------------- disk preflight
+$svcDir = Join-Path $HOME "airdrive-services"
+$modelsDir = Join-Path $svcDir "models"
+$repoMB = 1600
+$homeMB = 1200
+$nodeNeedsDownload = (-not $SkipNode) -and (-not (Test-NodeVersion (Find-NodePath)))
+if ($nodeNeedsDownload) { $homeMB += 400 }
+if (-not $SkipModels -and $SttEngine -ne "mimo") {
+    $modelTargets = @{
+        cohere = "cohere-transcribe-2.0-int8"
+        parakeet = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+        gigaam = "gigaam-v4-rnnt-int8"
+    }
+    $modelMB = 0
+    switch ($SttEngine) {
+        "cohere" { $modelMB = 2600 }
+        "parakeet" { $modelMB = 900 }
+        "gigaam" { $modelMB = 500 }
+    }
+    $targetDir = Join-Path $modelsDir $modelTargets[$SttEngine]
+    if (Test-Path $targetDir) {
+        $existingModel = @(Get-ChildItem -Path $targetDir -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($existingModel.Count -gt 0) { $modelMB = 0 }
+    }
+    $homeMB += $modelMB
+}
+$repoRoot = $null
+$homeRoot = $null
+try { $repoRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($repo)).TrimEnd('\').ToLowerInvariant() } catch {}
+try { $homeRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($HOME)).TrimEnd('\').ToLowerInvariant() } catch {}
+if ($repoRoot -and ($repoRoot -eq $homeRoot)) {
+    Assert-DiskSpace $repo ($repoMB + $homeMB) "AirDrive app, services and speech models"
+} else {
+    Assert-DiskSpace $repo $repoMB "Python/Pi runtime on the app drive"
+    Assert-DiskSpace $HOME $homeMB "services and speech models"
+}
+
 # ----------------------------------------------------------------- Python / uv
 $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
 if (-not $uv) {
@@ -229,6 +514,21 @@ if (-not $SkipNode) {
         }
         $node = Find-NodePath
         if (-not (Test-NodeVersion $node)) {
+            $portableErr = $null
+            try {
+                Install-PortableNode -Version $NodeVersion
+                Add-UserPath (Get-PortableNodeDir)
+                Refresh-Path
+            } catch {
+                $portableErr = $_.Exception.Message
+                Write-Host "Portable Node.js installation failed: $portableErr" -ForegroundColor DarkYellow
+            }
+            $node = Find-NodePath
+        }
+        if (-not (Test-NodeVersion $node)) {
+            if ($portableErr) {
+                Fail "Node.js 22.19 or newer is required for the Pi harness. Portable install failed: $portableErr"
+            }
             Fail "Node.js 22.19 or newer is required for the Pi harness. Install it from https://nodejs.org/ and rerun install.ps1."
         }
     }
@@ -247,15 +547,7 @@ $venvDir = Join-Path $repo ".venv"
 $venvPy = Join-Path $venvDir "Scripts\python.exe"
 
 Step "Setting up the AirDrive Python environment"
-if ($Force -and (Test-Path $venvDir)) {
-    Remove-Item $venvDir -Recurse -Force
-}
-if (-not (Test-Path $venvPy)) {
-    Invoke-External -File $uv -Arguments @("venv", "--python", "3.12", $venvDir) -What "uv venv"
-}
-Invoke-External -File $uv -Arguments @(
-    "pip", "install", "--python", $venvPy, "-r", (Join-Path $repo "requirements.txt")
-) -What "installing Python dependencies"
+Install-StagedVenv -Uv $uv -TargetDir $venvDir -RequirementsFile (Join-Path $repo "requirements.txt") -What "AirDrive Python environment" -Smoke "import PySide6, httpx, sounddevice, numpy"
 
 # ----------------------------------------------------------------- Pi runtime
 $piDir = Join-Path $repo "airdrive\pi_runtime"
@@ -285,10 +577,11 @@ if (-not (Test-Path $piMarker)) { Fail "Pi runtime did not install correctly." }
 Write-Host "Pi runtime ready."
 
 # ----------------------------------------------------------------- services
-$svcDir = Join-Path $HOME "airdrive-services"
-$modelsDir = Join-Path $svcDir "models"
+$svcVenv = Join-Path $svcDir ".venv"
+$svcPy = Join-Path $svcVenv "Scripts\python.exe"
 Step "Setting up loopback speech and model-proxy services"
 New-Item -ItemType Directory -Force -Path $svcDir, $modelsDir, (Join-Path $svcDir "hf-cache") | Out-Null
+Stop-AirDriveServices -SvcDir $svcDir -SvcPy $svcPy
 foreach ($name in @("server.py", "requirements.txt", "download_models.py")) {
     Copy-Item -Path (Join-Path $repo "services\$name") -Destination (Join-Path $svcDir $name) -Force
 }
@@ -298,17 +591,7 @@ if ((Test-Path $sileroSrc) -and ((-not (Test-Path $sileroDst)) -or $Force)) {
     Copy-Item -Path $sileroSrc -Destination $sileroDst -Force
 }
 
-$svcVenv = Join-Path $svcDir ".venv"
-$svcPy = Join-Path $svcVenv "Scripts\python.exe"
-if ($Force -and (Test-Path $svcVenv)) {
-    Remove-Item $svcVenv -Recurse -Force
-}
-if (-not (Test-Path $svcPy)) {
-    Invoke-External -File $uv -Arguments @("venv", "--python", "3.12", $svcVenv) -What "services uv venv"
-}
-Invoke-External -File $uv -Arguments @(
-    "pip", "install", "--python", $svcPy, "-r", (Join-Path $svcDir "requirements.txt")
-) -What "installing service dependencies"
+Install-StagedVenv -Uv $uv -TargetDir $svcVenv -RequirementsFile (Join-Path $svcDir "requirements.txt") -What "services environment" -Smoke "import httpx, onnxruntime, sherpa_onnx, numpy"
 
 if (-not $SkipModels -and $SttEngine -ne "mimo") {
     Step "Preparing local speech model: $SttEngine"
@@ -403,6 +686,9 @@ if (-not $SkipShortcut) {
     Step "Creating the AirDrive desktop shortcut"
     try {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo "make-shortcuts.ps1")
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Shortcut was not created (exit code $LASTEXITCODE)." -ForegroundColor DarkYellow
+        }
     } catch {
         Write-Host "Shortcut was not created: $($_.Exception.Message)" -ForegroundColor DarkYellow
     }

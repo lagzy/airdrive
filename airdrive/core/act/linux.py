@@ -187,6 +187,7 @@ class LinuxBackend:
         self._spare_keycode: int | None = None
         self._spare_original: tuple[int, ...] | None = None
         self._shift_keycode: int | None = None
+        self._keymap_at = time.monotonic()
         self._closed = False
 
     # -- helpers -----------------------------------------------------------
@@ -194,6 +195,34 @@ class LinuxBackend:
         global _LAST_POST
         with _SYNTH_LOCK:
             _LAST_POST = time.monotonic()
+
+    # Keyboard layouts can change while AirDrive runs (xkb switch, user adds a
+    # layout). Cached keycodes/mappings are short-lived so stale entries are
+    # rebuilt instead of sending the wrong key forever.
+    _KEYMAP_TTL_S = 2.0
+
+    def invalidate_keymap(self) -> None:
+        """Drop cached keycodes and keymap rows (call after a layout change)."""
+        self._keycodes.clear()
+        self._mapping_cache.clear()
+        self._spare_keycode = None
+        self._spare_original = None
+        self._shift_keycode = None
+        self._keymap_at = time.monotonic()
+
+    def _refresh_keymap(self) -> None:
+        now = time.monotonic()
+        last = getattr(self, "_keymap_at", 0.0)
+        if last and now - last < self._KEYMAP_TTL_S:
+            return
+        self._keycodes = getattr(self, "_keycodes", {})
+        self._mapping_cache = getattr(self, "_mapping_cache", {})
+        self._keycodes.clear()
+        self._mapping_cache.clear()
+        self._spare_keycode = None
+        self._spare_original = None
+        self._shift_keycode = None
+        self._keymap_at = now
 
     def _sync(self) -> None:
         try:
@@ -218,6 +247,7 @@ class LinuxBackend:
 
     def _keycode_for_name(self, key: str | None) -> int:
         k = str(key or "").strip().lower()
+        self._refresh_keymap()
         if k in self._keycodes:
             return self._keycodes[k]
         sym = self._sym_for_key(k)
@@ -228,6 +258,7 @@ class LinuxBackend:
         return code
 
     def _mapping(self, code: int) -> tuple[int, ...]:
+        self._refresh_keymap()
         if code not in self._mapping_cache:
             maps = self.display.get_keyboard_mapping(int(code), 1)
             first = maps[0] if maps else ()
@@ -321,7 +352,7 @@ class LinuxBackend:
         return None
 
     def _type_char(self, ch: str) -> None:
-        if ch in "\n\r":
+        if ch == "\n":
             self._tap_keycode(self._keycode_for_name("return"))
             time.sleep(0.004)
             return
@@ -354,13 +385,18 @@ class LinuxBackend:
                 try:
                     self.display.change_keyboard_mapping(spare, [original])
                     self._sync()
+                    # The temporary remap must not leave a stale keymap row.
+                    self._mapping_cache[spare] = tuple(original)
                 except Exception:
-                    pass
+                    self._mapping_cache.pop(spare, None)
                 _remove_synthetic_key(spare)
                 time.sleep(0.003)
 
     def _type_text(self, text: str) -> None:
-        for ch in text:
+        # Normalize line endings here too: callers may post OSEvent directly
+        # (not only through plan_events), and CRLF must type one Return.
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        for ch in normalized:
             self._type_char(ch)
             self._touch()
 

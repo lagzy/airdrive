@@ -117,6 +117,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
+        # A cloned repo must not turn off masking of password managers.
+        "mask_sensitive_windows",
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
@@ -182,6 +184,26 @@ def check_base_url(vendor: str, url: str) -> None:
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
 
+# Common password managers / credential stores masked out of captured frames by
+# default (matched case-insensitively against process, WM_CLASS and app names).
+DEFAULT_SENSITIVE_WINDOW_APPS: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "lastpass",
+    "dashlane",
+    "protonpass",
+    "nordpass",
+    "enpass",
+    "keeper",
+    "roboform",
+    "seahorse",
+    "gnome-passwords",
+    "kwallet",
+    "kwalletmanager",
+)
+
 
 @dataclass
 class Config:
@@ -198,6 +220,10 @@ class Config:
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
+    # Mask sensitive application windows (password managers etc.) black before
+    # frames reach the change gate, model or logs. Fail closed when configured.
+    mask_sensitive_windows: bool = True
+    sensitive_window_apps: list[str] = field(default_factory=lambda: list(DEFAULT_SENSITIVE_WINDOW_APPS))
 
     # brain
     # 0: the mode's default, DRIVE_MAX_TURNS in Drive (and a live terminal
@@ -483,14 +509,20 @@ def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
 
 def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     """A working-directory config may hide more apps from capture, never fewer:
-    its exclude_bundle_ids joins the trusted list instead of replacing it (an
-    empty list would otherwise show a password manager in frames again)."""
+    its exclude_bundle_ids and sensitive_window_apps join the trusted lists
+    instead of replacing them (an empty list would otherwise show a password
+    manager in frames again)."""
     out = {}
     for key, value in data.items():
-        if str(key).replace("-", "_") == "exclude_bundle_ids":
+        name = str(key).replace("-", "_")
+        if name == "exclude_bundle_ids":
             trusted = cfg.exclude_bundle_ids
             more = _checked("exclude_bundle_ids", trusted, value)
             value = trusted + [b for b in more if b not in trusted]
+        elif name == "sensitive_window_apps":
+            trusted = cfg.sensitive_window_apps
+            more = _checked("sensitive_window_apps", trusted, value)
+            value = trusted + [a for a in more if a not in trusted]
         out[key] = value
     return out
 

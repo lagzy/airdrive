@@ -125,7 +125,7 @@ def test_stt_switch_checks_model_before_stopping_old_services(monkeypatch):
     monkeypatch.setattr(
         engine_mod.services,
         "ensure_services",
-        lambda log, wait_s, engine, model: (order.append(("start_services", engine, model)), "NEWPROC")[1],
+        lambda log, wait_s, engine, model, **kwargs: (order.append(("start_services", engine, model)), "NEWPROC")[1],
     )
     monkeypatch.setattr(
         engine_mod.services,
@@ -669,7 +669,7 @@ def test_handle_point_fails_closed_when_no_fresh_frame_or_refresh():
         return None
 
     engine._fresh_frame = none_frame
-    assert asyncio.run(engine._handle_point(parsed, "drive")) is False
+    assert asyncio.run(engine._handle_point(parsed, "drive")) is engine_mod.LocalOutcome.MISS
 
     first = Frame(b"frame", 100, 50, engine.clock.now(), 1)
     frames = [first, None]
@@ -690,7 +690,7 @@ def test_handle_point_fails_closed_when_no_fresh_frame_or_refresh():
     engine._read_ocr = empty_ocr
     engine._read_ocr_native = empty_native
     engine._read_uia = unexpected_uia
-    assert asyncio.run(engine._handle_point(parsed, "drive")) is False
+    assert asyncio.run(engine._handle_point(parsed, "drive")) is engine_mod.LocalOutcome.MISS
 
 
 # ------------------------------------------------------------------ G2 native OCR
@@ -795,7 +795,7 @@ def test_handle_point_and_find_label_retry_with_native_ocr():
     engine._active_killswitch = None
 
     parsed = SimpleNamespace(text="Save", action="point", raw="point at Save")
-    assert asyncio.run(engine._handle_point(parsed, "drive")) is True
+    assert asyncio.run(engine._handle_point(parsed, "drive")) is engine_mod.LocalOutcome.HANDLED
     assert native_calls == 1
     assert engine.bridge.draw_cmd.calls
 

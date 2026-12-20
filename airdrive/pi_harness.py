@@ -93,6 +93,64 @@ def pi_session_dir() -> Path:
     return Path.home() / ".airdrive" / "pi-sessions"
 
 
+PI_SESSION_KEEP_FILES = 6
+PI_SESSION_MAX_AGE_S = 14 * 24 * 60 * 60.0
+
+
+def prune_pi_sessions(
+    session_dir: Path | None = None,
+    *,
+    keep: int = PI_SESSION_KEEP_FILES,
+    max_age_s: float | None = PI_SESSION_MAX_AGE_S,
+    keep_active: str | None = None,
+) -> int:
+    """Delete old Pi session files, keeping the newest ``keep`` and the active one.
+
+    Best effort: individual stat/unlink failures are ignored. Returns the
+    number of session files removed.
+    """
+    directory = Path(session_dir) if session_dir is not None else pi_session_dir()
+    try:
+        entries = list(directory.glob("*.jsonl"))
+    except Exception:
+        return 0
+    active = None
+    if keep_active:
+        try:
+            active = str(Path(keep_active).resolve())
+        except Exception:
+            active = str(keep_active)
+    rows: list[tuple[float, Path]] = []
+    for path in entries:
+        try:
+            if not path.is_file():
+                continue
+            rows.append((path.stat().st_mtime, path))
+        except Exception:
+            continue
+    rows.sort(key=lambda item: item[0], reverse=True)
+    now = time.time()
+    keep_n = max(1, int(keep))
+    deleted = 0
+    for index, (mtime, path) in enumerate(rows):
+        try:
+            resolved = str(path.resolve())
+        except Exception:
+            resolved = str(path)
+        if active is not None and resolved == active:
+            continue
+        too_many = index >= keep_n
+        too_old = max_age_s is not None and max_age_s > 0 and (now - mtime) > float(max_age_s)
+        if not too_many and not too_old:
+            continue
+        try:
+            path.unlink()
+            deleted += 1
+        except Exception:
+            continue
+    return deleted
+
+
 def pi_models_path() -> Path:
     return pi_state_dir() / "models.json"
 
@@ -148,9 +206,19 @@ def pi_available() -> bool:
 
 
 def pi_thinking_level(model: str | None, effort: str | None) -> str:
-    """Map AirDrive's effort setting to a Pi thinking level."""
+    """Map AirDrive's effort setting to a Pi thinking level.
+
+    An empty/None effort means "use the model's own default": map it to the
+    catalog's ``default_effort`` for that model instead of accidentally
+    disabling thinking.
+    """
     mid = normalize_planner_model(model)
-    value = normalize_effort(mid, effort)
+    raw = "" if effort is None else str(effort).strip().lower()
+    if raw == "":
+        spec = PLANNER_MODELS.get(mid) or {}
+        default = str(spec.get("default_effort") or "").strip().lower()
+        return default if default in VALID_THINKING and default != "off" else "off"
+    value = normalize_effort(mid, raw)
     if value in ("", "none", "off"):
         return "off"
     return value if value in VALID_THINKING else "off"
@@ -261,6 +329,10 @@ def _child_env(*, model: str, effort: str) -> dict[str, str]:
     session_dir = pi_session_dir()
     cwd.mkdir(parents=True, exist_ok=True)
     session_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        prune_pi_sessions(session_dir)
+    except Exception:
+        pass
     models_path = ensure_models_json()
     state = pi_state_dir()
     state.mkdir(parents=True, exist_ok=True)
@@ -348,6 +420,10 @@ class PiService:
     async def ensure_started(self, *, model: str, effort: str) -> None:
         if self.started and self._fatal_error is None:
             return
+        try:
+            prune_pi_sessions(keep_active=self.session_file)
+        except Exception:
+            pass
         if self._closing:
             raise PiBridgeError("Pi service is closed")
         if not pi_available():
@@ -397,6 +473,10 @@ class PiService:
         self.ready_info = ready
         self.session_id = ready.get("sessionId")
         self.session_file = ready.get("sessionFile")
+        try:
+            prune_pi_sessions(keep_active=self.session_file)
+        except Exception:
+            pass
         _debug(f"sidecar ready session={self.session_id} model={ready.get('model')} tools={ready.get('tools')}")
 
     async def _send(self, record: dict[str, Any]) -> None:
@@ -659,6 +739,16 @@ class PiService:
         finally:
             self._abort_futures.pop(req_id, None)
 
+    async def restart(self, *, model: str, effort: str) -> None:
+        """Cleanly stop the sidecar and start a fresh one."""
+        await self.close()
+        self._fatal_error = None
+        self._stderr_tail.clear()
+        self.session_id = None
+        self.session_file = None
+        self.ready_info = {}
+        await self.ensure_started(model=model, effort=effort)
+
     async def close(self) -> None:
         self._closing = True
         proc = self._proc
@@ -776,6 +866,30 @@ class PiHarness:
         self._tool_errors = 0
         self._last_error: str | None = None
         self.takeovers = 0
+        self._turn_limit = 0
+        self._limit_reason: str | None = None
+        self._limit_status: str | None = None
+        self._last_tool_sig: str | None = None
+        self._repeat_count = 0
+        self._last_steer: tuple[str, float] | None = None
+        self._last_urgent_steer: tuple[str, float] | None = None
+        self._urgent_inflight: set[str] = set()
+        if host is not None:
+            binder = getattr(host, "set_limit_check", None)
+            if callable(binder):
+                try:
+                    binder(self._current_limit_reason)
+                except Exception:
+                    pass
+            else:
+                try:
+                    setattr(host, "limit_check", self._current_limit_reason)
+                except Exception:
+                    pass
+
+    def _current_limit_reason(self) -> str | None:
+        """Synchronous predicate bound to the tool host before dispatch."""
+        return self._limit_reason
 
     def _queue_late(self, text: str) -> None:
         """Remember an undelivered instruction for a follow-up task (raw text)."""
@@ -818,13 +932,20 @@ class PiHarness:
                     pass
             self.interrupt("speech steering")
             return
+        urgent = self._last_urgent_steer
+        if urgent is not None and urgent[0] == text and time.monotonic() - urgent[1] <= 6.0:
+            _debug(f"duplicate add_utterance after steer_urgent ignored: {text[:80]!r}")
+            return
+        if text in self._urgent_inflight:
+            _debug(f"duplicate add_utterance during steer_urgent ignored: {text[:80]!r}")
+            return
         steered = _steering_text(text)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             self._queue_late(text)
             return
-        record = {"raw": text, "resolved": False}
+        record = {"raw": text, "resolved": False, "ok": None}
         task = loop.create_task(self._steer(steered, record))
         self._steer_records[task] = record
         self._bg_tasks.add(task)
@@ -843,19 +964,69 @@ class PiHarness:
             if ack.get("ok"):
                 _debug(f"steer accepted: {text[:80]!r}")
                 record["resolved"] = True
+                record["ok"] = True
+                self._last_steer = (str(record.get("raw") or ""), time.monotonic())
                 return
             if ack.get("idle"):
                 _debug(f"steer idle; queued as follow-up: {record.get('raw', '')[:80]!r}")
             else:
                 _debug(f"steer failed: {ack.get('error')}")
             record["resolved"] = True
+            record["ok"] = False
             self._queue_late(str(record.get("raw") or ""))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _debug(f"steer exception: {exc}")
             record["resolved"] = True
+            record["ok"] = False
             self._queue_late(str(record.get("raw") or ""))
+
+    async def steer_urgent(self, text: str) -> bool:
+        """Deliver a mid-run steer directly and await Pi's acknowledgement.
+
+        Used for a differing final transcript: the caller can keep speculative
+        gating until this returns True. Unlike ``add_utterance`` this creates no
+        background task and queues nothing late itself; an already in-flight
+        identical steer is awaited rather than delivered twice.
+        """
+        raw = (text or "").strip()
+        if not raw or self._stopped:
+            return False
+        for task, record in list(self._steer_records.items()):
+            if record.get("resolved"):
+                continue
+            if str(record.get("raw") or "") != raw:
+                continue
+            if task.done():
+                return bool(record.get("ok"))
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return bool(record.get("ok"))
+            return bool(record.get("ok"))
+        last = self._last_steer
+        if last is not None and last[0] == raw and time.monotonic() - last[1] <= 6.0:
+            return True
+        self._urgent_inflight.add(raw)
+        try:
+            ack = await self.service.steer(text=_steering_text(raw))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        finally:
+            self._urgent_inflight.discard(raw)
+        if not isinstance(ack, dict):
+            return False
+        if ack.get("ok"):
+            now = time.monotonic()
+            self._last_steer = (raw, now)
+            self._last_urgent_steer = (raw, now)
+            return True
+        return False
 
     async def _settle_steers(self, timeout: float = 0.3) -> None:
         """Give in-flight steer requests a brief chance to ack at run end; any
@@ -1014,11 +1185,83 @@ class PiHarness:
                 images = []
         return frame, images
 
+    def _turn_budget(self) -> int:
+        """Tool-turn budget from the engine config, else a generous default."""
+        cfg = getattr(self.engine, "cfg", None)
+        turns_for = getattr(cfg, "turns_for", None)
+        if callable(turns_for):
+            try:
+                limit = int(turns_for(self.mode))
+                if limit > 0:
+                    return limit
+            except Exception:
+                pass
+        mode = str(self.mode or "drive").strip().lower()
+        return 30 if mode == "drive" else 20
+
+    def _command_count(self) -> int:
+        try:
+            return int(getattr(self.host, "tool_calls", 0) or 0)
+        except Exception:
+            return 0
+
+    def _limit_result(self, started: float) -> PiResult | None:
+        if not self._limit_reason:
+            return None
+        status = self._limit_status or "error"
+        return PiResult(
+            status=status,
+            summary=self._limit_reason,
+            error=self._limit_reason,
+            turns=self._turns,
+            commands=self._command_count(),
+            elapsed=time.monotonic() - started,
+        )
+
+    def _abort_limited(self, status: str, reason: str) -> None:
+        if self._limit_reason is not None:
+            return
+        self._limit_reason = reason
+        self._limit_status = status
+        self.interrupt(reason)
+
+    @staticmethod
+    def _tool_signature(ev: dict[str, Any]) -> str:
+        tool = str(ev.get("tool") or "")
+        args = ev.get("args")
+        if isinstance(args, (dict, list, tuple)):
+            try:
+                arg_text = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            except Exception:
+                arg_text = str(args)
+        else:
+            arg_text = str(args or "")
+        return f"{tool}\x00{arg_text}"
+
     def _on_event(self, ev: dict[str, Any]) -> None:
         kind = ev.get("kind")
         if kind == "tool_start":
             self._turns += 1
             _debug(f"tool_start {ev.get('tool')} {ev.get('args')}")
+            if self._limit_reason is None:
+                sig = self._tool_signature(ev)
+                if sig == self._last_tool_sig:
+                    self._repeat_count += 1
+                else:
+                    self._last_tool_sig = sig
+                    self._repeat_count = 1
+                if self._turn_limit > 0 and self._turns > self._turn_limit:
+                    self._abort_limited(
+                        "max_turns",
+                        f"Stopped: turn budget exceeded ({self._turn_limit} tool turns).",
+                    )
+                elif self._repeat_count >= 3:
+                    tool = str(ev.get("tool") or "tool")
+                    self._abort_limited(
+                        "error",
+                        f"Stopped: repeat loop — the same tool call ({tool}) repeated "
+                        f"{self._repeat_count} times in a row.",
+                    )
         elif kind == "tool_end":
             if ev.get("isError"):
                 self._tool_errors += 1
@@ -1062,18 +1305,28 @@ class PiHarness:
         self._stopped_event = asyncio.Event()
         self._late_utterances.clear()
         self._last_error = None
+        self._turns = 0
+        self._tool_errors = 0
+        self._turn_limit = self._turn_budget()
+        self._limit_reason = None
+        self._limit_status = None
+        self._last_tool_sig = None
+        self._repeat_count = 0
         _debug(f"task start mode={self.mode} model={self.model} effort={self.effort}")
         frame, images = await self._frame_image()
         prompt_text = self._compose_prompt(task_text, frame)
         self._watch_task = asyncio.create_task(self._watch_stop(), name="airdrive-pi-watch")
         try:
             if self._stopped or (self._stopped_event is not None and self._stopped_event.is_set()):
+                limited = self._limit_result(started)
+                if limited is not None:
+                    return limited
                 return PiResult(
                     status="stopped",
                     summary="",
                     error=None,
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             future = await self.service.start_prompt(
@@ -1112,13 +1365,15 @@ class PiHarness:
                         done = done2
                 except Exception:
                     pass
+            if self._limit_reason is not None:
+                return self._limit_result(started) or PiResult(status="error", error=self._limit_reason)
             if self._stopped_event.is_set() and future not in done:
                 return PiResult(
                     status="stopped",
                     summary="",
                     error=None,
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             if future not in done:
@@ -1129,19 +1384,21 @@ class PiHarness:
                     summary="Timed out",
                     error=f"Task exceeded {self.max_seconds:.0f}s",
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             try:
                 msg = future.result()
             except Exception as exc:
+                if self._limit_reason is not None:
+                    return self._limit_result(started) or PiResult(status="error", error=self._limit_reason)
                 if self._stopped:
                     return PiResult(
                         status="stopped",
                         summary="",
                         error=None,
                         turns=self._turns,
-                        commands=self.host.tool_calls,
+                        commands=self._command_count(),
                         elapsed=time.monotonic() - started,
                     )
                 return PiResult(
@@ -1149,7 +1406,7 @@ class PiHarness:
                     summary=f"Pi harness error: {exc}",
                     error=str(exc),
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             if not isinstance(msg, dict):
@@ -1158,10 +1415,12 @@ class PiHarness:
                     summary="Pi harness returned an invalid result",
                     error="invalid run_done record",
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             self._ingest_leftover_steering(msg)
+            if self._limit_reason is not None:
+                return self._limit_result(started) or PiResult(status="error", error=self._limit_reason)
             if msg.get("ok"):
                 text = " ".join(str(msg.get("text") or "").split()).strip()
                 summary = text or self.host.last_summary or "Done"
@@ -1172,7 +1431,7 @@ class PiHarness:
                     summary=summary,
                     error=None,
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             error_text = str(msg.get("error") or "Pi harness error")
@@ -1185,7 +1444,7 @@ class PiHarness:
                     summary="",
                     error=None,
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             return PiResult(
@@ -1193,20 +1452,22 @@ class PiHarness:
                 summary=f"Pi harness error: {error_text}"[:500],
                 error=error_text,
                 turns=self._turns,
-                commands=self.host.tool_calls,
+                commands=self._command_count(),
                 elapsed=time.monotonic() - started,
             )
         except asyncio.CancelledError:
             await self._abort_sidecar()
             raise
         except Exception as exc:
+            if self._limit_reason is not None:
+                return self._limit_result(started) or PiResult(status="error", error=self._limit_reason)
             if self._stopped:
                 return PiResult(
                     status="stopped",
                     summary="",
                     error=None,
                     turns=self._turns,
-                    commands=self.host.tool_calls,
+                    commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
             return PiResult(
@@ -1214,7 +1475,7 @@ class PiHarness:
                 summary=f"Pi harness error: {exc}"[:500],
                 error=str(exc),
                 turns=self._turns,
-                commands=self.host.tool_calls,
+                commands=self._command_count(),
                 elapsed=time.monotonic() - started,
             )
         finally:
@@ -1245,7 +1506,7 @@ class PiHarness:
             except Exception:
                 pass
             _debug(
-                f"task end tools={self.host.tool_calls} elapsed={time.monotonic() - started:.2f}s"
+                f"task end tools={self._command_count()} elapsed={time.monotonic() - started:.2f}s"
             )
 
     def take_late_utterances(self) -> list[str]:

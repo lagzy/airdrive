@@ -36,7 +36,9 @@ def encode_jpeg(img: Image.Image, quality: int = 70) -> bytes:
 
 
 def thumbnail(img: Image.Image) -> Image.Image:
-    return img.convert("L").resize(THUMB, Image.Resampling.BILINEAR)
+    # Resize while still RGB (much less work than converting a full-resolution
+    # frame to grayscale first), then drop color on the tiny thumbnail.
+    return img.resize(THUMB, Image.Resampling.BILINEAR).convert("L")
 
 
 def diff_score(a: Image.Image | None, b: Image.Image) -> float:

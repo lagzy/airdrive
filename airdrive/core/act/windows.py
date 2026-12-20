@@ -111,6 +111,11 @@ def normalize_absolute(x: float, y: float, left: int, top: int, width: int, heig
 # (clients/windows/src/keys.rs TYPE_GAP_MS, public #939).
 TYPE_GAP_S = 0.015
 
+# A cursor move and the button press must be separate SendInput calls with a
+# short settle: combining them in one call lets some targets see the click at
+# the previous pointer position (or before hover state is processed).
+MOUSE_SETTLE_S = 0.010
+
 # Canonical key names from act/keys.py -> Windows virtual-key codes.
 VK_NAMES: dict[str, int] = {}
 for _ch in "abcdefghijklmnopqrstuvwxyz":
@@ -233,6 +238,15 @@ class WindowsBackend:
             time.sleep(e.ms / 1000.0)
             return
         if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
+            if e.kind == "mouse_down" and e.x is not None and e.y is not None:
+                if e.button not in BUTTON_DOWN:
+                    raise ValueError(f"unknown mouse button {e.button!r}")
+                # Position the cursor first, let the target process the move,
+                # then press in its own SendInput call.
+                self._dispatch(self._move_inputs(e.x, e.y))
+                time.sleep(MOUSE_SETTLE_S)
+                self._dispatch([_mouse_input(BUTTON_DOWN[e.button])])
+                return
             inputs: list[INPUT] = []
             # Mouse down/up and scroll act at the cursor: position it first when
             # the event carries coordinates, matching QuartzBackend's placement.

@@ -898,6 +898,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
+    from .capture import window_mask
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
     from .capture.displays import cursor_position, pick_display
@@ -939,6 +940,7 @@ async def _run_async(args, cfg: Config) -> int:
     try:
         display = pick_display(cfg.display)
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        masker = window_mask.make_masker(cfg)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
         tele.close()
@@ -965,6 +967,7 @@ async def _run_async(args, cfg: Config) -> int:
         jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
+        masker=masker,
     )
     unit = "px" if sys.platform == "win32" else "pt"
     out(
@@ -1404,7 +1407,17 @@ def cmd_bench(args) -> int:
     grabs, encs, sizes = [], [], []
     for _ in range(args.n):
         t0 = time.perf_counter()
-        img = backend.grab(display, cfg.max_edge)
+        grab_fresh = getattr(backend, "grab_fresh", None)
+        img = (
+            grab_fresh(display, cfg.max_edge)
+            if callable(grab_fresh)
+            else backend.grab(display, cfg.max_edge)
+        )
+        if img is None:
+            img = backend.grab(display, cfg.max_edge)
+        if img is None:
+            print("capture backend returned no frame", file=sys.stderr)
+            return 2
         t1 = time.perf_counter()
         jpeg = encode_jpeg(img, cfg.jpeg_quality)
         t2 = time.perf_counter()

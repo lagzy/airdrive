@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -1313,6 +1314,123 @@ class WarningBadge(QWidget):
         p.end()
 
 
+_STEP_LINE_RE = re.compile(r"^\s*\d+\s*[.)]\s+\S")
+
+
+def _sequence_step_count(text: str) -> int:
+    """Count compact numbered steps in a confirmation body (2+ => sequence)."""
+    count = sum(1 for line in str(text or "").splitlines() if _STEP_LINE_RE.match(line))
+    return count if count >= 2 else 0
+
+
+class _ConfirmBody(QScrollArea):
+    """Capped-height scrollable body for confirm command / sequence text."""
+
+    MAX_HEIGHT = 220
+    MIN_HEIGHT = 34
+    # Panel card inner width minus ConfirmCard margins and its 1px border.
+    FALLBACK_WIDTH = PANEL_CARD_W - 40 - 28 - 2
+    _BODY_MARGIN = 8
+    _BORDER = 1
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("confirmBodyScroll")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(
+            "QScrollArea#confirmBodyScroll { background: #fffdfa; "
+            "border: 1px solid rgba(27, 28, 32, 0.08); border-radius: 9px; }"
+            "QScrollArea#confirmBodyScroll > QWidget > QWidget { background: transparent; }"
+            "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
+            "QScrollBar::handle:vertical { background: rgba(27, 28, 32, 0.20); "
+            "border-radius: 4px; min-height: 24px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+        self.viewport().setAutoFillBackground(False)
+        content = QWidget(self)
+        content.setObjectName("confirmBodyContent")
+        content.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        content_lay = QVBoxLayout(content)
+        content_lay.setContentsMargins(self._BODY_MARGIN, self._BODY_MARGIN,
+                                       self._BODY_MARGIN, self._BODY_MARGIN)
+        content_lay.setSpacing(0)
+        self.cmd = QLabel("", content)
+        self.cmd.setFont(_mono_font(10.0, QFont.Weight.Normal))
+        self.cmd.setWordWrap(True)
+        self.cmd.setMinimumWidth(0)
+        self.cmd.setTextFormat(Qt.TextFormat.PlainText)
+        self.cmd.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.cmd.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.cmd.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.cmd.setStyleSheet(
+            "QLabel { background: transparent; border: none; padding: 0; color: #1b1c20; }"
+        )
+        content_lay.addWidget(self.cmd)
+        self.setWidget(content)
+        self._last_width = -1
+        self._sync_height()
+
+    def _chrome_width(self) -> int:
+        return 2 * (self._BORDER + self._BODY_MARGIN)
+
+    def _desired_height(self, width: int) -> int:
+        total_w = int(width) if width > 0 else (
+            self.width() if self.width() > 0 else self.FALLBACK_WIDTH
+        )
+        text_w = max(60, total_w - self._chrome_width())
+        if self.cmd.isHidden() or not self.cmd.text():
+            text_h = self.cmd.sizeHint().height()
+        else:
+            text_h = self.cmd.heightForWidth(text_w)
+            if text_h < 0:
+                text_h = self.cmd.sizeHint().height()
+        content_h = int(math.ceil(max(1, text_h))) + 2 * self._BODY_MARGIN + 2 * self._BORDER
+        return max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, content_h))
+
+    def _sync_height(self) -> None:
+        desired = self._desired_height(self.width() if self.width() > 0 else self.FALLBACK_WIDTH)
+        if (self.minimumHeight() != desired or self.maximumHeight() != desired
+                or self.height() != desired):
+            self.setFixedHeight(desired)
+
+    def set_text(self, text: str) -> None:
+        self.cmd.setText(text)
+        self.cmd.setVisible(True)
+        self._last_width = -1
+        self._sync_height()
+        self.updateGeometry()
+        try:
+            self.verticalScrollBar().setValue(0)
+        except Exception:
+            pass
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        w = self.width() if self.width() > 0 else self.FALLBACK_WIDTH
+        return QSize(self.FALLBACK_WIDTH, self._desired_height(w))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(120, self.MIN_HEIGHT)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._desired_height(int(width))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.width() > 0 and self.width() != self._last_width:
+            self._last_width = self.width()
+            self._sync_height()
+            self.updateGeometry()
+
+
 class ConfirmCard(QFrame):
     cancel_clicked = Signal()
     allow_clicked = Signal()
@@ -1325,36 +1443,35 @@ class ConfirmCard(QFrame):
             "QFrame#confirmCard { background-color: #fff5ed; "
             "border: 1px solid rgba(243, 162, 78, 0.42); border-radius: 14px; }"
         )
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 11, 14, 12)
-        lay.setSpacing(8)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 11, 14, 12)
+        layout.setSpacing(8)
         head = QHBoxLayout()
         head.setSpacing(8)
         self.badge = WarningBadge(22, self)
+        self.badge.setAccessibleName("Warning")
         self.title = _label("Allow this action?", 12.5, QFont.Weight.DemiBold, INK, parent=self)
+        self.title.setMinimumWidth(0)
         self.countdown = _label("Auto-decline", 11.0, QFont.Weight.DemiBold, "#915413", parent=self)
         self.countdown.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.countdown.setAccessibleName("Auto-decline countdown")
+        self.countdown.setToolTip(
+            "Seconds remaining before this request is declined automatically"
+        )
         head.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
         head.addWidget(self.title, 0, Qt.AlignmentFlag.AlignVCenter)
         head.addStretch(1)
         head.addWidget(self.countdown, 0, Qt.AlignmentFlag.AlignVCenter)
-        lay.addLayout(head)
+        layout.addLayout(head)
 
-        self.cmd = QLabel("", self)
-        self.cmd.setFont(_mono_font(10.0, QFont.Weight.Normal))
-        self.cmd.setWordWrap(True)
-        self.cmd.setMinimumWidth(0)
-        self.cmd.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.cmd.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.cmd.setStyleSheet(
-            "QLabel { background: #fffdfa; border: 1px solid rgba(27, 28, 32, 0.08); "
-            "border-radius: 9px; padding: 8px 10px; color: #1b1c20; }"
-        )
-        lay.addWidget(self.cmd)
+        self.cmd_body = _ConfirmBody(self)
+        self.cmd = self.cmd_body.cmd
+        layout.addWidget(self.cmd_body)
 
         self.reason = _label("", 11.0, QFont.Weight.Normal, "#6a6c74", wrap=True, parent=self)
+        self.reason.setAccessibleName("Reason for confirmation")
         self.reason.setVisible(False)
-        lay.addWidget(self.reason)
+        layout.addWidget(self.reason)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
@@ -1367,13 +1484,45 @@ class ConfirmCard(QFrame):
         btns.addStretch(1)
         btns.addWidget(self.cancel_btn)
         btns.addWidget(self.allow_btn)
-        lay.addLayout(btns)
+        layout.addLayout(btns)
+        self.sequence_count = 0
+        self._apply_confirmation_labels(0)
+
+    def _apply_confirmation_labels(self, count: int) -> None:
+        if count >= 2:
+            title = f"Allow these {count} steps?"
+            self.setAccessibleName(f"Confirm {count}-step sequence")
+            self.setToolTip(f"Review and approve the {count}-step sequence")
+            self.cmd_body.setAccessibleName(f"{count} steps to confirm")
+            self.cmd_body.setToolTip(
+                f"Scroll to review all {count} steps before allowing"
+            )
+            self.allow_btn.setAccessibleName(f"Allow all {count} steps")
+            self.allow_btn.setToolTip(f"Approve and run all {count} steps")
+        else:
+            title = "Allow this action?"
+            self.setAccessibleName("Confirm action")
+            self.setToolTip("Review and approve this action")
+            self.cmd_body.setAccessibleName("Command to confirm")
+            self.cmd_body.setToolTip("Review the command before allowing it")
+            self.allow_btn.setAccessibleName("Allow action")
+            self.allow_btn.setToolTip("Approve and run this action")
+        self.title.setText(title)
+        self.title.setAccessibleName(title)
+        self.title.setToolTip(title)
+        self.cancel_btn.setAccessibleName("Cancel")
+        self.cancel_btn.setToolTip("Decline this request without running it")
+        self.reason.setToolTip("Why AirDrive is asking for approval")
 
     def set_content(self, cmd_text: str, reason: str) -> None:
-        self.cmd.setText(cmd_text if cmd_text else "(no command)")
-        self.cmd.setVisible(True)
+        text = str(cmd_text) if cmd_text else "(no command)"
+        count = _sequence_step_count(text)
+        self.sequence_count = count
+        self._apply_confirmation_labels(count)
+        self.cmd_body.set_text(text)
         self.reason.setText(str(reason or ""))
         self.reason.setVisible(bool(str(reason or "").strip()))
+        self.updateGeometry()
 
     def set_remaining(self, seconds: int) -> None:
         self.countdown.setText(f"Auto-decline in {max(0, int(seconds))}s")
@@ -2561,6 +2710,7 @@ class AskPanel(QWidget):
         self.confirm_card.setVisible(False)
         self._relayout()
         self.confirm_card.cancel_btn.clearFocus()
+        self.confirm_card.cmd_body.clearFocus()
         self.hide_panel()
         self.confirm_reply.emit(bool(allow))
 
@@ -2730,6 +2880,7 @@ class AskPanel(QWidget):
             self.confirm_card.setVisible(False)
             try:
                 self.confirm_card.cancel_btn.clearFocus()
+                self.confirm_card.cmd_body.clearFocus()
             except Exception:
                 pass
             self.confirm_reply.emit(False)

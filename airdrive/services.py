@@ -14,12 +14,16 @@ The STT engine/model is chosen at start with AIRDRIVE_STT_ENGINE/AIRDRIVE_STT_MO
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import importlib.util
 import json
 import os
+import posixpath
 import queue
 import secrets
+import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -35,6 +39,8 @@ TOKEN_PATH = Path.home() / ".airdrive" / "service_token"
 DEFAULT_STT_ENGINE = "parakeet"
 DEFAULT_STT_MODEL = "parakeet-tdt-0.6b-v2-int8"
 LOG_ROTATE_BYTES = 2 * 1024 * 1024
+# Optional override for tests/integrators; otherwise <SERVICES_DIR>/server.pid.
+PID_PATH: Path | None = None
 
 # Environment passed to the services child process: system/paths, locale,
 # AIRDRIVE_* knobs and (only when explicitly set) OPENCODE_GO_API_KEY. Other
@@ -221,6 +227,206 @@ def _tail(path: Path, n: int = 400) -> str:
         return ""
 
 
+def _pid_path() -> Path:
+    return Path(PID_PATH) if PID_PATH is not None else SERVICES_DIR / "server.pid"
+
+
+def _normalize_language(language: str | None) -> str:
+    raw = str(language or "").strip().lower().replace("_", "-")
+    base = raw.split("-", 1)[0]
+    if base in ("", "auto", "detect"):
+        return ""
+    if len(base) in (2, 3) and base.isalpha() and base.isascii():
+        return base
+    return ""
+
+
+def server_build_id(path: Path | None = None) -> str:
+    """SHA-256 of the installed services/server.py, or "" when it is missing."""
+    target = Path(path) if path is not None else SERVICES_DIR / "server.py"
+    try:
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        # os.kill(pid, 0) on Windows can deliver a console control event;
+        # query the process handle directly instead.
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_pid(pid: int, timeout: float = 5.0) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not _pid_alive(pid):
+        return True
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, creationflags=0x08000000,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def _windows_process_text(pid: int) -> str | None:
+    script = (
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' "
+        "-ErrorAction SilentlyContinue; if ($p) { "
+        "Write-Output ([string]$p.ExecutablePath); Write-Output ([string]$p.CommandLine) }"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=8, creationflags=0x08000000,
+        )
+    except Exception:
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    return str(getattr(proc, "stdout", "") or "")
+
+
+def _proc_cmdline_text(pid: int) -> str | None:
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return None
+    text = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    return text or None
+
+
+def _ps_process_text(pid: int) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    text = str(getattr(proc, "stdout", "") or "").strip()
+    return text or None
+
+
+def _posix_process_text(pid: int) -> str | None:
+    text = _proc_cmdline_text(pid)
+    if text is not None:
+        return text
+    return _ps_process_text(pid)
+
+
+def _cmdline_matches_server(text: str | None, server_path: Path | None = None) -> bool:
+    """Argv check: exact expected server.py path or .../airdrive-services/server.py."""
+    if not text:
+        return False
+    expected = Path(server_path) if server_path is not None else SERVICES_DIR / "server.py"
+    candidates: set[str] = set()
+    for raw in (str(expected), str(expected.resolve(strict=False))):
+        candidates.add(posixpath.normpath(raw.replace("\\", "/")))
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.split()
+    for token in tokens:
+        clean = token.strip().strip("\"'")
+        if not clean or clean.startswith("-"):
+            continue
+        norm = posixpath.normpath(clean.replace("\\", "/"))
+        if norm in candidates:
+            return True
+        if (posixpath.basename(norm) == "server.py"
+                and posixpath.basename(posixpath.dirname(norm)) == "airdrive-services"):
+            return True
+    flat = text.replace("\\", "/")
+    bounds = " \t\r\n\"'"
+    for needle in (*candidates, "airdrive-services/server.py"):
+        if not needle:
+            continue
+        start = 0
+        while True:
+            idx = flat.find(needle, start)
+            if idx < 0:
+                break
+            before_ok = idx == 0 or flat[idx - 1] in bounds
+            end = idx + len(needle)
+            after_ok = end == len(flat) or flat[end] in bounds
+            if before_ok and after_ok:
+                return True
+            start = idx + 1
+    return False
+
+
+def _pid_is_airdrive_server(pid: int, server_path: Path | None = None) -> bool:
+    """True only when the live PID's command line identifies our server."""
+    if pid <= 0:
+        return False
+    expected = Path(server_path) if server_path is not None else SERVICES_DIR / "server.py"
+    if sys.platform == "win32":
+        text = _windows_process_text(pid)
+        if text is None:
+            return False
+        norm = os.path.normcase(text).replace("\\", "/")
+        expected_norm = os.path.normcase(
+            os.path.normpath(str(expected))).replace("\\", "/")
+        if expected_norm and expected_norm in norm:
+            return True
+        return "airdrive-services/server.py" in norm
+    return _cmdline_matches_server(_posix_process_text(pid), expected)
+
+
 def _wait_up(timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -271,7 +477,32 @@ def spawn_stop_all_servers() -> None:
 
 
 def stop_all_servers() -> None:
-    """Stop any airdrive-services/server.py processes (ours or stale ones)."""
+    """Stop any airdrive-services/server.py processes (ours or stale ones).
+
+    The PID file written by the server is tried first, but only after the
+    live process command line proves it is our server; otherwise an unrelated
+    process that reused the PID is left alone and the verified platform scan
+    runs as the fallback for servers started before PID files existed.
+    """
+    path = _pid_path()
+    pid: int | None = None
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid is not None:
+        alive = pid > 0 and pid != os.getpid() and _pid_alive(pid)
+        if alive and _pid_is_airdrive_server(pid):
+            if _terminate_pid(pid):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                return
+        try:
+            path.unlink()
+        except OSError:
+            pass
     if sys.platform != "win32":
         try:
             subprocess.run(["pkill", "-f", "airdrive-services/server.py"],
@@ -318,7 +549,8 @@ def _minimal_env() -> dict[str, str]:
     return env
 
 
-def _service_env(engine: str, model: str, token: str) -> dict[str, str]:
+def _service_env(engine: str, model: str, token: str,
+                 language: str | None = None) -> dict[str, str]:
     env = _minimal_env()
     go_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
     if go_key:
@@ -327,7 +559,7 @@ def _service_env(engine: str, model: str, token: str) -> dict[str, str]:
         "AIRDRIVE_STT_ENGINE": engine,
         "AIRDRIVE_STT_MODEL": model,
         "AIRDRIVE_STT_THREADS": "4",
-        "AIRDRIVE_STT_LANGUAGE": "en",
+        "AIRDRIVE_STT_LANGUAGE": _normalize_language(language) or "en",
         "AIRDRIVE_STT_PORT": str(STT_PORT),
         "AIRDRIVE_PROXY_PORT": str(PROXY_PORT),
         "AIRDRIVE_SERVICE_TOKEN": token,
@@ -509,7 +741,8 @@ def ensure_model_ready(engine: str, log=None, cancel_check=None) -> None:
 
 def ensure_services(log=None, wait_s: float = 50.0,
                     engine: str = DEFAULT_STT_ENGINE,
-                    model: str = DEFAULT_STT_MODEL) -> subprocess.Popen | None:
+                    model: str = DEFAULT_STT_MODEL,
+                    language: str | None = None) -> subprocess.Popen | None:
     """Ensure local STT runs `engine`/`model` and the Go proxy answers.
 
     Returns the child process when this call started it, else None. A stale,
@@ -525,15 +758,24 @@ def ensure_services(log=None, wait_s: float = 50.0,
         token = service_token(create=True)
     except TypeError:
         token = service_token()
+    desired_language = _normalize_language(language) or "en"
+    expected_build = server_build_id()
 
     def matches() -> bool:
         cur = current_stt_model()
         if cur is None or cur != model:
             return False
         info = health_info()
-        if isinstance(info, dict):
-            reported = str(info.get("engine") or "").strip().lower()
-            if reported and reported != _engine_name(engine):
+        if not isinstance(info, dict):
+            return False
+        if expected_build and str(info.get("build_id") or "") != expected_build:
+            return False
+        reported = str(info.get("engine") or "").strip().lower()
+        if reported and reported != _engine_name(engine):
+            return False
+        if "language" in info:
+            reported_lang = _normalize_language(info.get("language"))
+            if (reported_lang or "en") != desired_language:
                 return False
         return True
 
@@ -562,14 +804,14 @@ def ensure_services(log=None, wait_s: float = 50.0,
     if not server.is_file() or not py.is_file():
         raise RuntimeError(f"local services missing at {SERVICES_DIR}")
 
-    env = _service_env(engine, model, token)
+    env = _service_env(engine, model, token, language)
     out_path = SERVICES_DIR / "services.log"
     err_path = SERVICES_DIR / "services.log.err"
     _rotate_log(out_path)
     _rotate_log(err_path)
     out = open(out_path, "ab", buffering=0)
     err = open(err_path, "ab", buffering=0)
-    say(f"starting local speech + proxy services ({engine}/{model})…")
+    say(f"starting local speech + proxy services ({engine}/{model}, {desired_language})…")
     popen_kwargs: dict = {}
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW

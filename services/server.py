@@ -22,12 +22,14 @@ AIRDRIVE_STT_THREADS (4), AIRDRIVE_STT_LANGUAGE (en), AIRDRIVE_STT_PORT (8178), 
 AIRDRIVE_GIGAAM_DIR (package dir, default models/gigaam-v4-rnnt-int8/rnnt),
 AIRDRIVE_MIMO_BASE_URL (default GO_BASE), OPENCODE_GO_API_KEY (for mimo).
 """
-import hmac, io, json, os, secrets, sys, threading, time, uuid
+import hashlib, hmac, io, json, os, posixpath, secrets, shlex, signal, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SERVICES_DIR = Path(os.environ.get("AIRDRIVE_SERVICES_DIR") or (Path.home() / "airdrive-services"))
+PID_PATH = None  # optional override; defaults to <SERVICES_DIR>/server.pid
 STT_PORT = int(os.environ.get("AIRDRIVE_STT_PORT", "8178"))
 PROXY_PORT = int(os.environ.get("AIRDRIVE_PROXY_PORT", "8179"))
 GO_BASE = "https://opencode.ai/inference/go/openai/v1"
@@ -35,6 +37,14 @@ TOKEN_PATH = Path.home() / ".airdrive" / "service_token"
 _TOKEN_LOCK = threading.Lock()
 MAX_PROXY_CONCURRENCY = 8
 SESSION_ID = "airdrive-" + uuid.uuid4().hex[:32]
+try:
+    # Captured at import: a running old process must keep reporting its own
+    # build even after server.py on disk is replaced by an update.
+    BUILD_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+except OSError:
+    BUILD_ID = ""
+PRIORITY_RANK = {"final": 0, "early": 1, "partial": 2}
+STALE_TTL_S = 30.0
 # MiMo's audio-native chat model transcribes most accurately with explicit
 # verbatim rules and the desktop/technical vocabulary this assistant hears.
 # A compact vocabulary list fixes capitalization/spelling (AirDrive, Paint,
@@ -70,6 +80,23 @@ def mimo_prompt(language: str = "") -> str:
     else:
         hint = f" The spoken language is {name}; transcribe the {name} speech in {name}."
     return MIMO_PROMPT + hint
+
+
+def _normalize_language(language: str | None) -> str:
+    raw = str(language or "").strip().lower().replace("_", "-")
+    base = raw.split("-", 1)[0]
+    if base in ("", "auto", "detect"):
+        return ""
+    if len(base) in (2, 3) and base.isalpha() and base.isascii():
+        return base
+    return ""
+
+
+def normalize_priority(raw: object, default: str = "final") -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return default
+    return text if text in PRIORITY_RANK else "partial"
 _MIMO_CLIENT = None
 _MIMO_CLIENT_LOCK = threading.Lock()
 _PROXY_CLIENT = None
@@ -231,6 +258,7 @@ class STTEngine:
         self.model_name = os.environ.get("AIRDRIVE_STT_MODEL", default_model)
         self.device = "cpu"
         self.compute = "int8"
+        self.language = _normalize_language(os.environ.get("AIRDRIVE_STT_LANGUAGE", "en")) or "en"
         self.recognizer = None
         if self.engine == "cohere":
             self._load_cohere()
@@ -259,7 +287,7 @@ class STTEngine:
             decoder=os.path.join(d, "decoder.onnx"),
             tokens=os.path.join(d, "tokens.txt"),
             num_threads=threads,
-            language=os.environ.get("AIRDRIVE_STT_LANGUAGE", "en"),
+            language=self.language,
             provider="cpu")
         self.device, self.compute = "cpu", "int8"
         log(f"STT loaded {self.model_name} via sherpa-onnx (cohere) threads={threads} "
@@ -352,7 +380,8 @@ class STTEngine:
         except Exception:
             pass
 
-    def _transcribe_mimo(self, wav_bytes: bytes, language: str = "") -> tuple[str, float]:
+    def _transcribe_mimo(self, wav_bytes: bytes, language: str = "",
+                         on_delta=None) -> tuple[str, float]:
         """Full-context transcription by mimo-v2.6-pro on OpenCode Go.
 
         Uses the domain/literal prompt plus a language hint when `language` is
@@ -443,6 +472,8 @@ class STTEngine:
                     delta = (choices[0].get("delta") or {}).get("content") or ""
                     if delta:
                         parts.append(delta)
+                        if on_delta is not None:
+                            on_delta(delta)
         return "".join(parts).strip(), time.perf_counter() - t0
 
     @staticmethod
@@ -581,6 +612,23 @@ class STTEngine:
                 return self._transcribe_gigaam(wav_bytes)
             return self._transcribe_sherpa(wav_bytes)
 
+    def transcribe_stream(self, wav_bytes: bytes, language: str = "",
+                          on_delta=None, *, on_partial=None) -> tuple[str, float]:
+        """Like transcribe(), forwarding real token deltas when available.
+
+        MiMo streams token deltas from the cloud response; offline engines
+        decode the whole utterance and leave the final SSE event to the handler."""
+        raw = (language or "").strip()
+        if on_delta is None and on_partial is not None:
+            accumulated: list[str] = []
+
+            def on_delta(delta: str):
+                accumulated.append(delta)
+                return on_partial("".join(accumulated))
+        if self.engine == "mimo":
+            return self._transcribe_mimo(wav_bytes, raw, on_delta=on_delta)
+        return self.transcribe(wav_bytes, language)
+
 
 ENGINE: STTEngine | None = None
 
@@ -611,6 +659,146 @@ def parse_multipart(body: bytes, content_type: str) -> dict[str, bytes]:
     return out
 
 
+class STTScheduler:
+    """Priority admission (final > early > partial) with stale-partial skipping.
+
+    Only one request decodes at a time for local engines via the engine's own
+    decode lock; granting slots in priority order keeps a waiting final ahead
+    of queued partials. MiMo uses a concurrent scheduler so a cloud partial
+    still in flight never delays the final."""
+
+    def __init__(self, max_active: int = 1):
+        self._cv = threading.Condition()
+        self._max_active = max(1, int(max_active))
+        self._active = 0
+        self._waiting: list[dict] = []
+        self._order = 0
+        self._utterances: dict[str, dict] = {}
+
+    def _prune_locked(self) -> None:
+        now = time.monotonic()
+        for uid in list(self._utterances):
+            if now - self._utterances[uid]["ts"] > STALE_TTL_S:
+                del self._utterances[uid]
+        if len(self._utterances) > 64:
+            oldest = sorted(self._utterances, key=lambda u: self._utterances[u]["ts"])
+            for uid in oldest[:-64]:
+                del self._utterances[uid]
+
+    def _state_locked(self, uid: str) -> dict:
+        st = self._utterances.get(uid)
+        if st is None:
+            st = {"final": False, "max_seq": 0, "ts": time.monotonic()}
+            self._utterances[uid] = st
+        st["ts"] = time.monotonic()
+        return st
+
+    def admit(self, priority: str, utterance_id: str = "", partial_seq: int = 0):
+        """Register a request, or return None when it is a stale partial."""
+        win = normalize_priority(priority)
+        uid = str(utterance_id or "")
+        try:
+            seq = int(partial_seq or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        with self._cv:
+            self._prune_locked()
+            if win == "partial" and uid:
+                st = self._utterances.get(uid)
+                if st is not None:
+                    if st["final"] or seq < st["max_seq"]:
+                        return None
+                st = self._state_locked(uid)
+                if seq > st["max_seq"]:
+                    st["max_seq"] = seq
+            elif uid:
+                st = self._state_locked(uid)
+                if win == "final":
+                    st["final"] = True
+            # Refresh/cap after touching this utterance so reused IDs expire
+            # promptly and the table never grows without bound.
+            self._prune_locked()
+            self._order += 1
+            token = {
+                "rank": PRIORITY_RANK[win],
+                "order": self._order,
+                "priority": win,
+                "uid": uid,
+                "seq": seq,
+                "granted": False,
+            }
+            self._waiting.append(token)
+            self._cv.notify_all()
+            return token
+
+    def acquire(self, token, timeout: float | None = None) -> bool:
+        """Wait until `token` is the highest-priority waiter with a free slot."""
+        if token is None:
+            return False
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cv:
+            while True:
+                if token["priority"] == "partial" and token["uid"]:
+                    st = self._utterances.get(token["uid"])
+                    if st is not None and (st["final"] or token["seq"] < st["max_seq"]):
+                        if token in self._waiting:
+                            self._waiting.remove(token)
+                        self._cv.notify_all()
+                        return False
+                if token["granted"]:
+                    return True
+                if self._waiting and self._active < self._max_active:
+                    best = min(self._waiting, key=lambda t: (t["rank"], t["order"]))
+                    if best is token:
+                        self._waiting.remove(token)
+                        token["granted"] = True
+                        self._active += 1
+                        self._cv.notify_all()
+                        return True
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    if token in self._waiting:
+                        self._waiting.remove(token)
+                    self._cv.notify_all()
+                    return False
+                self._cv.wait(0.05 if remaining is None else min(0.05, remaining))
+
+    def release(self, token) -> None:
+        if not token or not token.get("granted"):
+            return
+        with self._cv:
+            token["granted"] = False
+            self._active = max(0, self._active - 1)
+            self._cv.notify_all()
+
+
+STT_QUEUE = STTScheduler(max_active=1)
+MIMO_STT_QUEUE = STTScheduler(max_active=6)
+
+
+def _stt_queue(engine) -> STTScheduler:
+    if getattr(engine, "engine", "") == "mimo":
+        return MIMO_STT_QUEUE
+    return STT_QUEUE
+
+
+def _field_text(fields: dict[str, bytes], name: str, default: str = "") -> str:
+    raw = fields.get(name)
+    if raw is None:
+        return default
+    return raw.decode("utf-8", "replace").strip()
+
+
+def _field_int(fields: dict[str, bytes], name: str, default: int = 0) -> int:
+    raw = _field_text(fields, name, "")
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 class STTHandler(_AuthHandler):
     timeout = 60
 
@@ -625,21 +813,100 @@ class STTHandler(_AuthHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _sse_headers(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _sse(self, obj) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.wfile.write(b"data: " + data + b"\n\n")
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+
+    def _log_stt(self, wav: bytes, language: str, text: str, secs: float) -> None:
+        st = getattr(ENGINE, "last_stats", None) or {}
+        log(f"STT {len(wav)//1024}KiB {st.get('dur', 0):.2f}s rms={st.get('rms', 0):.3f} "
+            f"gain={st.get('gain', 0):.2f} lang={language} -> {secs:.2f}s {stt_log_summary(text)}")
+
     def do_GET(self):
         if not self._require_auth():
             return
-        if urlsplit(self.path).path in ("/health", "/v1/models", "/v1"):
+        path = urlsplit(self.path).path
+        if path in ("/health", "/v1/models", "/v1"):
             eng = ENGINE
             engine_name = getattr(eng, "engine", "") or ""
             compute = getattr(eng, "compute", "") or ""
-            self._json(200, {"object": "list", "data": [],
-                             "model": getattr(eng, "model_name", None),
-                             "device": getattr(eng, "device", None),
-                             "compute": compute, "engine": engine_name,
-                             "cloud": compute == "cloud" or engine_name == "mimo",
-                             "ok": True})
+            payload = {"object": "list", "data": [],
+                       "model": getattr(eng, "model_name", None),
+                       "device": getattr(eng, "device", None),
+                       "compute": compute, "engine": engine_name,
+                       "cloud": compute == "cloud" or engine_name == "mimo",
+                       "ok": True}
+            if path == "/health":
+                language = (getattr(eng, "language", None)
+                            or _normalize_language(os.environ.get("AIRDRIVE_STT_LANGUAGE", "en"))
+                            or "en")
+                payload["build_id"] = BUILD_ID
+                payload["language"] = language
+            self._json(200, payload)
         else:
             self._json(404, {"error": "not found"})
+
+    def _stream_transcription(self, wav: bytes, language: str, token, queue: STTScheduler) -> None:
+        self._sse_headers()
+        acquired = False
+        emitted = ""
+        try:
+            acquired = queue.acquire(token)
+            if not acquired:
+                self._sse({"text": "", "delta": "", "done": True})
+                return
+
+            def on_delta(delta: str) -> None:
+                nonlocal emitted
+                if not delta:
+                    return
+                emitted += delta
+                self._sse({"text": emitted, "delta": delta, "done": False})
+
+            fn = getattr(ENGINE, "transcribe_stream", None)
+            try:
+                if callable(fn):
+                    result = fn(wav, language, on_delta)
+                else:
+                    result = ENGINE.transcribe(wav, language)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                self.close_connection = True
+                return
+            except Exception as e:
+                log(f"STT error: {type(e).__name__}")
+                try:
+                    self._sse({"error": "transcription failed", "done": True})
+                except Exception:
+                    pass
+                return
+            if isinstance(result, tuple):
+                text, secs = result
+            else:
+                text, secs = str(result or ""), 0.0
+            text = "" if text is None else str(text)
+            if text and text != emitted:
+                delta = text[len(emitted):] if text.startswith(emitted) else text
+            else:
+                delta = ""
+            self._sse({"text": text, "delta": delta, "done": True})
+            self._log_stt(wav, language, text, float(secs or 0.0))
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            self.close_connection = True
+        finally:
+            if acquired:
+                queue.release(token)
 
     def do_POST(self):
         if not self._require_auth():
@@ -653,16 +920,41 @@ class STTHandler(_AuthHandler):
         wav = fields.get("file")
         if not wav:
             return self._json(400, {"error": "missing file field"})
-        language = fields.get("language", b"").decode("utf-8", "replace")
+        language = _normalize_language(_field_text(fields, "language", ""))
+        priority = normalize_priority(_field_text(fields, "priority", ""), "final")
+        utterance_id = _field_text(fields, "utterance_id", "")
+        partial_seq = _field_int(fields, "partial_seq", 0)
+        stream = _field_text(fields, "stream", "").lower() in ("1", "true", "yes", "on")
+        queue = _stt_queue(ENGINE)
+        token = queue.admit(priority, utterance_id, partial_seq)
+        if token is None:
+            log(f"STT skipped stale {priority}")
+            if stream:
+                self._sse_headers()
+                self._sse({"text": "", "delta": "", "done": True})
+            else:
+                self._json(200, {"text": ""})
+            return
+        if stream:
+            self._stream_transcription(wav, language, token, queue)
+            return
+        acquired = False
         try:
-            text, secs = ENGINE.transcribe(wav, language)
-        except Exception as e:
-            log(f"STT error: {type(e).__name__}")
-            return self._json(500, {"error": "transcription failed"})
-        st = getattr(ENGINE, "last_stats", None) or {}
-        log(f"STT {len(wav)//1024}KiB {st.get('dur', 0):.2f}s rms={st.get('rms', 0):.3f} "
-            f"gain={st.get('gain', 0):.2f} lang={language} -> {secs:.2f}s {stt_log_summary(text)}")
-        self._json(200, {"text": text})
+            acquired = queue.acquire(token)
+            if not acquired:
+                self._json(200, {"text": ""})
+                return
+            try:
+                text, secs = ENGINE.transcribe(wav, language)
+            except Exception as e:
+                log(f"STT error: {type(e).__name__}")
+                return self._json(500, {"error": "transcription failed"})
+            text = "" if text is None else text
+            self._log_stt(wav, language, text, float(secs or 0.0))
+            self._json(200, {"text": text})
+        finally:
+            if acquired:
+                queue.release(token)
 
 
 def stt_log_summary(text: str) -> str:
@@ -768,7 +1060,7 @@ class ProxyHandler(_AuthHandler):
             return
         path = urlsplit(self.path).path
         if path == "/health":
-            return self._json(200, {"ok": True, "service": "proxy"})
+            return self._json(200, {"ok": True, "service": "proxy", "build_id": BUILD_ID})
         if path != "/v1/models":
             return self._json(404, {"error": "not found"})
         if not _PROXY_SEMAPHORE.acquire(blocking=False):
@@ -852,8 +1144,248 @@ class ProxyHandler(_AuthHandler):
                     pass
 
 
-def main():
+def pid_path() -> Path:
+    return Path(PID_PATH) if PID_PATH is not None else SERVICES_DIR / "server.pid"
+
+
+def write_pid_file() -> None:
+    path = pid_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def remove_pid_file() -> None:
+    path = pid_path()
+    try:
+        if path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        # os.kill(pid, 0) on Windows can deliver a console control event;
+        # query the process handle directly instead.
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _windows_process_text(pid: int) -> str | None:
+    script = (
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' "
+        "-ErrorAction SilentlyContinue; if ($p) { "
+        "Write-Output ([string]$p.ExecutablePath); Write-Output ([string]$p.CommandLine) }"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=8, creationflags=0x08000000,
+        )
+    except Exception:
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    return str(getattr(proc, "stdout", "") or "")
+
+
+def _proc_cmdline_text(pid: int) -> str | None:
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return None
+    text = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    return text or None
+
+
+def _ps_process_text(pid: int) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    text = str(getattr(proc, "stdout", "") or "").strip()
+    return text or None
+
+
+def _posix_process_text(pid: int) -> str | None:
+    text = _proc_cmdline_text(pid)
+    if text is not None:
+        return text
+    return _ps_process_text(pid)
+
+
+def _cmdline_matches_server(text: str | None, server_path: Path | None = None) -> bool:
+    """Argv check: exact expected server.py path or .../airdrive-services/server.py."""
+    if not text:
+        return False
+    expected = Path(server_path) if server_path is not None else SERVICES_DIR / "server.py"
+    candidates: set[str] = set()
+    for raw in (str(expected), str(expected.resolve(strict=False))):
+        candidates.add(posixpath.normpath(raw.replace("\\", "/")))
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.split()
+    for token in tokens:
+        clean = token.strip().strip("\"'")
+        if not clean or clean.startswith("-"):
+            continue
+        norm = posixpath.normpath(clean.replace("\\", "/"))
+        if norm in candidates:
+            return True
+        if (posixpath.basename(norm) == "server.py"
+                and posixpath.basename(posixpath.dirname(norm)) == "airdrive-services"):
+            return True
+    flat = text.replace("\\", "/")
+    bounds = " \t\r\n\"'"
+    for needle in (*candidates, "airdrive-services/server.py"):
+        if not needle:
+            continue
+        start = 0
+        while True:
+            idx = flat.find(needle, start)
+            if idx < 0:
+                break
+            before_ok = idx == 0 or flat[idx - 1] in bounds
+            end = idx + len(needle)
+            after_ok = end == len(flat) or flat[end] in bounds
+            if before_ok and after_ok:
+                return True
+            start = idx + 1
+    return False
+
+
+def _pid_is_airdrive_server(pid: int, server_path: Path | None = None) -> bool:
+    """True only when the live PID's command line identifies our server."""
+    if pid <= 0:
+        return False
+    expected = Path(server_path) if server_path is not None else SERVICES_DIR / "server.py"
+    if sys.platform == "win32":
+        text = _windows_process_text(pid)
+        if text is None:
+            return False
+        norm = os.path.normcase(text).replace("\\", "/")
+        expected_norm = os.path.normcase(
+            os.path.normpath(str(expected))).replace("\\", "/")
+        if expected_norm and expected_norm in norm:
+            return True
+        return "airdrive-services/server.py" in norm
+    return _cmdline_matches_server(_posix_process_text(pid), expected)
+
+
+def _terminate_pid(pid: int, timeout: float = 5.0) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not _pid_alive(pid):
+        return True
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, creationflags=0x08000000,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def stop_server_from_pid_file(timeout: float = 5.0) -> int:
+    """`server.py --stop`: terminate the server recorded in the PID file.
+
+    A reused or unrelated scraped PID is refused: identity is checked first."""
+    path = pid_path()
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0
+    try:
+        pid = int(raw)
+    except ValueError:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return 1
+    if pid <= 0 or pid == os.getpid():
+        return 1
+    if not _pid_alive(pid):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return 0
+    if not _pid_is_airdrive_server(pid):
+        log(f"refusing --stop for pid {pid}: not an AirDrive services server")
+        return 1
+    ok = _terminate_pid(pid, timeout)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return 0 if ok else 1
+
+
+def main(argv=None):
     global ENGINE
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--stop" in args:
+        return stop_server_from_pid_file()
     if not _service_token():
         log("WARNING: service auth token unavailable; all requests will be refused")
     if not go_key():
@@ -863,12 +1395,16 @@ def main():
     proxy = ThreadingHTTPServer(("127.0.0.1", PROXY_PORT), ProxyHandler)
     threading.Thread(target=stt.serve_forever, daemon=True).start()
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    write_pid_file()
     log(f"listening stt=127.0.0.1:{STT_PORT} proxy=127.0.0.1:{PROXY_PORT} session={SESSION_ID[:20]}...")
     try:
         threading.Event().wait()
     except KeyboardInterrupt:
         pass
+    finally:
+        remove_pid_file()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
