@@ -3222,6 +3222,14 @@ class AirDriveUi(QObject):
                     text, final=(k != "partial"), orb_rect=self.orb.geometry()
                 )
 
+    def show_say(self, text: str) -> None:
+        """Show an AI reply/message only in the Control Capsule bubble."""
+        clean = " ".join(str(text or "").split())
+        if not clean or not self.orb.isVisible():
+            return
+        self.subtitles.show_capsule()
+        self.subtitles.show_caption(clean, final=True, orb_rect=self.orb.geometry())
+
     def set_muted(self, muted: bool) -> None:
         self.panel.set_muted(muted)
         self.subtitles.set_muted(muted)

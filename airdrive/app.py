@@ -219,10 +219,6 @@ def main(argv=None) -> int:
         ui.show()
     except Exception:
         pass
-    try:
-        overlay.set_say_anchor_provider(ui.say_anchor_rect)
-    except Exception:
-        log_error("overlay say anchor provider failed:\n" + traceback.format_exc())
 
     # ---- initial UI state from settings ----
     try:
@@ -284,9 +280,9 @@ def main(argv=None) -> int:
     bridge.log.connect(lambda msg: log_error(f"engine: {msg}"))
     if hasattr(bridge, "drawings_changed") and hasattr(ui, "set_drawing_count"):
         bridge.drawings_changed.connect(lambda n: _safe(ui.set_drawing_count, n))
-    # Agent replies (say/done summaries) read as "AirDrive: …" in the panel;
-    # answer cards live on the overlay, not as a transcript prefix.
-    bridge.say_text.connect(lambda text: _safe(ui.set_transcript, "final", text))
+    # Agent replies (say/done summaries) live only in the Control Capsule
+    # bubble; the overlay speech bubble and panel transcript never repeat them.
+    bridge.say_text.connect(lambda text: _safe(ui.show_say, text))
 
     try:
         overlay.draw_event.connect(engine.draw_event)

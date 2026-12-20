@@ -251,7 +251,8 @@ class AirDriveOverlay(QWidget):
         if bridge is not None:
             bridge.draw_cmd.connect(self.apply_command)
             bridge.pointer.connect(self.show_pointer)
-            bridge.say_text.connect(self.show_say)
+            # AI replies are rendered by the Control Capsule, never as an
+            # overlay speech bubble (show_say remains available for previews).
             if hasattr(bridge, "agent_action"):
                 bridge.agent_action.connect(self.show_agent_action)
             if hasattr(bridge, "state_changed"):
@@ -1352,7 +1353,7 @@ def _run_preview() -> str:
     bridge.draw_cmd.emit(Command("answer", {"text": ANSWER_MD, "id": "answer"}, "answer", 0), w, h)
 
     clock[0] = 99.5
-    bridge.say_text.emit("Done — key numbers and next steps are marked.")
+    overlay.show_say("Done — key numbers and next steps are marked.")
 
     clock[0] = 99.92
     emit('marker 1074 646 34 0 34 0 34 0 34 0 34 0 color=yellow speed=slow @marker')

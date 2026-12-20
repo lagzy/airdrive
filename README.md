@@ -187,7 +187,7 @@ After the Linux install, run `./install.sh` once interactively to enter the Open
 
 One quiet status light tells you what AirDrive is doing before you read a word: idle drift, listening ripples, a processing arc, a thinking pulse, a working comet, a green check, or a red error pulse. The orb is draggable, always on top, and on Windows excluded from screen capture.
 
-Directly beneath the orb sits a persistent porcelain **Control Capsule** showing status or live captions alongside **Mic**, **Stop**, **Clear**, and panel expand controls. It is clickable but never takes keyboard focus, and like the orb it is excluded from screen capture on Windows; the panel and AI reply bubbles stack below it.
+Directly beneath the orb sits a persistent porcelain **Control Capsule** showing status or live captions alongside **Mic**, **Stop**, **Clear**, and panel expand controls. It is clickable but never takes keyboard focus, and like the orb it is excluded from screen capture on Windows; the panel stacks below it. AI replies and messages appear only in the Control Capsule bubble — never as a second overlay speech bubble or a panel transcript prefix.
 
 ## How it works
 
@@ -246,7 +246,7 @@ On Windows, `desktop_find_control` ranks UI Automation controls first and falls 
 
 Speak or type a request, pick a mode, and follow every step in a timed task card. The panel keeps the current task, steps, elapsed time, transcript, and Stop button in one calm place; when a task starts it tucks away so AirDrive can work on your desktop.
 
-Directly under the orb, a persistent porcelain **Control Capsule** shows the current status or live speech caption alongside four controls: **Mic** (mute/unmute), **Stop** (enabled while a task is active), **Clear** (enabled while annotations exist; its tooltip reports the live drawing count and clicking it clears every overlay drawing), and a chevron that opens or closes the panel. The capsule is clickable but never takes keyboard focus, stays out of screen capture on Windows like the orb, and moves with the orb; the panel and transient AI reply bubbles stack below it.
+Directly under the orb, a persistent porcelain **Control Capsule** shows the current status or live speech caption alongside four controls: **Mic** (mute/unmute), **Stop** (enabled while a task is active), **Clear** (enabled while annotations exist; its tooltip reports the live drawing count and clicking it clears every overlay drawing), and a chevron that opens or closes the panel. The capsule is clickable but never takes keyboard focus, stays out of screen capture on Windows like the orb, and moves with the orb; the panel stacks below it. AI replies appear only in the Control Capsule bubble (the old overlay speech bubble is preview-only).
 
 ### Three modes, one decision
 
@@ -467,7 +467,7 @@ Dependencies are pinned in `requirements.txt`. `dxcam==0.3.0` is a Windows-only 
 
 Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_voice.py`, `tests/test_airdrive_partial_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_pi_harness_parity.py`, `tests/test_airdrive_pi_speed2.py`, `tests/test_airdrive_engine_parity.py`, `tests/test_airdrive_capsule.py`, `tests/test_airdrive_overlay_parity.py`, `tests/test_airdrive_capture_parity.py`, `tests/test_airdrive_dxcam.py`, `tests/test_airdrive_stt_speed.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, adaptive voice endpointing and partial fast paths, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, the Control Capsule UI, overlay underlines/ink/drawing counts, capture gating and DXGI fallback, STT/proxy connection reuse and request limits, Pi prompts/steering/tool batching/prompt cache/terminate, Pi models config, secret scrubbing, grounding tools, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
 
-On Windows, the current local suite reports **169 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
+On Windows, the current local suite reports **170 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
 
 ## Credits and license
 

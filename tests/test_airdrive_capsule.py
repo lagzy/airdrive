@@ -249,6 +249,32 @@ def test_muted_typing_and_caption_state_text(ui, qapp):
     assert not cap.grab().isNull()
 
 
+def test_ai_replies_appear_only_in_capsule_not_overlay_bubble(ui, qapp):
+    from airdrive.bridge import Bridge
+    from airdrive.overlay import AirDriveOverlay
+
+    bridge = Bridge()
+    ov = AirDriveOverlay(bridge, preview_size=(800, 600))
+    try:
+        # Mirror app.py wiring: AI replies go to the capsule, not the panel
+        # transcript or the old overlay speech bubble.
+        bridge.say_text.connect(ui.show_say)
+        ui.show()
+        ui.show_panel()
+        _pump(qapp)
+        bridge.say_text.emit("Here is the answer")
+        _pump(qapp)
+
+        cap = ui.subtitles
+        assert ov._say is None
+        assert cap._display_text() == ("Here is the answer", True)
+        assert ui.panel.transcript_line._text == ""
+        assert "Here is the answer" not in ui.panel.transcript_line.toolTip()
+    finally:
+        ov._timer.stop()
+        ov.close()
+
+
 def test_capsule_animation_timer_only_runs_while_active(ui, qapp):
     cap = ui.subtitles
     ui.show()
