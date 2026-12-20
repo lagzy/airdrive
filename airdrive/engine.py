@@ -1630,6 +1630,7 @@ class AirDriveEngine:
             await self._maybe_confirm_local(cmd)
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
+            self._local_acted = True
             res = await executor.execute(cmd, frame)
             if res.error:
                 raise _LocalFailure(str(res.error))
@@ -1711,6 +1712,7 @@ class AirDriveEngine:
                     self.bridge.agent_action.emit("Point", float(cx), float(cy), frame.width, frame.height)
             except Exception:
                 pass
+            self._local_acted = True
             cmd = None
             if highlight:
                 line = (
@@ -1757,6 +1759,7 @@ class AirDriveEngine:
             cmd = parse_line(f"label {x} {y} {quote(text)}", width=frame.width, height=frame.height)
             if not isinstance(cmd, Command):
                 raise _LocalFailure("Could not draw that label.")
+            self._local_acted = True
             self.bridge.draw_cmd.emit(cmd, frame.width, frame.height)
             summary = f"Labeled “{short(text, 24)}”"
             self._set_state("done", summary)
@@ -1815,6 +1818,7 @@ class AirDriveEngine:
                 layout = ocr.layout_numbers(items, frame.width, frame.height)
                 if not layout:
                     raise _LocalFailure("No readable controls were found on screen.")
+                self._local_acted = True
                 self._numbers_targets = layout
                 self._numbers_expires = time.monotonic() + 20.0
                 self.bridge.numbers.emit({
@@ -1846,6 +1850,7 @@ class AirDriveEngine:
             raise _LocalFailure('No numbers are showing. Say "show numbers" first.')
         targets = list(self._numbers_targets)
         n = int(parsed.number or 0)
+        self._local_acted = True
         self._clear_numbers()
         target = next((t for t in targets if t.number == n), None)
         if target is None:
@@ -2051,12 +2056,14 @@ class AirDriveEngine:
     async def _try_local_task(self, task_text: str, *, from_voice: bool) -> bool:
         """Run a zero-AI local command/workflow if the text matches exactly.
 
-        Returns True when handled (including a local error notice); False falls
-        through to the normal planner unchanged.
+        Returns True when handled (success, or a local error after an action
+        already started); False falls through to the normal planner unchanged,
+        including when the local path failed before performing any action.
         """
         if not self._bootstrap_ok:
             self._local_fail("AirDrive engine is not ready. Check the log and restart.")
             return True
+        self._local_acted = False
         mode = self.mode
         parsed = fastpath.parse_local(
             task_text,
@@ -2104,12 +2111,19 @@ class AirDriveEngine:
                 self._set_state("idle", "Stopped")
             return True
         except _LocalFailure as exc:
+            if not self._local_acted and not self._shutdown_requested:
+                _debug(f"local fastpath failed before acting ({exc}); handing to planner")
+                self._log(f"local fastpath missed ({exc}); using planner")
+                return False
             self._local_fail(str(exc))
             return True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _debug("local task error:\n" + traceback.format_exc())
+            if not self._local_acted and not self._shutdown_requested:
+                self._log(f"local fastpath error before acting ({type(exc).__name__}: {exc}); using planner")
+                return False
             self._local_fail(f"{type(exc).__name__}: {exc}")
             return True
 

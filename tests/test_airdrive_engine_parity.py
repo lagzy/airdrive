@@ -99,6 +99,54 @@ def test_local_screenshot_is_refused_in_guide_mode(monkeypatch):
     assert called == []
 
 
+def test_local_fastpath_failure_before_action_falls_back_to_planner(monkeypatch):
+    from types import SimpleNamespace
+
+    engine = _engine()
+    engine._bootstrap_ok = True
+    engine.mode = "drive"
+    engine._shutdown_requested = False
+    engine.bridge.log.calls.clear()
+
+    async def boom(parsed, mode):
+        raise engine_mod._LocalFailure("No screen frame is available yet.")
+
+    engine._handle_instant = boom
+    parsed = SimpleNamespace(
+        kind="instant", intent=SimpleNamespace(kind="scroll"), raw="scroll down"
+    )
+    monkeypatch.setattr(engine_mod.fastpath, "parse_local", lambda *args, **kwargs: parsed)
+    monkeypatch.setattr(engine, "_numbers_active", lambda: False)
+    assert asyncio.run(engine._try_local_task("scroll down", from_voice=True)) is False
+    assert engine._local_acted is False
+    assert engine.bridge.error.calls == []
+    assert any("using planner" in c[0] for c in engine.bridge.log.calls)
+
+
+def test_local_fastpath_failure_after_action_stops_with_error(monkeypatch):
+    from types import SimpleNamespace
+
+    engine = _engine()
+    engine._bootstrap_ok = True
+    engine.mode = "drive"
+    engine._shutdown_requested = False
+    engine.bridge.log.calls.clear()
+
+    async def boom(parsed, mode):
+        engine._local_acted = True
+        raise engine_mod._LocalFailure("Executor failed")
+
+    engine._handle_instant = boom
+    parsed = SimpleNamespace(
+        kind="instant", intent=SimpleNamespace(kind="scroll"), raw="scroll down"
+    )
+    monkeypatch.setattr(engine_mod.fastpath, "parse_local", lambda *args, **kwargs: parsed)
+    monkeypatch.setattr(engine, "_numbers_active", lambda: False)
+    assert asyncio.run(engine._try_local_task("scroll down", from_voice=True)) is True
+    assert engine.bridge.error.calls
+    assert any("local task failed" in c[0] for c in engine.bridge.log.calls)
+
+
 def test_unlisted_local_open_falls_through_to_planner(monkeypatch):
     from types import SimpleNamespace
 
