@@ -1,9 +1,10 @@
-"""Full-screen drawing overlay for AirDrive (AirDrive draw commands, pointer, say).
+"""Full-screen drawing overlay for AirDrive (draw commands, pointer, virtual cursor).
 
 `AirDriveOverlay` is a transparent, click-through, always-on-top panel covering
-the primary screen. It renders AirDrive's draw lines, the target pointer and
-the transient say bubble in the dark-glass AirDrive look, excludes itself from
-screen capture, and offers a small hover close badge to dismiss drawings.
+the primary screen. It renders AirDrive's annotations, target pointer and
+virtual cursor (including synchronized drag paths) in the Porcelain Light look,
+excludes itself from screen capture, and offers a small hover close badge to
+dismiss drawings.
 """
 from __future__ import annotations
 
@@ -45,6 +46,11 @@ MAX_ITEMS = 40
 ANIM_MS = 33
 IDLE_MS = 100
 CAPTURE_MS = 5000
+# Real drag execution takes ~161 ms (hover 15 ms + 50 ms down pause +
+# 8 x 12 ms steps + mouse-up). The cursor reaches the start before movement
+# begins and traverses the path in step, so it is stationary when the drag ends.
+CURSOR_DRAG_LEAD_S = 0.045
+CURSOR_DRAG_TOTAL_S = 0.14
 
 
 # ---- small parsing helpers --------------------------------------------------
@@ -255,6 +261,8 @@ class AirDriveOverlay(QWidget):
             # overlay speech bubble (show_say remains available for previews).
             if hasattr(bridge, "agent_action"):
                 bridge.agent_action.connect(self.show_agent_action)
+            if hasattr(bridge, "agent_drag"):
+                bridge.agent_drag.connect(self.show_agent_drag)
             if hasattr(bridge, "state_changed"):
                 bridge.state_changed.connect(self.on_agent_state)
             if hasattr(bridge, "numbers"):
@@ -444,20 +452,68 @@ class AirDriveOverlay(QWidget):
             if cur is None:
                 bx = dr.clamp(sw / 2.0 + 120.0, 70.0, max(70.0, sw - 130.0))
                 by = 44.0
+                glide = dr.clamp(math.hypot(tx - bx, ty - by) / 1600.0, 0.06, 0.16)
                 cur = {
                     "born": now, "until": now + 1.7,
                     "fx": bx, "fy": by, "tx": tx, "ty": ty,
-                    "start": now, "glide": 0.19,
+                    "start": now, "glide": glide,
                     "label": text, "click_at": now,
                 }
                 self._cursor = cur
             else:
                 cx, cy = dr.agent_cursor_pos(cur, now)
+                glide = dr.clamp(math.hypot(tx - cx, ty - cy) / 1600.0, 0.06, 0.16)
+                cur.pop("legs", None)
                 cur.update(
-                    fx=cx, fy=cy, tx=tx, ty=ty, start=now, glide=0.19,
+                    fx=cx, fy=cy, tx=tx, ty=ty, start=now, glide=glide,
                     label=text, click_at=now,
                 )
                 cur["until"] = max(cur["until"], now + 1.7)
+            self.update()
+            self._schedule(now)
+        except Exception:
+            pass
+
+    def show_agent_drag(self, label: str, x1: float, y1: float, x2: float, y2: float,
+                        frame_w: int, frame_h: int) -> None:
+        """Follow the real drag: reach the start, then traverse to the end so the
+        visible cursor is already at the endpoint when mouse-up finishes."""
+        try:
+            now = self._clock()
+            self._now = now
+            sx, sy = self._scales(frame_w, frame_h)
+            sw, sh = float(self.width()), float(self.height())
+            ax1 = dr.clamp(float(x1) * sx, 0.0, max(0.0, sw))
+            ay1 = dr.clamp(float(y1) * sy, 0.0, max(0.0, sh))
+            ax2 = dr.clamp(float(x2) * sx, 0.0, max(0.0, sw))
+            ay2 = dr.clamp(float(y2) * sy, 0.0, max(0.0, sh))
+            text = str(label or "Drag").strip()[:22] or "Drag"
+            cur = self._cursor
+            if cur is None:
+                cx = dr.clamp(sw / 2.0 + 120.0, 70.0, max(70.0, sw - 130.0))
+                cy = 44.0
+                cur = {
+                    "born": now, "until": now + 1.7,
+                    "fx": cx, "fy": cy, "tx": ax2, "ty": ay2,
+                    "start": now, "glide": CURSOR_DRAG_TOTAL_S,
+                    "label": text, "click_at": now + CURSOR_DRAG_TOTAL_S,
+                    "legs": [],
+                }
+                self._cursor = cur
+            else:
+                cx, cy = dr.agent_cursor_pos(cur, now)
+                cur["until"] = max(cur.get("until", now), now + 1.7)
+                cur.update(
+                    fx=cx, fy=cy, tx=ax2, ty=ay2,
+                    start=now, glide=CURSOR_DRAG_TOTAL_S,
+                    label=text, click_at=now + CURSOR_DRAG_TOTAL_S,
+                )
+            lead_end = now + CURSOR_DRAG_LEAD_S
+            end = now + CURSOR_DRAG_TOTAL_S
+            cur["legs"] = [
+                (now, lead_end, cx, cy, ax1, ay1, "out"),
+                (lead_end, end, ax1, ay1, ax2, ay2, "linear"),
+            ]
             self.update()
             self._schedule(now)
         except Exception:

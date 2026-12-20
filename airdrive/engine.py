@@ -232,9 +232,26 @@ class AirDriveExecutor(Executor):
         return False
 
     def _emit_cursor(self, verb: str, cmd, fw: int, fh: int) -> None:
-        if not (fw and fh) or not hasattr(self.bridge, "agent_action"):
+        if not (fw and fh):
             return
         a = cmd.args
+        label = self.CURSOR_LABELS.get(verb, verb.replace("_", " ").title())
+        if verb == "drag":
+            x1, y1 = a.get("x1"), a.get("y1")
+            x2, y2 = a.get("x2"), a.get("y2")
+            drag_sig = getattr(self.bridge, "agent_drag", None)
+            if drag_sig is not None and None not in (x1, y1, x2, y2):
+                try:
+                    fx1 = min(max(float(x1), 0.0), float(fw))
+                    fy1 = min(max(float(y1), 0.0), float(fh))
+                    fx2 = min(max(float(x2), 0.0), float(fw))
+                    fy2 = min(max(float(y2), 0.0), float(fh))
+                    drag_sig.emit(label, fx1, fy1, fx2, fy2, int(fw), int(fh))
+                    return
+                except Exception:
+                    pass
+        if not hasattr(self.bridge, "agent_action"):
+            return
         x, y = a.get("x"), a.get("y")
         if verb == "drag" and (x is None or y is None):
             x, y = a.get("x1"), a.get("y1")
@@ -248,7 +265,6 @@ class AirDriveExecutor(Executor):
             fy = min(max(float(y), 0.0), float(fh))
         except Exception:
             return
-        label = self.CURSOR_LABELS.get(verb, verb.replace("_", " ").title())
         try:
             self.bridge.agent_action.emit(label, fx, fy, int(fw), int(fh))
         except Exception:

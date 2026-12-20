@@ -53,7 +53,7 @@ class _Signal:
 class _FakeBridge:
     def __init__(self):
         self.records = []
-        for name in ("draw_cmd", "pointer", "answer_text", "say_text", "clipboard_image"):
+        for name in ("draw_cmd", "pointer", "agent_action", "agent_drag", "answer_text", "say_text", "clipboard_image"):
             setattr(self, name, _Signal(name, self.records))
 
 
@@ -106,6 +106,31 @@ def _make_host(*, mode="drive"):
         task_text="test task",
     )
     return host, engine
+
+
+def test_executor_emits_drag_path_for_virtual_cursor():
+    from airdrive.core.commands import Command, parse_line
+
+    engine = _FakeEngine()
+    ks = KillSwitch()
+    clock = SessionClock()
+    executor = AirDriveExecutor(
+        _FakeBackend(),
+        clock,
+        ks,
+        live=False,
+        bridge=engine.bridge,
+        step_start=engine._step_start,
+        step_end=engine._step_end,
+        display_rect=(0.0, 0.0, 1280.0, 720.0),
+    )
+    frame = Frame(b"", 1280, 720, 0.0, 0, engine.display)
+    cmd = parse_line("drag 100 200 500 400", width=1280, height=720)
+    assert isinstance(cmd, Command)
+    asyncio.run(executor.execute(cmd, frame))
+    drags = [args for name, args in engine.bridge.records if name == "agent_drag"]
+    assert drags == [("Drag", 100.0, 200.0, 500.0, 400.0, 1280, 720)]
+    assert not [args for name, args in engine.bridge.records if name == "agent_action"]
 
 
 def test_desktop_draw_option_filtering_and_id_limits():

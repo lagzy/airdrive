@@ -187,6 +187,44 @@ def test_count_signal_on_replace_dismiss_erase_clear_and_expiry(overlay):
     assert counts == [1, 2, 1, 0, 1, 0, 1, 0]
 
 
+def test_drag_cursor_follows_path_and_finishes_with_action(qapp):
+    from airdrive.bridge import Bridge
+    from airdrive.overlay import (
+        CURSOR_DRAG_LEAD_S,
+        CURSOR_DRAG_TOTAL_S,
+        AirDriveOverlay,
+    )
+
+    bridge = Bridge()
+    ov = AirDriveOverlay(bridge, preview_size=(800, 600))
+    clock = [10.0]
+    ov._clock = lambda: clock[0]
+    try:
+        bridge.agent_drag.emit("Drag", 100, 100, 500, 300, 800, 600)
+        cur = ov._cursor
+        assert cur is not None and cur.get("legs")
+        lead_t = 10.0 + CURSOR_DRAG_LEAD_S
+        end_t = 10.0 + CURSOR_DRAG_TOTAL_S
+        # The cursor reaches the press point just before drag movement starts.
+        assert dr.agent_cursor_pos(cur, lead_t) == (100.0, 100.0)
+        # Then it traverses the drag path and is at the endpoint before mouse-up.
+        mid = dr.agent_cursor_pos(cur, lead_t + (end_t - lead_t) / 2.0)
+        assert 100.0 < mid[0] < 500.0 and 100.0 < mid[1] < 300.0
+        assert dr.agent_cursor_pos(cur, end_t) == (500.0, 300.0)
+        # It is stationary after the action finishes (no delayed drift).
+        assert dr.agent_cursor_pos(cur, end_t + 0.3) == (500.0, 300.0)
+
+        # A subsequent normal action clears the drag legs and retargets.
+        clock[0] = lead_t
+        bridge.agent_action.emit("Click", 200, 150, 800, 600)
+        assert "legs" not in ov._cursor
+        assert dr.agent_cursor_pos(ov._cursor, lead_t + 0.3) == (200.0, 150.0)
+        assert ov._cursor["glide"] <= 0.16
+    finally:
+        ov._timer.stop()
+        ov.close()
+
+
 def test_underline_paints_partially_then_fully_with_label(qapp):
     item = dr.DrawItem(
         id="u",

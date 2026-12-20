@@ -1593,7 +1593,33 @@ def paint_close_button(p: QPainter, rect: QRectF, hover: bool = False) -> None:
 
 # ---- AirDrive virtual mouse cursor ----
 def agent_cursor_pos(state: dict, now: float) -> tuple[float, float]:
-    """Glide position of the AirDrive cursor at time `now` (ease-out)."""
+    """Glide position of the AirDrive cursor at time `now`.
+
+    Single targets ease out over `glide`; a drag supplies timed `legs`
+    [(t0, t1, x0, y0, x1, y1, ease), ...] so the visible cursor reaches the
+    start and follows the drag path in step with the real drag and is already
+    at the endpoint when the action finishes.
+    """
+    legs = state.get("legs")
+    if legs:
+        last: tuple[float, float] | None = None
+        for leg in legs:
+            try:
+                t0, t1, x0, y0, x1, y1 = (float(v) for v in leg[:6])
+                ease = str(leg[6]) if len(leg) > 6 else "linear"
+            except (TypeError, ValueError, IndexError):
+                continue
+            last = (x1, y1)
+            if now <= t0:
+                return float(x0), float(y0)
+            if now < t1:
+                span = max(1e-6, t1 - t0)
+                k = clamp((now - t0) / span, 0.0, 1.0)
+                if ease == "out":
+                    k = ease_out_cubic(k)
+                return float(x0) + (float(x1) - float(x0)) * k, float(y0) + (float(y1) - float(y0)) * k
+        if last is not None:
+            return last
     fx, fy = state.get("fx", 0.0), state.get("fy", 0.0)
     tx, ty = state.get("tx", fx), state.get("ty", fy)
     start = state.get("start", 0.0)
@@ -1658,10 +1684,17 @@ def paint_agent_cursor(p: QPainter, now: float, state: dict, sw: float, sh: floa
     p.save()
     p.setOpacity(p.opacity() * alpha)
 
-    # subtle porcelain/coral motion trail while gliding
-    dxm, dym = x - fx, y - fy
+    # subtle porcelain/coral motion trail while gliding (drags use local path
+    # velocity so the trail stays behind the moving tip on both legs)
+    if state.get("legs"):
+        px, py = agent_cursor_pos(state, now - 0.045)
+        dxm, dym = x - px, y - py
+        trail_min = 1.5
+    else:
+        dxm, dym = x - fx, y - fy
+        trail_min = 4.0
     dist = math.hypot(dxm, dym)
-    if dist > 4.0 and (now - start) < 0.75:
+    if dist > trail_min and (now - start) < 0.75:
         fade = clamp(1.0 - (now - start) / 0.65, 0.0, 1.0)
         ux, uy = dxm / dist, dym / dist
         p.setPen(Qt.PenStyle.NoPen)

@@ -13,6 +13,7 @@ class Bridge(QObject):
     draw_cmd = Signal(object, int, int)      # airdrive.commands.Command, frame_w, frame_h
     pointer = Signal(float, float, int, int)  # x, y, frame_w, frame_h (frame pixel coords)
     agent_action = Signal(str, float, float, int, int)  # label, x, y, frame_w, frame_h (virtual cursor)
+    agent_drag = Signal(str, float, float, float, float, int, int)  # label, x1, y1, x2, y2, frame_w, frame_h
     say_text = Signal(str)                    # transient spoken/say bubble
     answer_text = Signal(str)                 # written answer (also sent as draw answer command)
     numbers = Signal(object)                  # {"points": [{x, y, number}], "width", "height"} or None
