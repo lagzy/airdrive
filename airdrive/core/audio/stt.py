@@ -19,6 +19,7 @@ means the service detects it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
@@ -253,15 +254,45 @@ class LocalWhisper(OpenAITranscription):
     def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
         self.timeout_s = timeout_s
+        self._client_obj: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def key_missing(self) -> bool:
         return False  # a Whisper server on this Mac takes no key
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            trust_env=False, follow_redirects=False, timeout=httpx.Timeout(self.timeout_s, connect=2.0)
-        )
+        """One pooled client per instance and event loop. Keep-alive avoids a
+        new TCP handshake on every partial and final transcript."""
+        loop = asyncio.get_running_loop()
+        c = self._client_obj
+        if c is not None and c.is_closed:
+            c = None
+        if c is None or self._client_loop is not loop:
+            # An AsyncClient's pool belongs to the loop that opened its sockets;
+            # never hand a client from one loop to another.
+            c = httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=httpx.Timeout(self.timeout_s, connect=2.0),
+            )
+            self._client_obj = c
+            self._client_loop = loop
+        return c
+
+    async def aclose(self) -> None:
+        """Close the pooled client on its own event loop; safe to call again."""
+        c, loop = self._client_obj, self._client_loop
+        self._client_obj = None
+        self._client_loop = None
+        if c is None or c.is_closed:
+            return
+        try:
+            if loop is not None and loop is not asyncio.get_running_loop():
+                return  # its loop is gone; let the GC reclaim the pool
+            await c.aclose()
+        except RuntimeError:
+            pass
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         from .sources import resample
@@ -272,8 +303,9 @@ class LocalWhisper(OpenAITranscription):
         wav = pcm_to_wav(resample(pcm, rate, LOCAL_RATE), LOCAL_RATE)
         url = f"{self.base_url}/audio/transcriptions"
         try:
-            async with self._client() as c:
-                resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
+            resp = await self._client().post(
+                url, data=data, files={"file": ("audio.wav", wav, "audio/wav")}
+            )
         except httpx.TransportError as exc:
             # The message is the whole hint the app's 40-character overlay
             # shows; brain.log gets the detail. Only the loopback host and

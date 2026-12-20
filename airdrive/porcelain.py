@@ -2439,10 +2439,84 @@ class AskPanel(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Subtitle pill (under the orb)
+# Control capsule (anchored under the orb)
 # ---------------------------------------------------------------------------
-class SubtitleWindow(QWidget):
-    """Porcelain caption pill under the orb showing live speech transcript."""
+def _elide_two_lines(text: str, fm: QFontMetricsF, width: float) -> list[str]:
+    """Wrap ``text`` to at most two lines of ``width``, eliding overflow."""
+    words = str(text or "").split()
+    if not words:
+        return [""]
+    if width <= 4.0:
+        return ["…"]
+    lines: list[str] = []
+    cur = ""
+    overflow = False
+    idx = 0
+    while idx < len(words):
+        word = words[idx]
+        cand = word if not cur else cur + " " + word
+        if fm.horizontalAdvance(cand) <= width:
+            cur = cand
+            idx += 1
+            continue
+        if cur:
+            lines.append(cur)
+            cur = ""
+            if len(lines) >= 2:
+                overflow = True
+                break
+            continue
+        # A single word wider than the line: hard-cut it with an ellipsis.
+        cut = word
+        while len(cut) > 1 and fm.horizontalAdvance(cut + "…") > width:
+            cut = cut[:-1]
+        if len(cut) >= len(word):
+            lines.append(word)
+        else:
+            lines.append(cut + "…")
+            overflow = True
+            break
+        idx += 1
+        if len(lines) >= 2 and idx < len(words):
+            overflow = True
+            break
+    if cur:
+        if len(lines) < 2:
+            lines.append(cur)
+        else:
+            overflow = True
+    if not lines:
+        return [""]
+    if overflow:
+        last = lines[-1]
+        while last and fm.horizontalAdvance(last + "…") > width:
+            last = last[:-1]
+        lines[-1] = (last.rstrip() + "…") if last else "…"
+    return lines
+
+
+class ControlCapsule(QWidget):
+    """Compact porcelain control capsule anchored under the orb.
+
+    Persistent while the orb is visible: a four-bar EQ/state glyph, concise
+    status or transient live caption text, and Mic / Stop / Clear / Panel
+    buttons. Interactive (no click-through flags), never takes focus.
+    """
+
+    mute_toggled = Signal(bool)
+    stop_clicked = Signal()
+    clear_clicked = Signal()
+    expand_clicked = Signal()
+
+    S = 5.0
+    PILL_H = 44.0
+    BTN = 26
+    BTN_GAP = 2
+    MIN_TEXT_W = 64.0
+    MAX_TEXT_W = 300.0
+    TEXT_X_OFF = 42.0
+    TEXT_GAP = 6.0
+    RIGHT_PAD = 8.0
 
     def __init__(self) -> None:
         super().__init__()
@@ -2450,29 +2524,106 @@ class SubtitleWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setWindowTitle("AirDrive subtitles")
-        self._text = ""
-        self._final = False
+        self.setWindowTitle("AirDrive controls")
+
+        self._state = "idle"
+        self._detail = ""
+        self._task = ""
+        self._task_active = False
+        self._muted = False
+        self._voice_mode = "voice"
+        self._drawing_count = 0
+        self._panel_open = False
+
+        self._caption_text = ""
+        self._caption_final = False
+        self._caption_shown_at = 0.0
+        self._caption_hide_at = 0.0
+
         self._orb_rect: QRect | None = None
-        self._shown_at = 0.0
-        self._hide_at = 0.0
-        self._pill_w = 180
-        self._pill_h = 36
-        self._timer = QTimer(self)
-        self._timer.setInterval(33)
-        self._timer.timeout.connect(self._tick)
+        self._pill_w = 230.0
+        self._pill_h = self.PILL_H
+
+        self.mic_btn = self._make_btn("mic", "Microphone on — click to mute")
+        self.stop_btn = self._make_btn("stop", "No active task to stop")
+        self.clear_btn = self._make_btn("clear", "No drawings to clear")
+        self.expand_btn = self._make_btn("chevron_down", "Open panel")
+
+        self.mic_btn.clicked.connect(self._on_mic_clicked)
+        self.stop_btn.clicked.connect(lambda *_: self.stop_clicked.emit())
+        self.clear_btn.clicked.connect(lambda *_: self.clear_clicked.emit())
+        self.expand_btn.clicked.connect(lambda *_: self.expand_clicked.emit())
+
+        self._anim = QTimer(self)
+        self._anim.setInterval(33)
+        self._anim.timeout.connect(self._tick)
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
+
+        self._refresh_controls()
+        self._relayout()
         self.hide()
+
+    def _make_btn(self, kind: str, tooltip: str) -> IconButton:
+        btn = IconButton(
+            kind,
+            width=self.BTN,
+            height=self.BTN,
+            parent=self,
+            style="ghost",
+            tooltip=tooltip,
+            icon_size=13.0,
+        )
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        return btn
+
+    # -- visibility / capture ---------------------------------------------
+    def _anim_needed(self) -> bool:
+        return bool(self._caption_text) or self._state in ("listening", "processing", "thinking", "working")
+
+    def _ensure_tick(self) -> None:
+        """Run the 33 ms animation/expiry timer only while something moves."""
+        if self.isVisible() and self._anim_needed():
+            if not self._anim.isActive():
+                self._anim.start()
+        elif self._anim.isActive():
+            self._anim.stop()
+
+    def show_capsule(self) -> None:
+        self._relayout()
+        self.show()
+        self.raise_()
+        self.update()
+        self._apply_capture_exclusion()
+        QTimer.singleShot(0, self._apply_capture_exclusion)
+        self._ensure_tick()
+        if not self._capture_timer.isActive():
+            self._capture_timer.start()
+
+    def hide_capsule(self) -> None:
+        self._anim.stop()
+        self._capture_timer.stop()
+        self.hide()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._ensure_tick()
+        if not self._capture_timer.isActive():
+            self._capture_timer.start()
+        self._apply_capture_exclusion()
+        QTimer.singleShot(0, self._apply_capture_exclusion)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._anim.stop()
+        self._capture_timer.stop()
+        super().hideEvent(event)
 
     def _apply_capture_exclusion(self) -> None:
         if theme.capture_visible():
@@ -2482,6 +2633,101 @@ class SubtitleWindow(QWidget):
         except Exception:
             pass
 
+    # -- state / controls -------------------------------------------------
+    def _mic_off(self) -> bool:
+        return self._muted or self._voice_mode == "typing"
+
+    def _stop_active(self) -> bool:
+        return self._task_active or self._state in ("processing", "thinking", "working")
+
+    def set_state(self, state: str, detail: str = "") -> None:
+        norm = _PANEL_STATE_ALIASES.get(str(state or "").strip().lower(), "idle")
+        self._state = norm
+        self._detail = str(detail or "")
+        if norm in ("done", "error", "idle", "listening"):
+            self._task_active = False
+        self._refresh_controls()
+        self._relayout()
+        self.update()
+        self._ensure_tick()
+
+    def set_task(self, text: str) -> None:
+        self._task = " ".join(str(text or "").split())
+        self._task_active = bool(self._task)
+        self._refresh_controls()
+        self._relayout()
+        self.update()
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        self._refresh_controls()
+        self._relayout()
+        self.update()
+
+    def set_voice_mode(self, mode: str) -> None:
+        self._voice_mode = _norm_voice_mode(mode)
+        self._refresh_controls()
+        self._relayout()
+        self.update()
+
+    def set_drawing_count(self, count: int) -> None:
+        try:
+            n = max(0, int(count))
+        except (TypeError, ValueError):
+            n = 0
+        self._drawing_count = n
+        self._refresh_controls()
+        self.update()
+
+    def set_panel_open(self, is_open: bool) -> None:
+        self._panel_open = bool(is_open)
+        self._refresh_controls()
+        self.update()
+
+    def drawing_count(self) -> int:
+        return self._drawing_count
+
+    def muted(self) -> bool:
+        return self._muted
+
+    def state(self) -> str:
+        return self._state
+
+    def _refresh_controls(self) -> None:
+        mic_off = self._mic_off()
+        self.mic_btn.set_kind("mic_off" if mic_off else "mic")
+        self.mic_btn.set_active(not mic_off)
+        self.mic_btn.set_icon_color("#8f9198" if mic_off else "#55575f")
+        if self._voice_mode == "typing":
+            mic_tip = "Typing only — microphone off"
+        elif self._muted:
+            mic_tip = "Microphone muted — click to unmute"
+        else:
+            mic_tip = "Microphone on — click to mute"
+        self.mic_btn.setToolTip(mic_tip)
+
+        active = self._stop_active()
+        self.stop_btn.setEnabled(active)
+        self.stop_btn.set_icon_color("#c4433a" if active else "#6f7179")
+        self.stop_btn.setToolTip("Stop task" if active else "No active task to stop")
+
+        n = self._drawing_count
+        self.clear_btn.setEnabled(n > 0)
+        self.clear_btn.set_icon_color("#55575f" if n > 0 else "#6f7179")
+        if n > 0:
+            self.clear_btn.setToolTip(f"Clear {n} drawing{'s' if n != 1 else ''}")
+        else:
+            self.clear_btn.setToolTip("No drawings to clear")
+
+        self.expand_btn.set_kind("chevron_up" if self._panel_open else "chevron_down")
+        self.expand_btn.setToolTip("Hide panel" if self._panel_open else "Open panel")
+
+    def _on_mic_clicked(self) -> None:
+        new_muted = not self._muted
+        self.set_muted(new_muted)
+        self.mute_toggled.emit(new_muted)
+
+    # -- transient captions ----------------------------------------------
     def show_caption(self, text: str, final: bool = False, orb_rect: QRect | None = None) -> None:
         clean = " ".join(str(text or "").split())
         if not clean:
@@ -2492,87 +2738,114 @@ class SubtitleWindow(QWidget):
         if orb_rect is not None:
             self._orb_rect = QRect(orb_rect)
         now = time.monotonic()
-        self._text = clean
-        self._final = bool(final)
-        self._shown_at = now
-        self._hide_at = now + (3.6 if final else 4.0)
-        self._layout_caption()
-        self.show()
+        self._caption_text = clean
+        self._caption_final = bool(final)
+        self._caption_shown_at = now
+        self._caption_hide_at = now + (3.6 if final else 4.0)
+        if not self.isVisible():
+            self.show_capsule()
+        else:
+            self._relayout()
+            self.update()
         self.raise_()
-        self.update()
         self._apply_capture_exclusion()
         QTimer.singleShot(0, self._apply_capture_exclusion)
-        self._timer.start()
+        self._ensure_tick()
         if not self._capture_timer.isActive():
             self._capture_timer.start()
 
     def hide_caption(self) -> None:
-        self._text = ""
-        self._timer.stop()
-        self._capture_timer.stop()
-        self.hide()
+        if not self._caption_text and not self._caption_final:
+            return
+        self._caption_text = ""
+        self._caption_final = False
+        self._caption_shown_at = 0.0
+        self._caption_hide_at = 0.0
+        self._relayout()
+        self.update()
+        self._ensure_tick()
 
+    # -- geometry ---------------------------------------------------------
     def reposition_under(self, orb_rect: QRect | None) -> None:
         if orb_rect is None:
             return
+        if isinstance(orb_rect, QRectF):
+            orb_rect = orb_rect.toRect()
         self._orb_rect = QRect(orb_rect)
-        if self._text:
-            self._layout_caption()
+        self._layout_capsule()
 
-    def _layout_caption(self) -> None:
-        font = _font(12.0, QFont.Weight.Medium)
-        fm = QFontMetricsF(font)
-        screen = QGuiApplication.screenAt(self._orb_rect.center()) if self._orb_rect is not None else None
+    def _display_text(self) -> tuple[str, bool]:
+        if self._caption_text:
+            return self._caption_text, True
+        if self._muted:
+            return "Mic muted", False
+        if self._voice_mode == "typing":
+            return "Typing", False
+        if self._detail:
+            return self._detail, False
+        if self._task:
+            return self._task, False
+        label = _STATE_UI.get(self._state, ("Ready", "#6a6c74", False))[0]
+        return label, False
+
+    def _controls_width(self) -> float:
+        return 4.0 * self.BTN + 3.0 * self.BTN_GAP
+
+    def _layout_capsule(self) -> None:
+        text, _ = self._display_text()
+        fm = QFontMetricsF(_font(11.5, QFont.Weight.Medium))
+        adv = fm.horizontalAdvance(text)
+        text_w = max(self.MIN_TEXT_W, min(self.MAX_TEXT_W, adv + 2.0))
+        controls_w = self._controls_width()
+        self._pill_w = self.TEXT_X_OFF + text_w + self.TEXT_GAP + controls_w + self.RIGHT_PAD
+        self._pill_h = self.PILL_H
+        total_w = int(math.ceil(self._pill_w + 2.0 * self.S))
+        total_h = int(math.ceil(self._pill_h + 2.0 * self.S))
+        if self.width() != total_w or self.height() != total_h:
+            self.setFixedSize(total_w, total_h)
+        self._layout_buttons()
+        self._position_under_orb()
+
+    def _relayout(self) -> None:
+        self._layout_capsule()
+
+    def _layout_buttons(self) -> None:
+        x0 = self.S + self._pill_w - self.RIGHT_PAD - self._controls_width()
+        y = self.S + (self._pill_h - self.BTN) / 2.0
+        for i, btn in enumerate((self.mic_btn, self.stop_btn, self.clear_btn, self.expand_btn)):
+            btn.move(int(round(x0 + i * (self.BTN + self.BTN_GAP))), int(round(y)))
+
+    def _position_under_orb(self) -> None:
+        if self._orb_rect is None:
+            return
+        screen = QGuiApplication.screenAt(self._orb_rect.center())
         if screen is None:
             screen = QGuiApplication.primaryScreen()
         g = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
-        max_pill_w = min(460.0, max(220.0, float(g.width() - 64)))
-        S = 5.0
-        adv = fm.horizontalAdvance(self._text)
-        if adv + 56.0 <= max_pill_w:
-            pw = max(120.0, adv + 56.0)
-            ph = 36.0
-        else:
-            pw = max_pill_w
-            br = fm.boundingRect(
-                QRectF(0, 0, pw - 56.0, 1000),
-                int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
-                self._text,
-            )
-            ph = max(36.0, float(br.height()) + 16.0)
-        self._pill_w = pw
-        self._pill_h = ph
-        self.setFixedSize(int(math.ceil(pw + 2 * S)), int(math.ceil(ph + 2 * S)))
-        if self._orb_rect is not None:
-            x = int(round(self._orb_rect.center().x() - (pw + 2 * S) / 2.0))
-            y = int(self._orb_rect.bottom() + 1 + 4 - S)
-            x = max(g.left() + 8, min(x, g.right() - self.width() - 8 + 1))
-            y = max(g.top() + 4, min(y, g.bottom() - self.height() - 6 + 1))
-            self.move(x, y)
+        x = int(round(self._orb_rect.center().x() - self.width() / 2.0))
+        # Visual pill top sits a small gap below the orb's bottom edge.
+        y = int(round(self._orb_rect.bottom() + 1 + 6 - self.S))
+        x = max(g.left() + 4, min(x, g.right() - self.width() - 4 + 1))
+        y = max(g.top() + 2, min(y, g.bottom() - self.height() - 4 + 1))
+        self.move(int(x), int(y))
 
     def _tick(self) -> None:
         now = time.monotonic()
-        if not self._text or now >= self._hide_at:
-            self.hide_caption()
-            return
+        if self._caption_text and now >= self._caption_hide_at:
+            self._caption_text = ""
+            self._caption_final = False
+            self._relayout()
         self.update()
+        self._ensure_tick()
 
+    # -- painting ---------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802
-        if not self._text:
-            return
-        now = time.monotonic()
-        fade_in = max(0.0, min(1.0, (now - self._shown_at) / 0.12))
-        fade_out = max(0.0, min(1.0, (self._hide_at - now) / 0.35))
-        alpha = min(fade_in, fade_out)
-        if alpha <= 0.01:
-            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        p.setOpacity(alpha)
-        S = 5.0
+        S = self.S
         pill = QRectF(S, S, self._pill_w, self._pill_h)
-        radius = min(pill.height() / 2.0, 20.0)
+        radius = min(pill.height() / 2.0, 22.0)
         # soft shadow
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(4, 0, -1):
@@ -2586,32 +2859,80 @@ class SubtitleWindow(QWidget):
         p.setPen(QPen(QColor(27, 28, 32, 26), 1.0))
         p.drawPath(path)
 
-        # equalizer bars (live speech) / steady mark (final)
-        bx = pill.left() + 15.0
+        now = time.monotonic()
+        text, is_caption = self._display_text()
+        caption_live = is_caption and not self._caption_final
+        mic_off = self._mic_off()
+        animating = (not mic_off) and (
+            caption_live or self._state in ("listening", "processing", "thinking", "working")
+        )
+        if mic_off:
+            bar_color = QColor("#b3b5bb")
+        elif is_caption or self._state == "listening":
+            bar_color = QColor(CORAL)
+        elif self._state == "done":
+            bar_color = QColor(MINT)
+        elif self._state == "error":
+            bar_color = QColor(RED)
+        elif self._state == "idle":
+            bar_color = QColor("#9a9ca3")
+        else:
+            bar_color = QColor(AMBER)
+
+        bx = pill.left() + 14.0
         cy = pill.center().y()
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(CORAL))
-        for i in range(4):
-            if self._final:
-                h = (6.0, 10.0, 8.0, 5.0)[i]
-            else:
-                h = 5.0 + 5.0 * (0.5 + 0.5 * math.sin(now * 8.0 + i * 1.25))
+        if animating:
+            phase = 1.7 if self._state in ("processing", "thinking", "working") else 0.0
+            heights = [
+                6.0 + 11.0 * (0.5 + 0.5 * math.sin(now * 8.0 + i * 1.25 + phase))
+                for i in range(4)
+            ]
+        elif is_caption:
+            heights = [6.0, 12.0, 9.0, 5.0]
+        elif mic_off:
+            heights = [4.0, 4.0, 4.0, 4.0]
+        else:
+            heights = [5.0, 9.0, 7.0, 4.0]
+        for i, h in enumerate(heights):
             bar = QRectF(bx + i * 5.0, cy - h / 2.0, 2.5, h)
             bp = QPainterPath()
             bp.addRoundedRect(bar, 1.25, 1.25)
-            p.fillPath(bp, QColor(CORAL))
+            p.fillPath(bp, bar_color)
 
-        # caption text
-        p.setFont(_font(12.0, QFont.Weight.Medium))
-        p.setPen(QColor(INK))
-        tr = QRectF(pill.left() + 42.0, pill.top() + 5.0,
-                    pill.width() - 42.0 - 14.0, pill.height() - 10.0)
-        p.drawText(
-            tr,
-            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
-            self._text,
+        font = _font(11.5, QFont.Weight.Medium)
+        fm = QFontMetricsF(font)
+        controls_w = self._controls_width()
+        text_w = max(
+            12.0,
+            pill.width() - self.TEXT_X_OFF - self.TEXT_GAP - controls_w - self.RIGHT_PAD,
         )
+        lines = _elide_two_lines(text, fm, text_w)
+        p.setFont(font)
+        p.setPen(QColor(INK_SOFT if (mic_off and not is_caption) else INK))
+        tx = pill.left() + self.TEXT_X_OFF
+        if len(lines) == 1:
+            r = QRectF(tx, pill.top() + 4.0, text_w, pill.height() - 8.0)
+            p.drawText(
+                r,
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                lines[0],
+            )
+        else:
+            line_h = fm.lineSpacing()
+            y = pill.center().y() - (line_h * len(lines)) / 2.0
+            for i, line in enumerate(lines):
+                r = QRectF(tx, y + i * line_h, text_w, line_h)
+                p.drawText(
+                    r,
+                    int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                    line,
+                )
         p.end()
+
+
+# Kept for API compatibility with the former caption-only pill.
+SubtitleWindow = ControlCapsule
 
 
 # ---------------------------------------------------------------------------
@@ -2629,13 +2950,15 @@ class AirDriveUi(QObject):
     settings_changed = Signal(dict)
     quit_requested = Signal()
     orb_moved = Signal(int, int)
+    clear_clicked = Signal()
 
     def __init__(self, settings: dict[str, Any] | None = None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.orb = OrbWindow()
         self.panel = AskPanel()
-        self.subtitles = SubtitleWindow()
+        self.subtitles = ControlCapsule()
+        self.capsule = self.subtitles
         self._dialog: SettingsDialog | None = None
         self._settings: dict[str, Any] = {
             "custom_instructions": "",
@@ -2669,27 +2992,70 @@ class AirDriveUi(QObject):
         self.panel.confirm_reply.connect(self.confirm_reply)
         self.panel.settings_requested.connect(self.open_settings)
         self.panel.quit_requested.connect(self.quit_requested)
+        self.panel.hidden.connect(lambda: self.subtitles.set_panel_open(False))
+
+        self.subtitles.mute_toggled.connect(self._on_capsule_mute)
+        self.subtitles.stop_clicked.connect(self.stop_clicked)
+        self.subtitles.clear_clicked.connect(self.clear_clicked)
+        self.subtitles.expand_clicked.connect(self.toggle_panel)
+        self.subtitles.reposition_under(self.orb.geometry())
+        self.orb.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.orb:
+            kind = event.type()
+            if kind in (QEvent.Type.Move, QEvent.Type.Resize):
+                self.subtitles.reposition_under(self.orb.geometry())
+            elif kind == QEvent.Type.Show:
+                self.subtitles.reposition_under(self.orb.geometry())
+                self.subtitles.show_capsule()
+            elif kind == QEvent.Type.Hide:
+                self.subtitles.hide_capsule()
+        return super().eventFilter(obj, event)
+
+    def _panel_anchor(self) -> QRect:
+        """Anchor rect for the panel: orb plus the capsule below it."""
+        orb = QRect(self.orb.geometry())
+        cap = getattr(self, "subtitles", None)
+        if cap is not None and cap.isVisible():
+            cg = cap.geometry()
+            if (
+                cg.isValid()
+                and cg.bottom() >= orb.bottom()
+                and cg.top() <= orb.bottom() + 48
+            ):
+                orb.setBottom(cg.bottom())
+        return orb
 
     # -- window management ------------------------------------------------
     def show(self) -> None:
-        self.panel.reposition_under(self.orb.geometry())
+        self.panel.reposition_under(self._panel_anchor())
         self.orb.show()
         self.orb.raise_()
+        self.subtitles.reposition_under(self.orb.geometry())
+        self.subtitles.show_capsule()
 
     def recall(self) -> None:
         self.subtitles.hide_caption()
         if not self.orb.isVisible():
             self.orb.show()
-        self.panel.reposition_under(self.orb.geometry())
+        self.subtitles.reposition_under(self.orb.geometry())
+        self.subtitles.show_capsule()
+        self.panel.reposition_under(self._panel_anchor())
         self.panel.recall()
+        self.subtitles.set_panel_open(True)
 
     def show_panel(self) -> None:
         self.subtitles.hide_caption()
-        self.panel.reposition_under(self.orb.geometry())
+        self.subtitles.reposition_under(self.orb.geometry())
+        self.subtitles.show_capsule()
+        self.panel.reposition_under(self._panel_anchor())
         self.panel.show_panel()
+        self.subtitles.set_panel_open(True)
 
     def hide_panel(self) -> None:
         self.panel.hide_panel()
+        self.subtitles.set_panel_open(False)
 
     def toggle_panel(self) -> None:
         if self.panel.isVisible():
@@ -2702,6 +3068,8 @@ class AirDriveUi(QObject):
 
     def _hide_all(self) -> None:
         self.subtitles.hide_caption()
+        self.subtitles.hide_capsule()
+        self.subtitles.set_panel_open(False)
         self.panel.hide_panel()
         self.orb.hide()
 
@@ -2711,9 +3079,8 @@ class AirDriveUi(QObject):
     def say_anchor_rect(self) -> QRect | None:
         """Screen rect the transient AI reply bubble must stay below.
 
-        Starts at the orb; if the live speech caption pill is showing directly
-        under the orb, extends to its bottom so the AI bubble stacks below both
-        instead of overlapping the orb or the user's caption.
+        Starts at the orb; the persistent control capsule sits directly under
+        the orb, so extend to its bottom to stack the AI bubble below both.
         """
         try:
             if not self.orb.isVisible():
@@ -2725,7 +3092,7 @@ class AirDriveUi(QObject):
                 if (
                     sg.isValid()
                     and sg.bottom() >= anchor.bottom()
-                    and sg.top() <= anchor.bottom() + 24
+                    and sg.top() <= anchor.bottom() + 48
                 ):
                     anchor.setBottom(sg.bottom())
             return anchor
@@ -2734,12 +3101,12 @@ class AirDriveUi(QObject):
 
     def move_orb(self, x: int, y: int) -> None:
         self.orb.move(int(x), int(y))
-        self.panel.reposition_under(self.orb.geometry())
         self.subtitles.reposition_under(self.orb.geometry())
+        self.panel.reposition_under(self._panel_anchor())
 
     def _on_orb_moved(self, x: int, y: int) -> None:
-        self.panel.reposition_under(self.orb.geometry())
         self.subtitles.reposition_under(self.orb.geometry())
+        self.panel.reposition_under(self._panel_anchor())
         self.orb_moved.emit(int(x), int(y))
 
     # -- settings dialog --------------------------------------------------
@@ -2820,9 +3187,11 @@ class AirDriveUi(QObject):
     def set_state(self, state: str, detail: str = "") -> None:
         self.panel.set_state(state, detail)
         self.orb.set_state(state)
+        self.subtitles.set_state(state, detail)
 
     def set_task(self, text: str) -> None:
         self.panel.set_task(text)
+        self.subtitles.set_task(text)
         active = bool(str(text or "").strip())
         if active:
             if self.panel.isVisible() and not self.panel.confirm_active():
@@ -2834,23 +3203,34 @@ class AirDriveUi(QObject):
     def set_elapsed(self, seconds: float) -> None:
         self.panel.set_elapsed(seconds)
 
+    def set_drawing_count(self, count: int) -> None:
+        self.subtitles.set_drawing_count(count)
+
+    def _on_capsule_mute(self, muted: bool) -> None:
+        self.panel.set_muted(muted)
+        self.mute_toggled.emit(bool(muted))
+
     def set_transcript(self, kind: str, text: str) -> None:
         self.panel.set_transcript(kind, text)
         k = str(kind or "").strip().lower()
-        if k in ("partial", "you"):
+        if k in ("partial", "you", "final"):
             if self.panel.isVisible() or not self.orb.isVisible():
                 self.subtitles.hide_caption()
             else:
-                self.subtitles.show_caption(text, final=(k == "you"), orb_rect=self.orb.geometry())
+                self.subtitles.show_caption(
+                    text, final=(k != "partial"), orb_rect=self.orb.geometry()
+                )
 
     def set_muted(self, muted: bool) -> None:
         self.panel.set_muted(muted)
+        self.subtitles.set_muted(muted)
         if muted:
             self.subtitles.hide_caption()
 
     def set_voice_mode(self, mode: str) -> None:
         self._settings["voice_mode"] = _norm_voice_mode(mode)
         self.panel.set_voice_mode(self._settings["voice_mode"])
+        self.subtitles.set_voice_mode(self._settings["voice_mode"])
         if self._settings["voice_mode"] == "typing":
             self.subtitles.hide_caption()
         if self._dialog is not None:
@@ -2868,8 +3248,10 @@ class AirDriveUi(QObject):
     def show_confirm(self, cmd_text: str, reason: str, timeout_s: float) -> None:
         if not self.orb.isVisible():
             self.orb.show()
-        self.panel.reposition_under(self.orb.geometry())
+        self.subtitles.show_capsule()
+        self.panel.reposition_under(self._panel_anchor())
         self.panel.show_confirm(cmd_text, reason, timeout_s)
+        self.subtitles.set_panel_open(True)
 
     def close_confirm(self) -> None:
         self.panel.close_confirm()
@@ -2880,6 +3262,7 @@ class AirDriveUi(QObject):
 
 __all__ = [
     "OrbWindow",
+    "ControlCapsule",
     "SubtitleWindow",
     "AskPanel",
     "SettingsDialog",

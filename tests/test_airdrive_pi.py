@@ -379,3 +379,200 @@ def test_harness_spoken_stop_and_late_utterance():
     harness.add_utterance("stop now")
     assert harness._stopped is True
     assert ks.stopped is True
+
+def test_tool_host_desktop_sequence_routes_steps_and_gates():
+    host, engine, ks, _ = _make_host()
+
+    async def go():
+        r = await host.call(
+            "desktop_sequence",
+            {
+                "steps": [
+                    {"tool": "desktop_click", "args": {"x": 10, "y": 10}},
+                    {"tool": "desktop_type", "args": {"text": "hello"}},
+                    {"tool": "desktop_draw", "args": {"kind": "box", "x": 10, "y": 20, "w": 40, "h": 30}},
+                    {"tool": "desktop_answer", "args": {"text": "Done"}},
+                ]
+            },
+            "s1",
+        )
+        assert not r["isError"], r
+        assert r["details"]["ok"] is True
+        steps = r["details"]["steps"]
+        assert [s["tool"] for s in steps] == [
+            "desktop_click",
+            "desktop_type",
+            "desktop_draw",
+            "desktop_answer",
+        ]
+        assert all(s["ok"] for s in steps)
+        assert "1. desktop_click" in r["text"] and "4. desktop_answer" in r["text"]
+        assert any(ev[0].verb == "box" for ev in engine.bridge.events("draw_cmd"))
+        assert engine.bridge.events("answer_text")
+
+        # Guide mode blocks mutations inside a sequence and stops later steps.
+        ghost, gengine, _, _ = _make_host(mode="guide")
+        r = await ghost.call(
+            "desktop_sequence",
+            {
+                "steps": [
+                    {"tool": "desktop_click", "args": {"x": 10, "y": 10}},
+                    {"tool": "desktop_answer", "args": {"text": "Should not show"}},
+                ]
+            },
+            "s2",
+        )
+        assert r["isError"] and "Guide mode" in r["text"]
+        assert r["details"]["ok"] is False and len(r["details"]["steps"]) == 1
+        assert not gengine.bridge.events("answer_text")
+
+        # stop_on_error=false continues after a failed step.
+        r = await ghost.call(
+            "desktop_sequence",
+            {
+                "steps": [
+                    {"tool": "desktop_click", "args": {"x": 10, "y": 10}},
+                    {"tool": "desktop_answer", "args": {"text": "Shown"}},
+                ],
+                "stop_on_error": False,
+            },
+            "s2b",
+        )
+        assert r["isError"] and len(r["details"]["steps"]) == 2
+        assert r["details"]["steps"][1]["ok"] is True
+        assert gengine.bridge.events("answer_text")
+
+        # Unknown/nested tools are rejected before any step runs.
+        for bad_step in (
+            {"tool": "desktop_nope", "args": {}},
+            {"tool": "desktop_sequence", "args": {"steps": []}},
+        ):
+            fresh, fengine, _, _ = _make_host()
+            r = await fresh.call(
+                "desktop_sequence",
+                {"steps": [{"tool": "desktop_answer", "args": {"text": "Pre"}}, bad_step]},
+                "s3",
+            )
+            assert r["isError"]
+            assert not fengine.bridge.events("answer_text")
+
+        r = await host.call("desktop_sequence", {"steps": [{"tool": "desktop_wait", "args": {}}] * 21}, "s4")
+        assert r["isError"]
+
+        # SafetyGate still applies inside a sequence.
+        r = await host.call(
+            "desktop_sequence",
+            {"steps": [{"tool": "desktop_type", "args": {"text": "sudo rm -rf /"}}]},
+            "s5",
+        )
+        assert r["isError"] and "Blocked by safety" in r["text"]
+
+        ks.trigger("stop")
+        r = await host.call("desktop_sequence", {"steps": [{"tool": "desktop_wait", "args": {"ms": 1}}]}, "s6")
+        assert r["isError"] and "stopped" in r["text"].lower()
+
+    asyncio.run(go())
+
+
+def test_tool_host_draw_clear_erase_width_and_ink():
+    host, engine, _, _ = _make_host()
+
+    async def go():
+        r = await host.call("desktop_draw", {"kind": "clear"}, "d1")
+        assert not r["isError"], r
+        assert engine.bridge.events("draw_cmd")[-1][0].verb == "clear"
+        assert r["details"]["command"] == "clear"
+
+        r = await host.call("desktop_draw", {"kind": "erase", "id": "note1"}, "d2")
+        assert not r["isError"], r
+        cmd = engine.bridge.events("draw_cmd")[-1][0]
+        assert cmd.verb == "erase" and cmd.args.get("id") == "note1"
+        assert r["details"]["command"] == "erase @note1"
+
+        r = await host.call("desktop_draw", {"kind": "erase", "x": 10, "y": 20, "w": 30, "h": 40}, "d3")
+        assert not r["isError"], r
+        cmd = engine.bridge.events("draw_cmd")[-1][0]
+        assert (cmd.args["x"], cmd.args["y"], cmd.args["w"], cmd.args["h"]) == (10, 20, 30, 40)
+
+        r = await host.call(
+            "desktop_draw",
+            {"kind": "circle", "x": 300, "y": 200, "r": 40, "width": 6, "label": "target"},
+            "d4",
+        )
+        assert not r["isError"], r
+        cmd = engine.bridge.events("draw_cmd")[-1][0]
+        assert cmd.args["width"] == 6
+        assert "width=6" in r["details"]["command"]
+
+        for bad_w in (0, 25):
+            r = await host.call(
+                "desktop_draw", {"kind": "circle", "x": 300, "y": 200, "r": 40, "width": bad_w}, "d5"
+            )
+            assert r["isError"] and "width" in r["text"]
+
+        r = await host.call(
+            "desktop_draw",
+            {"kind": "pen", "x": 100, "y": 100, "moves": [[10, 0], [0, 10]], "width": 3, "speed": "fast"},
+            "d6",
+        )
+        assert not r["isError"], r
+        cmd = engine.bridge.events("draw_cmd")[-1][0]
+        assert cmd.verb == "pen"
+        assert cmd.args["moves"] == [[10, 0], [0, 10]]
+        assert cmd.args["width"] == 3 and cmd.args["speed"] == 1600
+
+        r = await host.call(
+            "desktop_draw",
+            {"kind": "stroke", "points": [[20, 20], [40, 30], [60, 20]], "width": 2},
+            "d7",
+        )
+        assert not r["isError"], r
+        cmd = engine.bridge.events("draw_cmd")[-1][0]
+        assert cmd.verb == "stroke" and cmd.args["pts"] == [[20, 20], [40, 30], [60, 20]]
+        assert cmd.args["width"] == 2
+
+        # Underline anchored to a control sits just below its rect.
+        r = await host.call("desktop_find_control", {"query": "Save"}, "d8a")
+        cid = r["details"]["candidates"][0]["id"]
+        r = await host.call("desktop_draw", {"kind": "underline", "control_id": cid, "width": 4}, "d8")
+        assert not r["isError"], r
+        cmd = engine.bridge.events("draw_cmd")[-1][0]
+        assert cmd.verb == "underline"
+        assert (cmd.args["x1"], cmd.args["y1"], cmd.args["x2"], cmd.args["y2"]) == (100, 236, 180, 236)
+        assert cmd.args["width"] == 4
+
+    asyncio.run(go())
+
+
+def test_tool_host_observe_includes_freshness(monkeypatch):
+    monkeypatch.setattr("airdrive.pi_tools.foreground_window_info", lambda: {"app": "testapp", "title": "Test"})
+    host, engine, _, _ = _make_host()
+    frame = Frame(b"", 1280, 720, 0.0, 7, engine.display, changed=False, meta={"age_ms": 1234.5})
+
+    async def fresh(timeout=1.0):
+        return frame
+
+    engine._fresh_frame = fresh
+
+    async def go():
+        r = await host.call("desktop_observe", {"include_image": False}, "o1")
+        assert not r["isError"], r
+        d = r["details"]
+        assert d["width"] == 1280 and d["height"] == 720 and d["ocr_lines"] >= 1
+        assert d["frame_seq"] == 7
+        assert d["age_ms"] == 1234.5
+        assert d["changed"] is False
+        assert "images" not in r
+        assert "Save" in r["text"]
+
+        # Age is derived from the engine clock when the frame/meta lacks it.
+        engine.clock = SessionClock()
+        frame.meta = {}
+        frame.seq = 0
+        frame.changed = True
+        r = await host.call("desktop_observe", {"include_image": False}, "o2")
+        assert r["details"]["frame_seq"] == 0
+        assert r["details"]["changed"] is True
+        assert r["details"]["age_ms"] >= 0
+
+    asyncio.run(go())

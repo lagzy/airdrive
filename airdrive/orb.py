@@ -317,6 +317,23 @@ def draw_icon(painter: QPainter, kind: str, rect: QRectF, color: Any, stroke: fl
         path.lineTo(P(0.5, 0.64))
         path.lineTo(P(0.76, 0.38))
         painter.drawPath(path)
+    elif kind == "chevron_up":
+        path = QPainterPath()
+        path.moveTo(P(0.24, 0.62))
+        path.lineTo(P(0.5, 0.36))
+        path.lineTo(P(0.76, 0.62))
+        painter.drawPath(path)
+    elif kind == "clear":
+        # Eraser block above a baseline (clear drawings).
+        painter.save()
+        painter.translate(ox + 0.5 * s, oy + 0.5 * s)
+        painter.rotate(-32)
+        painter.drawRoundedRect(
+            QRectF(-0.30 * s, -0.15 * s, 0.60 * s, 0.30 * s), 0.07 * s, 0.07 * s
+        )
+        painter.drawLine(QPointF(-0.02 * s, -0.15 * s), QPointF(-0.02 * s, 0.15 * s))
+        painter.restore()
+        painter.drawLine(P(0.18, 0.86), P(0.84, 0.86))
     elif kind == "check":
         path = QPainterPath()
         path.moveTo(P(0.20, 0.53))

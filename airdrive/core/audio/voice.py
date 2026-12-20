@@ -163,6 +163,10 @@ class VoicePipeline:
     # Push-to-talk: True while the current hold should record until the
     # explicit release sentinel (no silence auto-end).
     manual: Callable[[], bool] | None = None
+    # Tier-0 deterministic fast path: called synchronously with an early
+    # partial transcript before the slow decider. True fires on_intent
+    # immediately (for strict safe local commands only).
+    fast_intent: Callable[[str], bool] | None = None
 
     async def _addressed(self, text: str) -> tuple[float | None, float]:
         """P(addressed to agent) for a final transcript."""
@@ -258,6 +262,31 @@ class VoicePipeline:
                 await self._emit(self.on_partial, text)
             if self._fired:
                 return
+            # Tier-0 fast path: a strict local command can act on the first
+            # partial, before the decider or final STT adds latency. Skip
+            # empty/single-character fragments; the callback decides what
+            # text is strict enough.
+            if (
+                self.fast_intent is not None
+                and accept_partials
+                and pcm_seq == utterance_seq
+                and not self._fired
+                and len(text.strip()) >= 2
+            ):
+                try:
+                    fast_fired = bool(self.fast_intent(text))
+                except Exception:
+                    fast_fired = False
+                if fast_fired:
+                    self._fired = True
+                    pending_fired = True
+                    if vad is not None and not vad_manual and pcm_seq == utterance_seq:
+                        vad.set_hangover_ms(self.quick_silence_ms)
+                    self.events.append(
+                        VoiceEvent("intent", text, time.monotonic() - start, 1.0, stt_ms, 0.0)
+                    )
+                    await self._emit(self.on_intent, text)
+                    return
             # Apply the cheap unfinished-phrase hint before any slow decider
             # call so a phrase like "Now draw a..." keeps the window open
             # immediately when its partial transcript arrives.

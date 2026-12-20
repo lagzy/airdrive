@@ -372,6 +372,21 @@ class DrawItem:
                 path.lineTo(self.b)
             else:
                 path.quadTo(c, self.b)
+        elif v == "underline" and self.a is not None and self.b is not None:
+            a, b = self.a, self.b
+            dx, dy = b.x() - a.x(), b.y() - a.y()
+            length = math.hypot(dx, dy)
+            path.moveTo(a)
+            if length > 0.01:
+                # A slight hand-drawn wave along the line: the pen wobbles a
+                # little off the straight stroke, never off the endpoints.
+                nx, ny = -dy / length, dx / length
+                bend = clamp(length * 0.015, 1.0, 4.0)
+                c1 = QPointF(a.x() + dx * 0.33 + nx * bend, a.y() + dy * 0.33 + ny * bend)
+                c2 = QPointF(a.x() + dx * 0.67 - nx * bend * 0.6, a.y() + dy * 0.67 - ny * bend * 0.6)
+                path.cubicTo(c1, c2, b)
+            else:
+                path.lineTo(b)
         elif v in INK_VERBS and self.pts:
             path = smooth_path(self.pts)
         self._path = path
@@ -784,7 +799,7 @@ def build_layout(item: DrawItem, sw: float, sh: float) -> ItemLayout:
     v = item.verb
     pad = 4.0
     pill = None
-    if item.text and v in ("box", "highlight", "circle", "ellipse", "arrow", "step"):
+    if item.text and v in ("box", "highlight", "circle", "ellipse", "arrow", "underline", "step"):
         pw, ph, _ = pill_metrics(item.text, item.icon)
 
     if v in SHAPE_VERBS:
@@ -828,6 +843,28 @@ def build_layout(item: DrawItem, sw: float, sh: float) -> ItemLayout:
                 x, y = a.x() - pw / 2.0, a.y() + 8.0
                 if y + ph > sh - 8.0:
                     y = a.y() - 8.0 - ph
+            x = clamp(x, 8.0, max(8.0, sw - pw - 8.0))
+            y = clamp(y, 8.0, max(8.0, sh - ph - 8.0))
+            pill = QRectF(x, y, pw, ph)
+            hit = hit.united(pill.adjusted(-3.0, -3.0, 3.0, 3.0))
+            visual = visual.united(pill)
+        return ItemLayout(hit_rect=hit, visual_rect=visual, pill_rect=pill)
+
+    if v == "underline":
+        a, b = item.a, item.b
+        if a is None or b is None:
+            return ItemLayout(hit_rect=QRectF())
+        base = QRectF(min(a.x(), b.x()), min(a.y(), b.y()), abs(b.x() - a.x()), abs(b.y() - a.y()))
+        grow = max(item.width / 2.0 + 9.0, 12.0)
+        hit = base.adjusted(-grow, -grow, grow, grow)
+        visual = QRectF(base)
+        if item.text:
+            if pill is None:
+                pw, ph, _ = pill_metrics(item.text, item.icon)
+            x = base.center().x() - pw / 2.0
+            y = base.bottom() + 8.0
+            if y + ph > sh - 8.0:
+                y = base.top() - 8.0 - ph
             x = clamp(x, 8.0, max(8.0, sw - pw - 8.0))
             y = clamp(y, 8.0, max(8.0, sh - ph - 8.0))
             pill = QRectF(x, y, pw, ph)
@@ -962,6 +999,15 @@ def paint_item(p: QPainter, item: DrawItem, now: float, sw: float, sh: float) ->
 
     elif v == "line":
         full = item.path()
+        drawn = full if k >= 0.999 else trim_path(full, k)
+        _paint_stroke(p, drawn, color, item.width)
+        _draw_shape_label(p, item, lay, k)
+
+    elif v == "underline":
+        full = item.path()
+        if full.isEmpty():
+            p.restore()
+            return
         drawn = full if k >= 0.999 else trim_path(full, k)
         _paint_stroke(p, drawn, color, item.width)
         _draw_shape_label(p, item, lay, k)

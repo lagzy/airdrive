@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from typing import Callable
 
 from PIL import Image
@@ -12,6 +13,25 @@ from ..clock import SessionClock
 from ..types import DisplayGeometry, Frame
 from .gate import ChangeGate, encode_jpeg
 from .ring import FrameRing
+
+_MISSING = object()
+
+
+class _RollingAverage:
+    """Bounded mean of recent timing samples (no unbounded growth)."""
+
+    __slots__ = ("_samples", "_total")
+
+    def __init__(self, maxlen: int = 32):
+        self._samples: deque[float] = deque(maxlen=maxlen)
+        self._total = 0.0
+
+    def add(self, value: float) -> float:
+        if len(self._samples) == self._samples.maxlen:
+            self._total -= self._samples[0]
+        self._samples.append(value)
+        self._total += value
+        return self._total / len(self._samples)
 
 
 class Capturer:
@@ -31,6 +51,8 @@ class Capturer:
         gate: ChangeGate | None = None,
         on_frame: Callable[[Frame], None] | None = None,
         on_capture_lost: Callable[[], None] | None = None,
+        retry_backoff_s: float = 0.1,
+        max_backoff_s: float = 2.0,
     ):
         self.backend = backend
         self.display = display
@@ -42,19 +64,46 @@ class Capturer:
         self.gate = gate or ChangeGate()
         self.on_frame = on_frame
         self.on_capture_lost = on_capture_lost
+        self.retry_backoff_s = max(0.0, retry_backoff_s)
+        self.max_backoff_s = max(self.retry_backoff_s, max_backoff_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
+        self._grab_timing = _RollingAverage()
+        self._encode_timing = _RollingAverage()
+        self.stats = {
+            "grabs": 0,
+            "kept": 0,
+            "errors": 0,
+            "grab_ms": 0.0,  # rolling mean of recent grabs
+            "encode_ms": 0.0,  # rolling mean of recent encodes
+            "last_grab_ms": 0.0,
+            "last_encode_ms": 0.0,
+        }
         self.last_error: str | None = None
+        self._consecutive_errors = 0
+        self._lost_reported = False
+
+    def _record_grab_ms(self, value: float) -> None:
+        self.stats["last_grab_ms"] = value
+        self.stats["grab_ms"] = round(self._grab_timing.add(value), 1)
+
+    def _record_encode_ms(self, value: float) -> None:
+        self.stats["last_encode_ms"] = value
+        self.stats["encode_ms"] = round(self._encode_timing.add(value), 1)
 
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
         t0 = time.monotonic()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)
         t1 = time.monotonic()
+        grab_ms = round((t1 - t0) * 1000, 1)
         self.stats["grabs"] += 1
-        self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
+        self._record_grab_ms(grab_ms)
+        prev_thumb = getattr(self.gate, "last_thumb", _MISSING)
+        prev_kept_t = getattr(self.gate, "last_kept_t", _MISSING)
         keep, changed, score = self.gate.check(img, t)
+        tile_diff = round(float(getattr(self.gate, "last_tile_score", 0.0)), 2)
+        changed_rect = getattr(self.gate, "last_rect", None)
         if not keep:
             # The screen still matches the newest kept frame: record that so the
             # observation clock measures real staleness, not gate hold time.
@@ -62,9 +111,31 @@ class Capturer:
             if newest is not None:
                 newest.meta["verified_t"] = t
             return None
-        jpeg = encode_jpeg(img, self.jpeg_quality)
-        self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+        encode_start = time.monotonic()
+        try:
+            jpeg = encode_jpeg(img, self.jpeg_quality)
+        except Exception:
+            encode_ms = round((time.monotonic() - encode_start) * 1000, 1)
+            self._record_encode_ms(encode_ms)
+            # Do not consume the gate state for a frame that was never kept;
+            # the retry must still see this screen as changed.
+            if prev_thumb is not _MISSING:
+                self.gate.last_thumb = prev_thumb
+            if prev_kept_t is not _MISSING:
+                self.gate.last_kept_t = prev_kept_t
+            raise
+        encode_ms = round((time.monotonic() - encode_start) * 1000, 1)
+        self._record_encode_ms(encode_ms)
         self.stats["kept"] += 1
+        meta = {
+            "grab_ms": grab_ms,
+            "encode_ms": encode_ms,
+            "backend": self.backend.name,
+            "diff": round(score, 2),
+            "tile_diff": tile_diff,
+        }
+        if changed_rect is not None:
+            meta["changed_rect"] = list(changed_rect)
         frame = Frame(
             jpeg=jpeg,
             width=img.width,
@@ -73,28 +144,60 @@ class Capturer:
             display=self.display,
             changed=changed,
             diff=round(score, 2),
-            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
+            meta=meta,
         )
         self.ring.push(frame)
         if self.on_frame:
             self.on_frame(frame)
         return frame
 
+    def _report_capture_lost(self) -> None:
+        # Before the first frame there is no stale observation to act on.
+        # Report once per failure streak; callback errors must not kill capture.
+        if self._lost_reported or self.on_capture_lost is None:
+            return
+        if self._stop.is_set() or self.ring.newest() is None:
+            return
+        self._lost_reported = True
+        try:
+            self.on_capture_lost()
+        except Exception:
+            pass
+
     def _run(self) -> None:
         period = 1.0 / max(self.fps, 0.1)
-        while not self._stop.is_set():
-            start = time.monotonic()
-            try:
-                self.capture_once()
-            except Exception as exc:
-                self.stats["errors"] += 1
-                self.last_error = str(exc)
-                # Before the first frame there is no stale observation to act on.
-                if self.on_capture_lost is not None and not self._stop.is_set() and self.ring.newest() is not None:
-                    self.on_capture_lost()
+        try:
+            while not self._stop.is_set():
+                start = time.monotonic()
+                failed = False
+                try:
+                    self.capture_once()
+                except Exception as exc:
+                    failed = True
+                    self.stats["errors"] += 1
+                    self.last_error = str(exc)
+                    self._consecutive_errors += 1
+                    self._report_capture_lost()
+                else:
+                    self._consecutive_errors = 0
+                    self._lost_reported = False
+                if self._stop.is_set():
                     break
-            elapsed = time.monotonic() - start
-            self._stop.wait(max(0.0, period - elapsed))
+                if failed:
+                    shift = min(self._consecutive_errors - 1, 8)
+                    backoff = max(period, self.retry_backoff_s * (2**shift))
+                    delay = min(self.max_backoff_s, backoff)
+                    self._stop.wait(max(0.0, delay))
+                else:
+                    elapsed = time.monotonic() - start
+                    self._stop.wait(max(0.0, period - elapsed))
+        finally:
+            close = getattr(self.backend, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def start(self) -> "Capturer":
         if self._thread is None:

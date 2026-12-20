@@ -13,11 +13,15 @@ from types import SimpleNamespace
 import pytest
 
 from airdrive.core.audio import sources, vad
+from airdrive.core.audio.early import early_enabled
 from airdrive.core.audio.voice import (
+    INTENT_COMPLETE,
     VoicePipeline,
     endpoint_hangover_ms,
     transcript_looks_incomplete,
 )
+from airdrive.core.decide import base as dq
+from airdrive.core.decide.local import LocalDecider
 from airdrive.voice import VoiceController
 
 RATE = 16000
@@ -265,6 +269,51 @@ def test_pipeline_incomplete_partial_extends_thinking_pause():
     asyncio.run(pipe.run(source()))
     assert finals == ["Now draw a"]
     assert any("Now draw a" in call for call in decider.calls)
+
+
+def test_local_decider_partial_verdicts_and_endpoint_tuning():
+    decider = LocalDecider()
+
+    def verdict(text: str) -> dict[str, float | None]:
+        answers = asyncio.run(
+            decider.decide([dq.addressed_to_agent(), INTENT_COMPLETE], text=text)
+        )
+        return {a.name: a.probability for a in answers}
+
+    complete = verdict("open chrome")
+    assert complete["addressed_to_agent"] >= 0.7
+    assert complete["intent_complete"] >= 0.7
+    assert (
+        endpoint_hangover_ms(
+            complete["intent_complete"], "open chrome",
+            auto_ms=2200, quick_ms=650, thinking_ms=4500,
+        )
+        == 650
+    )
+
+    for fragment in ("Now draw a.", "Now draw", "open the", "I want to", "click,", ""):
+        v = verdict(fragment)
+        assert v["intent_complete"] < 0.5, fragment
+        assert (
+            endpoint_hangover_ms(
+                v["intent_complete"], fragment,
+                auto_ms=2200, quick_ms=650, thinking_ms=4500,
+            )
+            == 4500
+        ), fragment
+
+    # Fragments after an imperative verb stay open; addressed_to_agent remains
+    # conservative for non-request chatter.
+    assert verdict("open the")["addressed_to_agent"] >= 0.7
+    assert verdict("the weather is nice")["addressed_to_agent"] < 0.5
+
+
+def test_early_transcription_skips_mimo_cloud_unless_explicitly_on():
+    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-flash", stt_early="auto")) is False
+    assert early_enabled(SimpleNamespace(stt="whisper-local", stt_model="mimo-v2.6-flash", stt_early="auto")) is False
+    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-flash", stt_early="on")) is True
+    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-flash", stt_early="off")) is False
+    assert early_enabled(SimpleNamespace(stt="whisper-local:parakeet-tdt-0.6b-v2-int8", stt_early="auto")) is True
 
 
 def test_pipeline_skips_stt_for_silence():

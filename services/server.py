@@ -37,6 +37,12 @@ MIMO_PROMPT = (
 )
 _MIMO_CLIENT = None
 _MIMO_CLIENT_LOCK = threading.Lock()
+_PROXY_CLIENT = None
+_PROXY_CLIENT_LOCK = threading.Lock()
+
+# Request body caps read from Content-Length before touching the socket.
+MAX_STT_BODY = 32 * 1024 * 1024
+MAX_PROXY_BODY = 16 * 1024 * 1024
 
 
 def _mimo_client():
@@ -51,6 +57,55 @@ def _mimo_client():
                 limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
             )
         return _MIMO_CLIENT
+
+
+def _proxy_client():
+    """Persistent threaded client for planner proxy turns: keeps the TLS
+    connection to OpenCode Go warm across turns instead of handshaking again."""
+    global _PROXY_CLIENT
+    with _PROXY_CLIENT_LOCK:
+        if _PROXY_CLIENT is None or _PROXY_CLIENT.is_closed:
+            import httpx
+            _PROXY_CLIENT = httpx.Client(
+                timeout=httpx.Timeout(300.0, connect=15.0),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return _PROXY_CLIENT
+
+
+class BodySizeError(ValueError):
+    """The request body has no usable Content-Length or is over the limit."""
+
+
+def checked_content_length(headers, limit: int) -> int:
+    """Validated Content-Length, or BodySizeError when missing/invalid/oversized.
+
+    Callers answer 413 without reading, so a huge or chunked upload cannot make
+    the server buffer an unbounded body."""
+    raw = headers.get("Content-Length")
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        raise BodySizeError("missing Content-Length")
+    if not text.isascii() or not text.isdigit():
+        raise BodySizeError("invalid Content-Length")
+    try:
+        length = int(text)
+    except ValueError:
+        raise BodySizeError("invalid Content-Length") from None
+    if length > limit:
+        raise BodySizeError("request body too large")
+    return length
+
+
+def read_request_body(handler, limit: int) -> bytes | None:
+    """Read a bounded request body, or reply 413 JSON and return None."""
+    try:
+        length = checked_content_length(handler.headers, limit)
+    except BodySizeError as exc:
+        handler.close_connection = True
+        handler._json(413, {"error": str(exc)})
+        return None
+    return handler.rfile.read(length) if length else b""
 
 
 def log(*a):
@@ -471,8 +526,9 @@ class STTHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.rstrip("/") not in ("/v1/audio/transcriptions", "/audio/transcriptions"):
             return self._json(404, {"error": "not found"})
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
+        body = read_request_body(self, MAX_STT_BODY)
+        if body is None:
+            return
         fields = parse_multipart(body, self.headers.get("Content-Type", ""))
         wav = fields.get("file")
         if not wav:
@@ -485,8 +541,13 @@ class STTHandler(BaseHTTPRequestHandler):
             return self._json(500, {"error": f"{type(e).__name__}: {e}"[:300]})
         st = getattr(ENGINE, "last_stats", None) or {}
         log(f"STT {len(wav)//1024}KiB {st.get('dur', 0):.2f}s rms={st.get('rms', 0):.3f} "
-            f"gain={st.get('gain', 0):.2f} lang={language} -> {secs:.2f}s text={text[:80]!r}")
+            f"gain={st.get('gain', 0):.2f} lang={language} -> {secs:.2f}s {stt_log_summary(text)}")
         self._json(200, {"text": text})
+
+
+def stt_log_summary(text: str) -> str:
+    """Transcripts stay out of logs: record only whether text came back and its size."""
+    return f"chars={len(text)}" if text else "empty"
 
 
 # ---------------- OpenCode Go header-injecting proxy ----------------
@@ -545,12 +606,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
+        body = read_request_body(self, MAX_PROXY_BODY)
+        if body is None:
+            return
         self._forward("POST", body)
 
     def _forward(self, method, body):
-        import httpx
         if method == "POST":
             body = reinforce_chat_body(body)
         key = go_key()
@@ -569,17 +630,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
         t0 = time.perf_counter()
         sent = False
         try:
-            with httpx.Client(timeout=httpx.Timeout(300.0, connect=15.0)) as client:
-                with client.stream(method, url, content=body or None, headers=headers) as r:
-                    self.send_response(r.status_code)
-                    self.send_header("Content-Type", r.headers.get("content-type", "application/json"))
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    sent = True
-                    for chunk in r.iter_bytes():
-                        if chunk:
-                            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                    self.wfile.write(b"0\r\n\r\n")
+            client = _proxy_client()
+            with client.stream(method, url, content=body or None, headers=headers) as r:
+                self.send_response(r.status_code)
+                self.send_header("Content-Type", r.headers.get("content-type", "application/json"))
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                sent = True
+                for chunk in r.iter_bytes():
+                    if chunk:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.write(b"0\r\n\r\n")
             log(f"proxy {method} {suffix} -> {r.status_code} in {time.perf_counter()-t0:.2f}s")
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             log(f"proxy {method} {suffix}: client disconnected after {time.perf_counter()-t0:.2f}s (normal on stop)")

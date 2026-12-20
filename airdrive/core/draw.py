@@ -6,6 +6,7 @@ One line per drawing, in the same stream as click and type (docs/draw.md):
     circle X Y R ["label"]       circle #N ["label"]
     ellipse X Y W H ["label"]    ellipse #N ["label"]
     line X1 Y1 X2 Y2             arrow X1 Y1 X2 Y2 ["label"]   arrow #N ["label"]
+    underline X1 Y1 X2 Y2 ["label"]    underline #N ["label"]  (a hand-drawn underline)
     stroke X1 Y1 X2 Y2 ...       (a smoothed freehand path, 2-48 points)
     step K X Y ["label"]         step K #N ["label"]       (numbered badge 1-99)
     label X Y "text"             label #N "text"           (a short tag)
@@ -47,6 +48,7 @@ SHAPES = (
     "ellipse",
     "line",
     "arrow",
+    "underline",
     "stroke",
     "step",
     "label",
@@ -69,7 +71,7 @@ DRAW_ALIASES = {
     "callout": "card",
 }
 # Shapes that also take `#N` (an element of the turn's table) instead of a place.
-ELEMENT_SHAPES = {"box", "highlight", "circle", "ellipse", "arrow", "step", "label", "card", "answer"}
+ELEMENT_SHAPES = {"box", "highlight", "circle", "ellipse", "arrow", "underline", "step", "label", "card", "answer"}
 ELEMENT_DRAW_VERBS = {f"el_{s}" for s in ELEMENT_SHAPES}
 ALL_DRAW_VERBS = DRAW_VERBS | ELEMENT_DRAW_VERBS
 # What every client has drawn since v1: these, with no option, label or
@@ -148,6 +150,7 @@ _NUM_COUNT = {
     "circle": 3,
     "line": 4,
     "arrow": 4,
+    "underline": 4,
     "label": 2,
     "card": 2,
     "text": 2,
@@ -159,6 +162,7 @@ _NEEDS = {
     "circle": "circle needs X Y R",
     "line": "line needs X1 Y1 X2 Y2",
     "arrow": "arrow needs X1 Y1 X2 Y2",
+    "underline": 'underline needs X1 Y1 X2 Y2 or #N',
     "label": 'label needs X Y "text" or #N "text"',
     "card": 'card needs X Y "text" or #N "text"',
     "text": 'text needs X Y "text"',
@@ -169,9 +173,9 @@ _NEEDS = {
     "erase": "erase needs @id or X Y W H",
     "answer": 'answer needs "text" (answer "...", answer #N "...", answer X Y "...")',
 }
-LABELED = {"box", "highlight", "circle", "ellipse", "arrow", "step"}
+LABELED = {"box", "highlight", "circle", "ellipse", "arrow", "underline", "step"}
 NEEDS_TEXT = {"label", "card", "text", "answer"}
-WIDTHS = {"line", "arrow", "stroke", "pen", "marker", "box", "highlight", "circle", "ellipse"}
+WIDTHS = {"line", "arrow", "underline", "stroke", "pen", "marker", "box", "highlight", "circle", "ellipse"}
 ICONS = {"label", "card", "step", "answer"}
 PACED = {"stroke", "pen", "marker"}
 
@@ -407,7 +411,7 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
             if w is not None and h is not None and r > max(w, h):
                 return bad("circle R larger than the screenshot")
             args.update(x=x, y=y, r=r)
-        elif verb in ("line", "arrow"):
+        elif verb in ("line", "arrow", "underline"):
             x1, y1, x2, y2 = nums
             if not (inside(x1, y1) and inside(x2, y2)):
                 return bad(f"{verb} point outside screenshot")
@@ -464,7 +468,7 @@ def format_line(cmd) -> str:
         parts += [str(a[k]) for k in ("x", "y", "w", "h")]
     elif verb == "circle":
         parts += [str(a[k]) for k in ("x", "y", "r")]
-    elif verb in ("line", "arrow"):
+    elif verb in ("line", "arrow", "underline"):
         parts += [str(a[k]) for k in ("x1", "y1", "x2", "y2")]
     elif verb == "stroke":
         parts += [str(v) for p in a["pts"] for v in p]
@@ -505,7 +509,7 @@ def to_frame(cmd, width: int, height: int):
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
         if kx in a:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
-    if cmd.verb in ("line", "arrow") and (a["x1"], a["y1"]) == (a["x2"], a["y2"]):
+    if cmd.verb in ("line", "arrow", "underline") and (a["x1"], a["y1"]) == (a["x2"], a["y2"]):
         return Rejected(cmd.as_written, f"{cmd.verb} needs two different points in pixels", cmd.index)
     if "w" in a:
         # The grid includes 1000. A rounded extent can reach past the last pixel.

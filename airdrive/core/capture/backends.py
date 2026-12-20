@@ -4,10 +4,13 @@
   that can exclude apps by bundle id. The GPU scales to the target size, so a
   5K display costs about the same as a 1280 px one.
 - mss: portable fallback (CGWindowListCreateImage on macOS). Scales on CPU.
+- dxcam (Windows 10+): DXGI Desktop Duplication through numpy. mss stays the
+  fallback when DXGI is unavailable (RDP, headless, old drivers).
 """
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 import time
@@ -116,9 +119,31 @@ class MSSBackend:
     def __init__(self) -> None:
         import mss
 
-        # mss objects are thread-affine on Windows (capture runs on the
-        # Capturer thread), so create one per grab instead of sharing it.
+        # mss objects hold native display/GDI resources and are thread-affine
+        # (the Xlib backend may only be used on the thread that created it).
+        # Keep one persistent instance per calling thread instead of creating
+        # a fresh one for every grab; close() releases this thread's instance.
         self._mss = mss.MSS
+        self._local = threading.local()
+
+    def _get_sct(self):
+        sct = getattr(self._local, "sct", None)
+        if sct is None:
+            sct = self._mss()
+            self._local.sct = sct
+        return sct
+
+    def close(self) -> None:
+        """Release the mss instance owned by the calling thread."""
+        sct = getattr(self._local, "sct", None)
+        self._local.sct = None
+        if sct is not None:
+            close = getattr(sct, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
         region = {
@@ -127,15 +152,387 @@ class MSSBackend:
             "width": int(display.width_pt),
             "height": int(display.height_pt),
         }
-        with self._mss() as sct:
+        sct = self._get_sct()
+        try:
             shot = sct.grab(region)
-        # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
-        # and still give us an independent RGB image.
+        except Exception:
+            # A failed grab may have left the native connection wedged;
+            # discard this thread's instance so the retry starts clean.
+            self.close()
+            raise
+        # ScreenShot.raw is the same BGRx pixels as .bgra without making a
+        # second bytes copy. Pillow still converts BGRx to packed RGB here;
+        # that is required before the resize.
         pixels = getattr(shot, "raw", None)
         if pixels is None:
             pixels = shot.bgra
         img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
         return downscale(img, max_edge)
+
+
+class _DxOutput:
+    """One DXGI output as reported by dxcam."""
+
+    __slots__ = (
+        "device_idx",
+        "output_idx",
+        "width",
+        "height",
+        "left",
+        "top",
+        "right",
+        "bottom",
+        "device_name",
+        "is_primary",
+    )
+
+    def __init__(
+        self,
+        device_idx: int,
+        output_idx: int,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        left: int | None = None,
+        top: int | None = None,
+        right: int | None = None,
+        bottom: int | None = None,
+        device_name: str = "",
+        is_primary: bool | None = None,
+    ) -> None:
+        self.device_idx = device_idx
+        self.output_idx = output_idx
+        self.width = width
+        self.height = height
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+        self.device_name = device_name
+        self.is_primary = is_primary
+
+
+_DX_OUTPUT_INFO = re.compile(
+    r"Device\[(\d+)\]\s+Output\[(\d+)\]:\s*Res:\(\s*(\d+)\s*,\s*(\d+)\s*\)"
+    r"(?:\s+Rot:\s*(\d+))?(?:\s+Primary:\s*(True|False))?"
+)
+
+
+def _device_number(name: str) -> int | None:
+    """Trailing number of a Windows device name (`\\\\.\\DISPLAY2` -> 2)."""
+    match = re.search(r"(\d+)$", name or "")
+    return int(match.group(1)) if match else None
+
+
+def _as_int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
+    """Enumerate dxcam's DXGI outputs, preferring its rich output objects.
+
+    `dxcam.output_info()` gives device/output indices, resolution and the
+    primary flag in every 0.3.x build. Newer builds also expose a factory
+    whose outputs carry desktop coordinates and device names, which lets us
+    map secondary monitors exactly; without it we can still map the primary.
+    """
+    parsed: dict[tuple[int, int], tuple[int, int, bool | None]] = {}
+    try:
+        text = dxcam.output_info()
+    except Exception:
+        text = ""
+    if isinstance(text, str):
+        for match in _DX_OUTPUT_INFO.finditer(text):
+            device_idx = int(match.group(1))
+            output_idx = int(match.group(2))
+            width = int(match.group(3))
+            height = int(match.group(4))
+            primary_flag = match.group(6)
+            is_primary = None if primary_flag is None else primary_flag == "True"
+            parsed[(device_idx, output_idx)] = (width, height, is_primary)
+
+    found: list[_DxOutput] = []
+    factory = getattr(dxcam, "__factory", None)
+    raw_outputs = getattr(factory, "outputs", None)
+    metadata = getattr(factory, "output_metadata", None)
+    if raw_outputs:
+        for device_idx, device_outputs in enumerate(raw_outputs):
+            for output_idx, output in enumerate(device_outputs or []):
+                desc = getattr(output, "desc", None)
+                coords = getattr(desc, "DesktopCoordinates", None)
+                left = _as_int(getattr(coords, "left", None))
+                top = _as_int(getattr(coords, "top", None))
+                right = _as_int(getattr(coords, "right", None))
+                bottom = _as_int(getattr(coords, "bottom", None))
+                if left is not None and top is not None and right is not None and bottom is not None:
+                    width = right - left
+                    height = bottom - top
+                else:
+                    width = height = None
+                    left = top = right = bottom = None
+                resolution = getattr(output, "resolution", None)
+                if (width is None or height is None) and isinstance(resolution, (tuple, list)) and len(resolution) == 2:
+                    width = _as_int(resolution[0])
+                    height = _as_int(resolution[1])
+                device_name = str(getattr(output, "devicename", "") or getattr(desc, "DeviceName", "") or "")
+                info = parsed.get((device_idx, output_idx))
+                if info is not None:
+                    if width is None or height is None:
+                        width, height = info[0], info[1]
+                    is_primary = info[2]
+                else:
+                    is_primary = None
+                if is_primary is None and isinstance(metadata, dict):
+                    meta = metadata.get(device_name) if device_name else None
+                    if isinstance(meta, (list, tuple)) and len(meta) > 1:
+                        is_primary = bool(meta[1])
+                found.append(
+                    _DxOutput(
+                        device_idx,
+                        output_idx,
+                        width=width,
+                        height=height,
+                        left=left,
+                        top=top,
+                        right=right,
+                        bottom=bottom,
+                        device_name=device_name,
+                        is_primary=is_primary,
+                    )
+                )
+    if not found and parsed:
+        for (device_idx, output_idx), (width, height, is_primary) in sorted(parsed.items()):
+            found.append(
+                _DxOutput(
+                    device_idx,
+                    output_idx,
+                    width=width,
+                    height=height,
+                    is_primary=is_primary,
+                )
+            )
+    return found
+
+
+def _dxcam_frame_to_pil(frame) -> Image.Image:
+    """Convert a BGRA dxcam frame to an RGB Pillow image."""
+    shape = getattr(frame, "shape", None)
+    if shape is None:
+        raise CaptureError("dxcam returned a frame without a shape")
+    try:
+        dims = tuple(int(value) for value in shape)
+    except (TypeError, ValueError) as exc:
+        raise CaptureError(f"dxcam frame has an invalid shape: {shape!r}") from exc
+    if len(dims) != 3 or dims[2] != 4 or dims[0] <= 0 or dims[1] <= 0:
+        raise CaptureError(f"dxcam frame must be BGRA (h, w, 4), got shape {dims}")
+    height, width, _ = dims
+    tobytes = getattr(frame, "tobytes", None)
+    raw = tobytes() if callable(tobytes) else bytes(frame)
+    if len(raw) != width * height * 4:
+        raise CaptureError(f"dxcam frame has {len(raw)} bytes, expected {width * height * 4}")
+    return Image.frombytes("RGB", (width, height), raw, "raw", "BGRX")
+
+
+class DxCamBackend:
+    """Windows DXGI Desktop Duplication via dxcam.
+
+    dxcam's camera objects are COM/D3D resources, so the camera for an output
+    is created lazily on the first grab (on the capturer thread) and reused.
+    """
+
+    name = "dxcam"
+
+    def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise CaptureError("dxcam is Windows-only")
+        try:
+            import dxcam
+        except Exception as exc:
+            raise CaptureError(f"dxcam unavailable: {exc}") from exc
+        self._dxcam = dxcam
+        try:
+            self._outputs = _discover_dxcam_outputs(dxcam)
+        except Exception as exc:
+            raise CaptureError(f"dxcam output discovery failed: {exc}") from exc
+        if not self._outputs:
+            raise CaptureError("dxcam found no DXGI outputs")
+        self._lock = threading.RLock()
+        self._cameras: dict[tuple[int, int], object] = {}
+        self._grab_failures = 0
+        self._fallback: MSSBackend | None = None
+
+    def _resolve_output(self, display: DisplayGeometry) -> _DxOutput:
+        outputs = self._outputs
+        # 1. Device name (`\\.\DISPLAYn`) matches Windows' Monitor ID exactly.
+        if display.display_id is not None:
+            named = [o for o in outputs if o.device_name and _device_number(o.device_name) == display.display_id]
+            if len(named) == 1:
+                return named[0]
+        # 2. Exact desktop rectangle match.
+        width = int(round(display.width_pt * display.scale))
+        height = int(round(display.height_pt * display.scale))
+        left = int(round(display.x))
+        top = int(round(display.y))
+        rect_matches = [
+            o
+            for o in outputs
+            if o.left is not None
+            and (o.left, o.top, o.right, o.bottom) == (left, top, left + width, top + height)
+        ]
+        if len(rect_matches) == 1:
+            return rect_matches[0]
+        # 3. Primary monitor: the unique DXGI primary output.
+        if display.is_main:
+            primaries = [o for o in outputs if o.is_primary is True]
+            if len(primaries) == 1:
+                return primaries[0]
+        # 4. Resolution match, preferring the matching primary/secondary role.
+        size_matches = [o for o in outputs if o.width == width and o.height == height]
+        if len(size_matches) > 1:
+            if display.is_main:
+                preferred = [o for o in size_matches if o.is_primary is True]
+            else:
+                preferred = [o for o in size_matches if o.is_primary is not True]
+            if len(preferred) == 1:
+                return preferred[0]
+        if len(size_matches) == 1:
+            return size_matches[0]
+        # 5. Single-output setups where dxcam does not flag the primary.
+        if display.is_main and len(outputs) == 1:
+            return outputs[0]
+        raise CaptureError(
+            f"dxcam: display {display.display_id} ({width}x{height} at {left},{top}) "
+            "does not match any DXGI output"
+        )
+
+    @staticmethod
+    def _is_released(camera) -> bool:
+        released = getattr(camera, "is_released", False)
+        if callable(released):
+            try:
+                released = released()
+            except Exception:
+                return False
+        return bool(released)
+
+    @staticmethod
+    def _release_camera(camera) -> None:
+        if camera is None:
+            return
+        release = getattr(camera, "release", None)
+        if callable(release):
+            try:
+                release()
+                return
+            except Exception:
+                pass
+        stop = getattr(camera, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+
+    def _camera_for(self, output: _DxOutput):
+        key = (output.device_idx, output.output_idx)
+        camera = self._cameras.get(key)
+        if camera is not None and not self._is_released(camera):
+            return camera
+        if camera is not None:
+            self._cameras.pop(key, None)
+            self._release_camera(camera)
+        kwargs = {
+            "output_idx": output.output_idx,
+            "output_color": "BGRA",
+            "processor_backend": "numpy",
+        }
+        if output.device_idx:
+            kwargs["device_idx"] = output.device_idx
+        try:
+            camera = self._dxcam.create(**kwargs)
+        except Exception as exc:
+            raise CaptureError(f"dxcam camera init failed: {exc}") from exc
+        self._cameras[key] = camera
+        return camera
+
+    def _drop_camera(self, output: _DxOutput) -> None:
+        camera = self._cameras.pop((output.device_idx, output.output_idx), None)
+        self._release_camera(camera)
+
+    def _grab_dxcam(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        output = self._resolve_output(display)
+        with self._lock:
+            camera = self._camera_for(output)
+            try:
+                frame = camera.grab(new_frame_only=False)
+            except Exception as exc:
+                self._drop_camera(output)
+                raise CaptureError(f"dxcam grab failed: {exc}") from exc
+        if frame is None:
+            raise CaptureError(f"dxcam returned no frame for display {display.display_id}")
+        try:
+            image = _dxcam_frame_to_pil(frame)
+        except CaptureError:
+            raise
+        except Exception as exc:
+            raise CaptureError(f"dxcam frame conversion failed: {exc}") from exc
+        return downscale(image, max_edge)
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        with self._lock:
+            fallback = self._fallback
+        if fallback is not None:
+            return fallback.grab(display, max_edge)
+        try:
+            image = self._grab_dxcam(display, max_edge)
+        except Exception as exc:
+            switched = False
+            with self._lock:
+                self._grab_failures += 1
+                if self._grab_failures >= 2 and self._fallback is None:
+                    try:
+                        self._fallback = MSSBackend()
+                        switched = True
+                    except Exception as fb_exc:
+                        # Keep trying dxcam/retrying cleanly; report both reasons.
+                        if isinstance(exc, CaptureError):
+                            raise CaptureError(
+                                f"{exc}; mss fallback unavailable: {fb_exc}"
+                            ) from exc
+                        raise CaptureError(
+                            f"dxcam grab failed: {exc}; mss fallback unavailable: {fb_exc}"
+                        ) from exc
+                fallback = self._fallback
+                if self._grab_failures >= 2 and fallback is not None:
+                    switched = True
+            if switched and fallback is not None:
+                # DXGI can vanish mid-session (RDP/headless/driver reset). After
+                # a short failure streak degrade to the portable mss backend
+                # instead of leaving the engine without frames forever.
+                return fallback.grab(display, max_edge)
+            if isinstance(exc, CaptureError):
+                raise exc
+            raise CaptureError(f"dxcam grab failed: {exc}") from exc
+        with self._lock:
+            self._grab_failures = 0
+        return image
+
+    def close(self) -> None:
+        with self._lock:
+            cameras = list(self._cameras.values())
+            self._cameras.clear()
+            fallback = self._fallback
+            self._fallback = None
+            for camera in cameras:
+                self._release_camera(camera)
+        if fallback is not None:
+            try:
+                fallback.close()
+            except Exception:
+                pass
 
 
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
@@ -144,16 +541,31 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
         if exclude_bundle_ids:
             raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")
         if prefer in ("sck", "screencapturekit"):
-            raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
-        if prefer == "auto":
-            prefer = "mss"
-    elif sys.platform.startswith("linux"):
+            raise CaptureError("sck is macOS-only; use --capture-backend mss or dxcam on Windows")
+        if prefer in ("auto", "dxcam"):
+            try:
+                return DxCamBackend()
+            except Exception as exc:
+                errors.append(f"dxcam: {exc}")
+            if prefer == "dxcam":
+                raise CaptureError("; ".join(errors))
+        if prefer in ("auto", "mss"):
+            try:
+                return MSSBackend()
+            except Exception as exc:
+                errors.append(f"mss: {exc}")
+        raise CaptureError("; ".join(errors) or f"unknown capture backend {prefer}")
+    if sys.platform.startswith("linux"):
         if exclude_bundle_ids:
             raise CaptureError("--exclude-app requires macOS. Linux captures the entire selected display.")
         if prefer in ("sck", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Linux")
+        if prefer == "dxcam":
+            raise CaptureError("dxcam is Windows-only; use --capture-backend mss on Linux")
         if prefer == "auto":
             prefer = "mss"
+    elif prefer == "dxcam":
+        raise CaptureError("dxcam is Windows-only; use --capture-backend sck or mss on macOS")
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)

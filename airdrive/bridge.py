@@ -16,6 +16,7 @@ class Bridge(QObject):
     say_text = Signal(str)                    # transient spoken/say bubble
     answer_text = Signal(str)                 # written answer (also sent as draw answer command)
     numbers = Signal(object)                  # {"points": [{x, y, number}], "width", "height"} or None
+    drawings_changed = Signal(int)             # live annotation count (capsule Clear button)
     clipboard_image = Signal(bytes)            # PNG bytes copied to the system clipboard
 
     # --- orb / ask panel ---

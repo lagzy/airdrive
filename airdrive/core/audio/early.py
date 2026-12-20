@@ -52,6 +52,14 @@ def check_mode(value) -> str:
     return mode
 
 
+def _speech_is_cloud(config) -> bool:
+    """Speech-to-text that runs remotely even when its vendor spec looks
+    local (MiMo is served by OpenCode Go cloud under the whisper-local prefix)."""
+    spec = str(getattr(config, "stt", "") or "").casefold()
+    model = str(getattr(config, "stt_model", "") or "").casefold()
+    return "mimo" in spec or "mimo" in model
+
+
 def early_enabled(config) -> bool:
     """Whether `config` asks for early transcription with its speech-to-text."""
     mode = check_mode(getattr(config, "stt_early", "auto"))
@@ -59,6 +67,8 @@ def early_enabled(config) -> bool:
         return False
     if mode == "on":
         return True
+    if _speech_is_cloud(config):
+        return False
     try:
         return voice_stays_local(config)
     except Exception:

@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -62,6 +62,12 @@ from .voice import VoiceController
 
 SPEED_FACTOR = {"deliberate": 1.35, "balanced": 1.0, "fast": 0.55}
 CONFIRM_TIMEOUT_S = 28.0
+_OCR_CACHE_MAX = 8
+_VOICE_STOP_RE = re.compile(
+    r"^(?:stop(?:\s+(?:it|now|please|everything|the task|this))?|"
+    r"cancel(?:\s+(?:that|it|this))?|abort|halt|never\s*mind|forget\s+it)[.!?, ]*$",
+    re.IGNORECASE,
+)
 # Local on-device speech models installed under airdrive-services/models.
 STT_MODELS = {
     "cohere": {
@@ -475,6 +481,8 @@ class AirDriveEngine:
         self.confirm_mode = confirm_mode if confirm_mode in ("yolo", "risky") else "yolo"
         self._last_scroll: tuple[float, int, int] | None = None
         self._ocr: ocr.WinOcr | ocr.LinuxOcr | None = None
+        self._ocr_cache: OrderedDict[tuple[int, int, int], ocr.OcrResult] = OrderedDict()
+        self._ocr_cache_seq: int | None = None
         self._uia: uia.UiaResolver | uia.LinuxAtspiResolver | None = None
         self._numbers_targets: list[ocr.OcrTarget] = []
         self._numbers_expires: float = 0.0
@@ -504,6 +512,7 @@ class AirDriveEngine:
         self._active_executor: AirDriveExecutor | None = None
         self._confirm_fut: asyncio.Future | None = None
         self._pending_voice_final: str | None = None
+        self._last_voice_steer: tuple[str, float] | None = None
         self._voice_processing_on = False
         self._steps: list[dict] = []
         self._last_step: dict | None = None
@@ -512,6 +521,8 @@ class AirDriveEngine:
         self._voice_ok = True
         self._services_proc = None
         self._pi_service: PiService | None = None
+        self._pi_start_lock: asyncio.Lock | None = None
+        self._pi_warm_task: asyncio.Task | None = None
         self._ticker: asyncio.Task | None = None
 
         self._thread = threading.Thread(target=self._thread_main, daemon=True, name="airdrive-engine")
@@ -828,6 +839,14 @@ class AirDriveEngine:
         self._log(f"capture: {backend.name} display {self.display.display_id} "
                   f"{self.display.width_pt:.0f}x{self.display.height_pt:.0f} @{self.display.scale:g}x fps={self.cfg.fps}")
 
+        # Warm the Pi sidecar in the background after capture starts so the
+        # first task does not pay the full Node cold-start latency. Failure
+        # is non-fatal: task execution retries/falls back to the legacy brain.
+        try:
+            self._pi_warm_task = asyncio.create_task(self._warm_pi_sidecar())
+        except Exception as exc:
+            _debug(f"pi warm task not scheduled: {exc}")
+
         self._ticker = asyncio.create_task(self._tick_elapsed())
         self._start_voice()
         self._idle_state()
@@ -850,7 +869,7 @@ class AirDriveEngine:
         name = model or self.stt_model
         try:
             self.cfg.partial_every_s = (0.3 if name in ("cohere", "gigaam")
-                                        else (1.0 if name == "mimo" else 0.8))
+                                        else (1.0 if name == "mimo" else 0.4))
         except Exception:
             pass
 
@@ -922,10 +941,12 @@ class AirDriveEngine:
             on_partial=self._voice_partial,
             on_processing=self._voice_processing,
             on_error=self._voice_error,
+            on_level=self._voice_level,
             on_log=self._log,
             mic_device=self.mic_device,
             manual=lambda: self.talk_mode == "ptt",
             wav_path=wav_path or self.voice_file,
+            fast_intent=self._voice_fast_intent,
         )
         self._apply_mute()
         self._voice_task = asyncio.create_task(self._voice.run())
@@ -936,6 +957,14 @@ class AirDriveEngine:
             await self._stop_task_async(force_after=3.0)
         except Exception:
             pass
+        warm = getattr(self, "_pi_warm_task", None)
+        self._pi_warm_task = None
+        if warm is not None and not warm.done():
+            warm.cancel()
+            try:
+                await asyncio.gather(warm, return_exceptions=True)
+            except Exception:
+                pass
         if self._ticker:
             self._ticker.cancel()
         if self._voice:
@@ -966,6 +995,9 @@ class AirDriveEngine:
         except Exception:
             pass
         self._clear_numbers(emit=False)
+        if getattr(self, "_ocr_cache", None) is not None:
+            self._ocr_cache.clear()
+        self._ocr_cache_seq = None
         if self._ocr is not None:
             try:
                 await asyncio.to_thread(self._ocr.stop)
@@ -1061,12 +1093,99 @@ class AirDriveEngine:
         else:
             self._idle_state()
 
+    def _voice_level(self, level: float) -> None:
+        try:
+            self.bridge.level.emit(float(level))
+        except Exception:
+            pass
+
     def _voice_partial(self, text: str) -> None:
         """Live partial transcript (subtitle under the orb while speaking)."""
         text = " ".join((text or "").split())
         if text and not self._shutdown_requested:
             self._voice_ok = True
             self.bridge.transcript.emit("partial", text)
+
+    @staticmethod
+    def _norm_voice_steer(text: str) -> str:
+        return " ".join(str(text or "").split()).casefold()
+
+    @staticmethod
+    def _is_voice_stop(text: str) -> bool:
+        try:
+            from airdrive.core.audio.utterance import is_stop
+
+            if is_stop(text):
+                return True
+        except Exception:
+            pass
+        return bool(_VOICE_STOP_RE.match((text or "").strip()))
+
+    def _note_voice_partial_handled(self, text: str) -> None:
+        self._last_voice_steer = (self._norm_voice_steer(text), time.monotonic())
+
+    def _forward_voice_steer(self, text: str) -> bool:
+        """Forward a provisional mid-run utterance to the active task brain."""
+        brain = self._active_brain
+        if brain is None:
+            return False
+        if getattr(brain, "_running", False):
+            try:
+                brain.add_utterance(text)
+            except Exception as exc:
+                _debug(f"voice steer failed: {exc}")
+                return False
+        else:
+            # Task is active but its run loop has not started yet.
+            try:
+                asyncio.create_task(self._steer_when_running(brain, text))
+            except Exception as exc:
+                _debug(f"voice steer scheduling failed: {exc}")
+                return False
+        self._note_voice_partial_handled(text)
+        return True
+
+    def _voice_fast_intent(self, text: str) -> bool:
+        """Tier-0 partial fast path: only strict, safe/reversible local commands.
+
+        Runs synchronously on an early partial transcript (before the decider)
+        and mirrors the local parser arguments of ``_try_local_task``. Anything
+        mutating, ambiguous or unrecognized returns False so the normal
+        decider/final path handles it.
+        """
+        if getattr(self, "_shutdown_requested", False):
+            return False
+        text = (text or "").strip()
+        if not text:
+            return False
+        try:
+            numbers_active = self._numbers_active()
+        except Exception:
+            numbers_active = False
+        try:
+            mode = getattr(self, "mode", "drive")
+            parsed = fastpath.parse_local(
+                text,
+                mode=mode,
+                voice=True,
+                platform=local_platform(),
+                last_scroll=getattr(self, "_last_scroll", None),
+                now=time.monotonic(),
+                numbers_active=numbers_active,
+            )
+        except Exception:
+            return False
+        if parsed is None:
+            return False
+        if parsed.kind == "point":
+            return True
+        if parsed.kind == "instant":
+            if mode == "guide":
+                return False  # Guide answers with the planner, never acts locally
+            intent = parsed.intent
+            return intent is not None and intent.kind in ("scroll", "open")
+        # numbers / label / screenshot / workflow and anything else: decider path
+        return False
 
     async def _voice_intent(self, text: str) -> None:
         text = (text or "").strip()
@@ -1075,7 +1194,20 @@ class AirDriveEngine:
         self.bridge.transcript.emit("you", text)
         self._log(f"voice intent: {text!r}")
         if self._task_active:
-            # Mid-run partial: wait for the final transcript to steer.
+            if self._is_voice_stop(text):
+                self._note_voice_partial_handled(text)
+                self._log(f"voice stop intent: {text!r}")
+                self.stop_task()
+                return
+            # Mid-run provisional utterance: steer immediately instead of
+            # waiting for the final transcript; _voice_final dedups it.
+            self._forward_voice_steer(text)
+            return
+        if self._is_voice_stop(text):
+            # A bare stop with no task is not a new task; remember it so the
+            # matching final does not start one either.
+            self._note_voice_partial_handled(text)
+            self._log(f"voice stop intent (no active task): {text!r}")
             return
         self._start_task(text, from_voice=True, from_partial=True)
         self._partial_started = (fastpath.clean_spoken(text), time.monotonic())
@@ -1087,6 +1219,17 @@ class AirDriveEngine:
         self.bridge.transcript.emit("you", text)
         self._log(f"voice final: {text!r}")
         self._voice_ok = True
+        last = getattr(self, "_last_voice_steer", None)
+        if last is not None:
+            self._last_voice_steer = None
+            if (
+                time.monotonic() - last[1] <= 6.0
+                and self._norm_voice_steer(text) == last[0]
+            ):
+                # Same utterance as the provisional partial we already
+                # forwarded (or a stop we already acted on).
+                _debug(f"voice final duplicate of partial steer: {text!r}")
+                return
         if self._task_active:
             brain = self._active_brain
             if brain is not None and getattr(brain, "_running", False):
@@ -1198,6 +1341,7 @@ class AirDriveEngine:
         self._task_active = True
         self._task_started = time.monotonic()
         self._pending_voice_final = None
+        self._last_voice_steer = None
         self._voice_processing_on = False
         self._steps = []
         self._last_step = None
@@ -1308,12 +1452,34 @@ class AirDriveEngine:
     async def _read_ocr(self, frame) -> ocr.OcrResult:
         if frame is None:
             return ocr.OcrResult()
+        seq = int(getattr(frame, "seq", 0) or 0)
+        width = int(getattr(frame, "width", 0) or 0)
+        height = int(getattr(frame, "height", 0) or 0)
+        cache = getattr(self, "_ocr_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._ocr_cache = cache
+        last_seq = getattr(self, "_ocr_cache_seq", None)
+        if seq != last_seq:
+            # Frames are immutable; a new sequence makes older OCR stale.
+            cache.clear()
+            self._ocr_cache_seq = seq
+        key = (seq, width, height)
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
         try:
             svc = self._ocr_service()
-            return await svc.read(frame.jpeg, frame.width, frame.height)
+            result = await svc.read(frame.jpeg, width, height)
         except Exception:
-            return ocr.OcrResult(width=int(getattr(frame, "width", 0) or 0),
-                                  height=int(getattr(frame, "height", 0) or 0))
+            return ocr.OcrResult(width=width, height=height)
+        if getattr(self, "_ocr_cache_seq", None) == seq:
+            cache[key] = result
+            cache.move_to_end(key)
+            while len(cache) > _OCR_CACHE_MAX:
+                cache.popitem(last=False)
+        return result
 
     def _uia_service(self) -> uia.UiaResolver | uia.LinuxAtspiResolver:
         if self._uia is None:
@@ -1912,6 +2078,8 @@ class AirDriveEngine:
             if parsed.kind == "label":
                 return await self._handle_label(parsed, mode)
             if parsed.kind == "screenshot":
+                if mode == "guide":
+                    return False  # Guide never copies the screen; let the planner teach instead
                 return await self._handle_screenshot(mode)
             if parsed.kind == "workflow":
                 return await self._handle_workflow(parsed, from_voice=from_voice, mode=mode)
@@ -1940,18 +2108,38 @@ class AirDriveEngine:
         """Start (or restart) the persistent Pi sidecar, or return None to fall back."""
         if not pi_available():
             return None
-        if self._pi_service is None:
-            self._pi_service = PiService(on_log=self._log)
+        lock = getattr(self, "_pi_start_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._pi_start_lock = lock
+        async with lock:
+            if self._pi_service is None:
+                self._pi_service = PiService(on_log=self._log)
+            try:
+                await self._pi_service.ensure_started(
+                    model=self.planner_model,
+                    effort=self.reasoning_effort,
+                )
+            except Exception as exc:
+                _debug("pi harness unavailable:\n" + traceback.format_exc())
+                self._log(f"Pi harness unavailable ({exc}); using legacy AirDrive brain")
+                return None
+            return self._pi_service
+
+    async def _warm_pi_sidecar(self) -> None:
+        """Start the Pi sidecar ahead of the first task (best-effort)."""
+        if self._shutdown_requested:
+            return
         try:
-            await self._pi_service.ensure_started(
-                model=self.planner_model,
-                effort=self.reasoning_effort,
-            )
+            if not pi_available():
+                return
+            service = await self._ensure_pi_service()
+            if service is not None:
+                _debug("pi sidecar warmed for first task")
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            _debug("pi harness unavailable:\n" + traceback.format_exc())
-            self._log(f"Pi harness unavailable ({exc}); using legacy AirDrive brain")
-            return None
-        return self._pi_service
+            _debug(f"pi warm failed: {exc}")
 
     async def _task_body_pi(
         self, task_text: str, *, from_voice: bool, from_partial: bool
@@ -2162,6 +2350,69 @@ class AirDriveEngine:
         return True
 
     async def _task_body(self, task_text: str, *, from_voice: bool, from_partial: bool) -> None:
+        # The zero-AI local fast path must win over Pi/planner cold start.
+        # If the final transcript for a partial-started task arrived before
+        # the body ran, use the complete request instead.
+        pending = self._pending_voice_final
+        if from_partial and pending:
+            task_text = pending
+            from_partial = False
+            self._pending_voice_final = None
+            self.bridge.task_changed.emit(task_text)
+
+        try:
+            handled_local = await self._try_local_task(task_text, from_voice=from_voice)
+        except BaseException:
+            # Local handlers own their executor/monitor lifecycle, but the
+            # task flag belongs to _task_body: always release it on failure or
+            # cancellation (a stuck True wedges every later request).
+            self._task_active = False
+            self._active_brain = None
+            self._active_executor = None
+            self._active_killswitch = None
+            self._last_step = None
+            raise
+        if handled_local:
+            late = self._pending_voice_final
+            self._pending_voice_final = None
+            self._active_brain = None
+            self._active_executor = None
+            self._active_killswitch = None
+            self._task_active = False
+            self._last_step = None
+            self._voice_processing_on = False
+            pending_stt = self._pending_stt_model
+            self._pending_stt_model = None
+            if pending_stt and pending_stt != self.stt_model and not self._shutdown_requested:
+                try:
+                    asyncio.create_task(self._restart_voice_stack(pending_stt))
+                except Exception:
+                    pass
+            if (
+                late
+                and late.strip()
+                and fastpath.clean_spoken(late) != fastpath.clean_spoken(task_text)
+                and not self._shutdown_requested
+            ):
+                async def _follow_local(text_to_run: str = late) -> None:
+                    await asyncio.sleep(0.08)
+                    if not self._task_active and not self._shutdown_requested:
+                        self._submit_text(text_to_run)
+                try:
+                    asyncio.create_task(_follow_local())
+                except Exception:
+                    pass
+            if not self._shutdown_requested:
+                async def _settle_local() -> None:
+                    await asyncio.sleep(2.0)
+                    if not self._task_active:
+                        self._idle_state()
+                try:
+                    asyncio.create_task(_settle_local())
+                except Exception:
+                    self._idle_state()
+            return
+
         if pi_available():
             if await self._task_body_pi(task_text, from_voice=from_voice, from_partial=from_partial):
                 return
@@ -2185,25 +2436,6 @@ class AirDriveEngine:
                 from_partial = False
                 self._pending_voice_final = None
                 self.bridge.task_changed.emit(task_text)
-
-            if await self._try_local_task(task_text, from_voice=from_voice):
-                late = self._pending_voice_final
-                self._pending_voice_final = None
-                if (
-                    late
-                    and late.strip()
-                    and fastpath.clean_spoken(late) != fastpath.clean_spoken(task_text)
-                    and not self._shutdown_requested
-                ):
-                    async def _follow_local(text_to_run: str = late) -> None:
-                        await asyncio.sleep(0.08)
-                        if not self._task_active and not self._shutdown_requested:
-                            self._submit_text(text_to_run)
-                    try:
-                        asyncio.create_task(_follow_local())
-                    except Exception:
-                        pass
-                return
 
             tele = Telemetry(self.cfg.runs_dir, clock)
             try:

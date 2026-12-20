@@ -248,6 +248,8 @@ def main(argv=None) -> int:
     try:
         ui.set_voice_mode(settings["voice_mode"])
         ui.set_muted(bool(settings["muted"]) or settings["voice_mode"] == "typing")
+        if hasattr(ui, "set_drawing_count"):
+            ui.set_drawing_count(0)
     except Exception:
         pass
 
@@ -280,6 +282,8 @@ def main(argv=None) -> int:
     bridge.confirm_closed.connect(lambda: _safe(ui.close_confirm))
     bridge.error.connect(lambda msg: _safe(ui.show_error, msg))
     bridge.log.connect(lambda msg: log_error(f"engine: {msg}"))
+    if hasattr(bridge, "drawings_changed") and hasattr(ui, "set_drawing_count"):
+        bridge.drawings_changed.connect(lambda n: _safe(ui.set_drawing_count, n))
     # Agent replies (say/done summaries) read as "AirDrive: …" in the panel;
     # answer cards live on the overlay, not as a transcript prefix.
     bridge.say_text.connect(lambda text: _safe(ui.set_transcript, "final", text))
@@ -309,6 +313,16 @@ def main(argv=None) -> int:
     ui.submitted.connect(engine.submit_text)
     ui.stop_clicked.connect(engine.stop_task)
     ui.confirm_reply.connect(engine.answer_confirm)
+
+    def on_clear_drawings():
+        try:
+            overlay.clear_all(by_user=True)
+        except Exception:
+            log_error("overlay.clear_all failed:\n" + traceback.format_exc())
+        _safe(ui.set_drawing_count, 0)
+
+    if hasattr(ui, "clear_clicked"):
+        ui.clear_clicked.connect(on_clear_drawings)
 
     state = {"voice_mode": settings["voice_mode"], "muted": bool(settings["muted"])}
 

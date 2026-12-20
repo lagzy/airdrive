@@ -237,6 +237,7 @@ class PiToolHost:
             "desktop_answer": self.desktop_answer,
             "desktop_wait": self.desktop_wait,
             "desktop_screenshot": self.desktop_screenshot,
+            "desktop_sequence": self.desktop_sequence,
         }
 
     # ---------------- dispatch ----------------
@@ -282,6 +283,42 @@ class PiToolHost:
         if frame is None:
             raise ToolError("No screen frame is available yet. Wait briefly and call desktop_observe again.")
         return frame
+
+    def _freshness(self, frame) -> dict[str, Any]:
+        """Freshness metadata for a frame (never required by callers)."""
+        meta = getattr(frame, "meta", None) or {}
+        out: dict[str, Any] = {}
+        seq = getattr(frame, "seq", None)
+        if seq is None:
+            seq = meta.get("frame_seq")
+        if seq is not None:
+            try:
+                out["frame_seq"] = int(seq)
+            except (TypeError, ValueError):
+                pass
+        changed = getattr(frame, "changed", None)
+        if changed is None:
+            changed = meta.get("changed")
+        if changed is not None:
+            out["changed"] = bool(changed)
+        age = meta.get("age_ms")
+        if age is None:
+            t = getattr(frame, "t", None)
+            clock = getattr(self.engine, "clock", None)
+            now = None
+            if clock is not None and hasattr(clock, "now"):
+                try:
+                    now = float(clock.now())
+                except Exception:
+                    now = None
+            if t is not None and now is not None:
+                age = max(0.0, (now - float(t)) * 1000.0)
+        if age is not None:
+            try:
+                out["age_ms"] = round(float(age), 1)
+            except (TypeError, ValueError):
+                pass
+        return out
 
     def _display_tuple(self) -> tuple[float, float, float, float]:
         disp = self.display
@@ -585,6 +622,7 @@ class PiToolHost:
                 "cursor": list(ptr) if ptr else None,
                 "ocr_lines": total,
                 "image": bool(include_image),
+                **self._freshness(frame),
             },
             "isError": False,
         }
@@ -662,15 +700,20 @@ class PiToolHost:
         frame = await self._fresh_frame()
         ref = await self._resolve_ref(args, frame)
         style = str(args.get("style") or "arrow").strip().lower()
-        if style not in ("arrow", "highlight"):
-            raise ToolError("style must be 'arrow' or 'highlight'.")
+        if style not in ("arrow", "highlight", "circle", "underline"):
+            raise ToolError("style must be 'arrow', 'highlight', 'circle' or 'underline'.")
         label = str(args.get("label") or "").strip()
         if len(label) > 120:
             label = label[:120]
         cx, cy = ref.center
         highlight = style == "highlight"
         target_text = ref.text if ref.source != "coords" else f"({cx:.0f},{cy:.0f})"
-        step_label = ("Highlight " if highlight else "Point to ") + _short(target_text, 24)
+        prefix = {
+            "highlight": "Highlight ",
+            "circle": "Circle ",
+            "underline": "Underline ",
+        }.get(style, "Point to ")
+        step_label = prefix + _short(target_text, 24)
         self.engine._step_start(step_label)
         t0 = time.monotonic()
         ok = False
@@ -685,7 +728,23 @@ class PiToolHost:
             except Exception:
                 pass
             line: str | None = None
-            if highlight:
+            if style == "underline":
+                if ref.source == "coords":
+                    x1 = max(0, min(int(frame.width) - 1, int(round(cx)) - 24))
+                    x2v = max(0, min(int(frame.width) - 1, int(round(cx)) + 24))
+                    yv = max(0, min(int(frame.height) - 1, int(round(cy)) + 10))
+                else:
+                    x1 = max(0, min(int(frame.width) - 1, int(round(ref.x))))
+                    x2v = max(0, min(int(frame.width) - 1, int(round(ref.x + ref.w))))
+                    yv = max(0, min(int(frame.height) - 1, int(round(ref.y + ref.h + 4.0))))
+                if x1 == x2v:
+                    x2v = min(int(frame.width) - 1, x1 + 1)
+                    x1 = max(0, x2v - 1)
+                line = f"underline {x1} {yv} {x2v} {yv}" + (f" {quote(label)}" if label else "")
+            elif style == "circle":
+                r = 24 if ref.source == "coords" else max(10, int(round(max(ref.w, ref.h) / 2.0 + 6.0)))
+                line = f"circle {int(round(cx))} {int(round(cy))} {r}" + (f" {quote(label)}" if label else "")
+            elif highlight:
                 if ref.source == "coords":
                     # Raw points have no control rectangle: box a small area
                     # around the point so the highlight is visible.
@@ -714,7 +773,10 @@ class PiToolHost:
             res = await self.executor.execute(cmd, frame)
             if res.error:
                 raise ToolError(str(res.error))
-            summary = f"{'Highlighted' if highlight else 'Pointed to'} {_short(target_text, 30)}"
+            verb_word = {"highlight": "Highlighted", "circle": "Circled", "underline": "Underlined"}.get(
+                style, "Pointed to"
+            )
+            summary = f"{verb_word} {_short(target_text, 30)}"
             self.last_summary = summary
             ok = True
             details = {"target": self._as_details(ref), "style": style, "overlay": True}
@@ -913,12 +975,32 @@ class PiToolHost:
     async def desktop_draw(self, args: dict[str, Any]) -> dict[str, Any]:
         frame = await self._fresh_frame()
         kind = str(args.get("kind") or "").strip().lower()
-        kinds = {"arrow", "line", "box", "highlight", "circle", "ellipse", "label", "text", "card", "answer", "step"}
+        kinds = {
+            "arrow",
+            "line",
+            "box",
+            "highlight",
+            "circle",
+            "ellipse",
+            "label",
+            "text",
+            "card",
+            "answer",
+            "step",
+            "underline",
+            "pen",
+            "marker",
+            "stroke",
+            "erase",
+            "clear",
+        }
         if kind not in kinds:
             raise ToolError(f"kind must be one of: {', '.join(sorted(kinds))}.")
 
         ref: ControlRef | None = None
-        if args.get("control_id") or (isinstance(args.get("target"), str) and args.get("target", "").strip()):
+        if kind not in ("clear", "erase") and (
+            args.get("control_id") or (isinstance(args.get("target"), str) and args.get("target", "").strip())
+        ):
             ref = await self._resolve_ref(args, frame)
 
         def num(name: str, default: float | None = None) -> float | None:
@@ -945,16 +1027,55 @@ class PiToolHost:
         suffix_parts: list[str] = []
         color = str(args.get("color") or "").strip()
         if color:
-            if not re.fullmatch(r"[A-Za-z]+|#[0-9A-Fa-f]{3,8}", color):
-                raise ToolError("color must be a color name or #RRGGBB.")
+            if not re.fullmatch(r"[A-Za-z]+|#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})", color):
+                raise ToolError("color must be a color name or #RRGGBB / #RRGGBBAA.")
             suffix_parts.append(f"color={color}")
         if args.get("keep") is True:
             suffix_parts.append("keep")
         draw_id = str(args.get("id") or "").strip()
         if draw_id:
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", draw_id):
-                raise ToolError("id must be 1-40 letters, digits, '_' or '-'.")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", draw_id):
+                raise ToolError("id must be 1-24 letters, digits, '_' or '-'.")
             suffix_parts.append(f"id={draw_id}")
+
+        width_val = args.get("width")
+        if width_val is not None:
+            if kind not in ("line", "arrow", "underline", "stroke", "pen", "marker",
+                            "box", "highlight", "circle", "ellipse"):
+                raise ToolError(f"width is not allowed for {kind}.")
+            try:
+                iw = int(round(float(width_val)))
+            except (TypeError, ValueError):
+                raise ToolError("width must be a number 1-24.") from None
+            if not 1 <= iw <= 24:
+                raise ToolError("width must be 1-24.")
+            suffix_parts.append(f"width={iw}")
+        speed_val = args.get("speed")
+        if speed_val is not None and speed_val != "":
+            if kind not in ("stroke", "pen", "marker"):
+                raise ToolError(f"speed is only allowed for stroke, pen or marker (not {kind}).")
+            if isinstance(speed_val, str) and speed_val.strip().lower() in ("slow", "normal", "fast"):
+                sp = speed_val.strip().lower()
+            else:
+                try:
+                    sp_num = int(round(float(speed_val)))
+                except (TypeError, ValueError):
+                    raise ToolError("speed must be slow, normal, fast or 50-4000.") from None
+                if not 50 <= sp_num <= 4000:
+                    raise ToolError("speed must be slow, normal, fast or 50-4000.")
+                sp = str(sp_num)
+            suffix_parts.append(f"speed={sp}")
+        if args.get("straight") is True:
+            if kind != "arrow":
+                raise ToolError("straight is only allowed for arrow.")
+            suffix_parts.append("straight")
+        icon = str(args.get("icon") or "").strip()
+        if icon:
+            if kind not in ("label", "card", "step", "answer"):
+                raise ToolError(f"icon is only allowed for label, card, step or answer (not {kind}).")
+            if not re.fullmatch(r"[a-z0-9.]{1,48}", icon):
+                raise ToolError("icon must be an SF Symbol name like star.fill.")
+            suffix_parts.append(f"icon={icon}")
         suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
 
         x, y = num("x"), num("y")
@@ -962,7 +1083,70 @@ class PiToolHost:
         w, h, r = num("w"), num("h"), num("r")
         line: str
 
-        if kind in ("box", "highlight", "ellipse"):
+        def point_list(name: str, raw: Any, min_n: int, max_n: int) -> list[tuple[int, int]]:
+            if not isinstance(raw, list) or not (min_n <= len(raw) <= max_n):
+                raise ToolError(f"{kind} needs {name} with {min_n}-{max_n} points.")
+            out: list[tuple[int, int]] = []
+            for item in raw:
+                if isinstance(item, dict):
+                    px, py = item.get("x"), item.get("y")
+                elif isinstance(item, (list, tuple)) and len(item) == 2:
+                    px, py = item
+                else:
+                    raise ToolError(f"{name} entries must be [x, y] pairs or {{x, y}} objects.")
+                try:
+                    out.append((int(round(float(px))), int(round(float(py)))))
+                except (TypeError, ValueError):
+                    raise ToolError(f"{name} entries must be numbers.") from None
+            return out
+
+        if kind == "clear":
+            line = "clear"
+        elif kind == "erase":
+            if draw_id:
+                line = f"erase @{draw_id}"
+            else:
+                ix, iy, iw, ih = need_num("x", x), need_num("y", y), need_num("w", w), need_num("h", h)
+                line = f"erase {ix} {iy} {iw} {ih}"
+        elif kind == "underline":
+            if ref is not None and x is None and y is None and x2 is None and y2 is None:
+                x, x2 = ref.x, ref.x + ref.w
+                y = y2 = min(float(frame.height) - 1.0, ref.y + ref.h + 4.0)
+            ix1, iy1 = need_num("x", x), need_num("y", y)
+            ix2, iy2 = need_num("x2", x2), need_num("y2", y2)
+            line = f"underline {ix1} {iy1} {ix2} {iy2}" + (f" {quote(label)}" if label else "") + suffix
+        elif kind == "stroke":
+            if isinstance(args.get("points"), list):
+                pts = point_list("points", args.get("points"), 2, 48)
+            elif x is not None and y is not None and x2 is not None and y2 is not None:
+                pts = [
+                    (need_num("x", x), need_num("y", y)),
+                    (need_num("x2", x2), need_num("y2", y2)),
+                ]
+            else:
+                raise ToolError("stroke needs points (2-48 [x, y] pairs) or x,y,x2,y2.")
+            geom = " ".join(f"{px} {py}" for px, py in pts)
+            line = f"stroke {geom}" + suffix
+        elif kind in ("pen", "marker"):
+            raw_moves = args.get("moves")
+            raw_points = args.get("points")
+            start: tuple[float, float] | None = (x, y) if x is not None and y is not None else None
+            if isinstance(raw_points, list):
+                pts = point_list("points", raw_points, 2, 65)
+                start = (pts[0][0], pts[0][1])
+                moves = [(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) for i in range(1, len(pts))]
+            elif isinstance(raw_moves, list):
+                if start is None:
+                    raise ToolError(f"{kind} needs x and y before moves.")
+                moves = point_list("moves", raw_moves, 1, 64)
+            else:
+                raise ToolError(f"{kind} needs points (absolute [x, y] pairs) or x,y plus moves.")
+            if len(moves) > 64:
+                raise ToolError("moves takes at most 64 relative moves.")
+            isx, isy = need_num("x", start[0]), need_num("y", start[1])
+            geom = " ".join(f"{dx} {dy}" for dx, dy in moves)
+            line = f"{kind} {isx} {isy} {geom}" + suffix
+        elif kind in ("box", "highlight", "ellipse"):
             if ref is not None and x is None and y is None and w is None and h is None:
                 x, y, w, h = ref.x, ref.y, ref.w, ref.h
             ix, iy = need_num("x", x), need_num("y", y)
@@ -995,7 +1179,9 @@ class PiToolHost:
             else:
                 ix, iy = need_num("x", x), need_num("y", y)
                 ix2, iy2 = need_num("x2", x2), need_num("y2", y2)
-                line = f"{kind} {ix} {iy} {ix2} {iy2}" + (f" {quote(label)}" if label else "") + suffix
+                line = f"{kind} {ix} {iy} {ix2} {iy2}" + (
+                    f" {quote(label)}" if label and kind != "line" else ""
+                ) + suffix
         elif kind in ("label", "text", "card"):
             body = text or label
             if not body:
@@ -1069,11 +1255,16 @@ class PiToolHost:
             ok = True
             summary = "Shown answer"
             self.last_summary = summary
-            return {
+            result = {
                 "text": "Answer card is now visible on screen.",
                 "details": {"answer_chars": len(text), "overlay": True},
                 "isError": False,
             }
+            if not self.guide:
+                # Guide answers often need a following annotation turn; only
+                # terminate in Drive/dry-run where the answer completes the request.
+                result["terminate"] = True
+            return result
         finally:
             self.engine._step_end(ok, time.monotonic() - t0)
 
@@ -1105,4 +1296,74 @@ class PiToolHost:
             "text": self._dry_text(summary + "."),
             "details": {"width": int(frame.width), "height": int(frame.height), "live": self.live},
             "isError": False,
+        }
+
+    async def desktop_sequence(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ToolError("steps must be a non-empty list of {tool, args} objects.")
+        if len(raw_steps) > 20:
+            raise ToolError("desktop_sequence takes at most 20 steps.")
+        stop_on_error = args.get("stop_on_error", True)
+        if not isinstance(stop_on_error, bool):
+            stop_on_error = True
+        plan: list[tuple[str, dict[str, Any]]] = []
+        for i, step in enumerate(raw_steps, 1):
+            if not isinstance(step, dict):
+                raise ToolError(f"step {i} must be an object with tool and args.")
+            tool = str(step.get("tool") or "").strip()
+            if not tool:
+                raise ToolError(f"step {i} is missing tool.")
+            if tool == "desktop_sequence":
+                raise ToolError(f"step {i}: nested desktop_sequence is not allowed.")
+            if tool not in self._dispatch:
+                raise ToolError(f"step {i}: Unknown tool: {tool}")
+            step_args = step.get("args")
+            if step_args is None:
+                step_args = {}
+            if not isinstance(step_args, dict):
+                raise ToolError(f"step {i} ({tool}): args must be an object.")
+            plan.append((tool, step_args))
+
+        records: list[dict[str, Any]] = []
+        lines: list[str] = []
+        ok = True
+        stopped = False
+        for i, (tool, step_args) in enumerate(plan, 1):
+            self._check_alive()
+            res = await self.call(tool, step_args, f"seq-{i}")
+            step_ok = not bool(res.get("isError"))
+            text = str(res.get("text") or "")
+            rec: dict[str, Any] = {"index": i, "tool": tool, "ok": step_ok, "text": text}
+            if not step_ok:
+                err = (res.get("details") or {}).get("error")
+                if err:
+                    rec["error"] = str(err)
+            if res.get("images"):
+                rec["images_omitted"] = len(res.get("images") or [])
+            records.append(rec)
+            clipped = text if len(text) <= 400 else text[:399] + "…"
+            lines.append(f"{i}. {tool}: {'ok' if step_ok else 'ERROR'} — {clipped}")
+            if not step_ok:
+                ok = False
+                if stop_on_error:
+                    stopped = True
+                    break
+
+        if ok:
+            head = f"Sequence completed: {len(records)}/{len(plan)} step(s) succeeded."
+        elif stopped:
+            head = f"Sequence stopped at step {records[-1]['index']} of {len(plan)}: {records[-1]['tool']} failed."
+        else:
+            failed = sum(1 for r in records if not r["ok"])
+            head = f"Sequence finished with {failed} failed step(s) out of {len(plan)}."
+        return {
+            "text": head + "\n" + "\n".join(lines),
+            "details": {
+                "ok": ok,
+                "stopped": stopped,
+                "stop_on_error": stop_on_error,
+                "steps": records,
+            },
+            "isError": not ok,
         }

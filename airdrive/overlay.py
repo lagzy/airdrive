@@ -223,6 +223,7 @@ class AirDriveOverlay(QWidget):
             geo = screen.geometry() if screen is not None else QRect(0, 0, 1280, 800)
             self.setGeometry(geo)
 
+        self._bridge = bridge
         self._items: list[dr.DrawItem] = []
         self._seq = 0
         self._clock = time.monotonic
@@ -287,8 +288,8 @@ class AirDriveOverlay(QWidget):
                         return
                 self.show_pointer(fx, fy, frame_w, frame_h, label=label)
                 return
-            if verb not in ("box", "highlight", "circle", "ellipse", "line", "arrow", "stroke",
-                            "pen", "marker", "step", "label", "card", "text", "answer"):
+            if verb not in ("box", "highlight", "circle", "ellipse", "line", "arrow", "underline",
+                            "stroke", "pen", "marker", "step", "label", "card", "text", "answer"):
                 return
             item = self._build_item(verb, args, frame_w, frame_h, now)
             if item is not None:
@@ -465,6 +466,8 @@ class AirDriveOverlay(QWidget):
         """Remove every drawing. A user clear reports ('cleared', [])."""
         had = bool(self._items)
         self._items.clear()
+        if had:
+            self._emit_drawing_count()
         self._hover_id = None
         if self._close_btn is not None and self._close_btn.isVisible():
             self._close_btn.hide()
@@ -481,6 +484,7 @@ class AirDriveOverlay(QWidget):
         if idx is None:
             return False
         self._items.pop(idx)
+        self._emit_drawing_count()
         if self._hover_id == drawing_id:
             self._hover_id = None
             if self._close_btn is not None and self._close_btn.isVisible():
@@ -496,6 +500,19 @@ class AirDriveOverlay(QWidget):
     def items(self) -> list[dr.DrawItem]:
         """Snapshot of the live drawings (oldest first)."""
         return list(self._items)
+
+    def drawing_count(self) -> int:
+        """Number of live drawings on the overlay."""
+        return len(self._items)
+
+    def _emit_drawing_count(self) -> None:
+        sig = getattr(self._bridge, "drawings_changed", None)
+        if sig is None:
+            return
+        try:
+            sig.emit(len(self._items))
+        except Exception:
+            pass
 
     def set_capture_excluded(self, excluded: bool) -> None:
         """Turn screen-capture exclusion (WDA_EXCLUDEFROMCAPTURE) on or off."""
@@ -626,6 +643,20 @@ class AirDriveOverlay(QWidget):
                     return None
             return new("circle", rect=QRectF(cx - r, cy - r, 2.0 * r, 2.0 * r), width=_width(args, 3.0), text=label)
 
+        if verb == "underline":
+            if el_rect is not None:
+                uy = el_rect.bottom() + 2.0
+                a, b = QPointF(el_rect.left(), uy), QPointF(el_rect.right(), uy)
+            else:
+                vals = _nums(args, "x1", "y1", "x2", "y2")
+                if vals is None:
+                    return None
+                x1, y1, x2, y2 = vals
+                a, b = QPointF(x1 * sx, y1 * sy), QPointF(x2 * sx, y2 * sy)
+            if a == b:
+                return None
+            return new("underline", a=a, b=b, width=_width(args, 3.0), text=label)
+
         if verb in ("line", "arrow"):
             if verb == "arrow" and el_rect is not None:
                 bounds = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
@@ -751,6 +782,7 @@ class AirDriveOverlay(QWidget):
         else:
             item.until = now + item.draw_time + dr.LIFE
         existing = next((i for i, it in enumerate(self._items) if it.id == item.id), None)
+        before = len(self._items)
         if existing is not None:
             self._items[existing] = item
         else:
@@ -762,6 +794,8 @@ class AirDriveOverlay(QWidget):
                 if self._hover_id == gone.id:
                     self._clear_hover()
             self._items.append(item)
+        if len(self._items) != before:
+            self._emit_drawing_count()
         self._now = now
         self.update()
         self._schedule(now)
@@ -793,6 +827,7 @@ class AirDriveOverlay(QWidget):
         if not removed:
             return
         self._items = kept
+        self._emit_drawing_count()
         if self._hover_id in {it.id for it in removed}:
             self._clear_hover()
         now = self._clock()
@@ -808,6 +843,7 @@ class AirDriveOverlay(QWidget):
         if any(it.gone(now) for it in self._items):
             gone_ids = {it.id for it in self._items if it.gone(now)}
             self._items = [it for it in self._items if it.id not in gone_ids]
+            self._emit_drawing_count()
             if self._hover_id in gone_ids:
                 self._clear_hover()
             changed = True

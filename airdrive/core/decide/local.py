@@ -50,6 +50,78 @@ IMPERATIVE = re.compile(
     re.I,
 )
 
+# Spoken requests often trail off on a function word ("draw a", "open the",
+# "I want to"). Mirrors audio/voice.py's endpoint hint without importing the
+# audio package from this lower layer.
+_INCOMPLETE_TAILS = frozenset({
+    "a", "an", "the", "and", "or", "but", "so", "then", "to", "of", "for",
+    "with", "from", "about", "into", "on", "in", "at", "by", "as", "like",
+    "my", "your", "our", "their", "um", "uh", "uhh", "hmm", "er", "erm", "maybe",
+})
+_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)?", re.UNICODE)
+# Transitive commands that still expect an object when they trail a phrase
+# ("Now draw", "please open"): the first word alone can be a clear command.
+_NEEDS_OBJECT = frozenset({
+    "open", "close", "click", "type", "write", "search", "find", "show", "draw",
+    "paint", "make", "create", "add", "change", "fix", "read", "translate",
+    "explain", "tell", "call", "text", "email", "press", "select", "zoom",
+    "copy", "paste", "cut", "delete", "remove", "save", "download", "upload",
+    "install", "launch", "run", "refresh", "reload", "navigate", "switch",
+    "turn", "set", "focus", "maximize", "minimize", "resize", "drag", "drop",
+    "take", "resume",
+})
+# Common request verbs/markers beyond the risky/imperative lists, including
+# drawing and editing commands used by the desktop agent. Anchored at the
+# start (after common preambles) so "the door is open" or "I read a book" are
+# not mistaken for requests just because they contain a verb.
+_REQUEST_START = re.compile(
+    r"^\s*(?:(?:hey|hi|ok|okay|now|just|please|airdrive)[\s,]+)*"
+    r"(?:(?:can|could|would|will) you(?:\s+please)?\s+|"
+    r"i (?:want|need|would like|'d like)(?: you)? to\s+)?"
+    r"(?:help me\s+|let'?s\s+|let us\s+)?"
+    r"(draw|paint|make|create|add|change|fix|check|read|summari[sz]e|translate|"
+    r"explain|tell|call|text|email|schedule|remind|record|wait|press|select|"
+    r"deselect|toggle|zoom|copy|paste|cut|undo|redo|delete|remove|save|download|"
+    r"upload|install|launch|run|refresh|reload|navigate|switch|turn|set|focus|"
+    r"maximize|minimize|resize|drag|drop|take|pause|resume|open|close|click|"
+    r"type|write|search|find|show|go to|play|start|stop|move|scroll)\b",
+    re.I,
+)
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(str(text or "").casefold())
+
+
+def intent_complete(text: str) -> float:
+    """How complete a (partial) transcript already looks as a request.
+
+    Clear imperative/request wording not ending on a dangling function word
+    scores high (>= 0.7, so a live partial can cross the act threshold and
+    auto-talk can shorten its endpoint pause); fragments and trailing
+    connectives score low (< 0.5, keeping the listening window open).
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return 0.05
+    if raw.endswith((",", "…", "...")):
+        return 0.15
+    words = _words(raw)
+    if not words:
+        return 0.05
+    if words[-1] in _INCOMPLETE_TAILS:
+        return 0.2
+    if len(words) >= 2 and words[-1] in _NEEDS_OBJECT:
+        return 0.35
+    request = imperative(raw) or bool(_REQUEST_START.search(raw))
+    if len(words) == 1:
+        if request:
+            return 0.7
+        return 0.55 if len(words[0]) >= 2 else 0.3
+    if request:
+        return 0.85
+    return 0.55
+
 
 # The same two lists in the languages the docs cover (es, fr, de, pt, ru with
 # word boundaries; ar, hi, zh, ja, ko as plain substrings, since their words
@@ -237,6 +309,8 @@ class LocalDecider:
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
                     a.probability = 0.85 if imperative(text) else 0.3
+                elif q.name == "intent_complete":
+                    a.probability = intent_complete(text)
                 elif q.name == "needs_replan":
                     a.probability = 0.1
                 else:

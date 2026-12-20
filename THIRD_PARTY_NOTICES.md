@@ -69,12 +69,28 @@ downloads them on request from Hugging Face:
 - **Silero VAD** (`services/silero_vad.onnx`): MIT License, Silero Team
   (https://github.com/snakers4/silero-vad).
 
+## Windows desktop capture and COM
+
+- **dxcam 0.3.0** (MIT License), Copyright (c) 2022 Rain
+  (https://github.com/ra1nty/DXcam) — optional Windows-only DXGI Desktop
+  Duplication capture backend. `requirements.txt` installs it on Windows;
+  AirDrive falls back automatically to `mss` when dxcam is unavailable or
+  DXGI capture fails repeatedly, and Linux does not install it. Its license
+  text ships with the package.
+- **comtypes 1.5.0** (MIT License), Copyright (c) 2006-2013 Thomas Heller and
+  Copyright (c) 2014 Comtypes Developers
+  (https://github.com/enthought/comtypes) — Windows COM bindings, installed on
+  Windows as a transitive dependency of `uiautomation` and `dxcam`. Its
+  license text ships with the package.
+
 ## Python, Windows, and Linux components
 
 AirDrive depends on PySide6 (LGPLv3), Pillow, mss, numpy, sherpa-onnx,
 sounddevice, httpx, and their transitive dependencies. On Windows it uses the
-WinRT Python projections and UI Automation via `uiautomation`. On Linux it uses
-`python-xlib` (LGPL-2.1) for XTEST input, active hotkey grabs, and input monitoring, and optional system components:
+WinRT Python projections, UI Automation via `uiautomation`, and optional DXGI
+capture via `dxcam` (Windows-only; `mss` fallback), with `comtypes` as a
+transitive dependency. On Linux it uses `python-xlib` (LGPL-2.1) for XTEST
+input, active hotkey grabs, and input monitoring, and optional system components:
 Tesseract OCR (Apache-2.0, invoked locally as a CLI), AT-SPI2/`pyatspi`
 (LGPL-2.1, optional accessibility bridge), PortAudio (MIT, via sounddevice),
 and X11/xcb libraries. Their licenses ship with the installed packages or

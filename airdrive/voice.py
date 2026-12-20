@@ -53,6 +53,7 @@ class VoiceController:
         manual=None,
         wav_path=None,
         stt=None,
+        fast_intent=None,
     ):
         self.cfg = cfg
         self.decider = decider
@@ -67,6 +68,7 @@ class VoiceController:
         self.manual = manual
         self.wav_path = wav_path
         self._stt = stt
+        self.fast_intent = fast_intent
         self._mic_resolved = False
         self._mic_index: int | None = None
         self.stop_event = asyncio.Event()
@@ -213,6 +215,7 @@ class VoiceController:
             on_partial=self.on_partial,
             on_processing=self.on_processing,
             late_partials=self.late_partials,
+            fast_intent=self.fast_intent,
         )
 
     async def _run_once(self, stt) -> None:
@@ -243,27 +246,37 @@ class VoiceController:
                 return
             self._stt = stt
 
-        if self.wav_path:
-            try:
-                await self._run_once(stt)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                await self._error(f"voice: {exc}")
-            return
-
-        # Live microphone: reopen on errors and keep listening until stopped.
-        while not self._stopping():
-            try:
-                await self._run_once(stt)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                await self._error(f"mic: {exc}")
-                self._mic_resolved = False
-            if self._stopping():
+        try:
+            if self.wav_path:
+                try:
+                    await self._run_once(stt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._error(f"voice: {exc}")
                 return
-            try:
-                await asyncio.sleep(2.0)
-            except asyncio.CancelledError:
-                raise
+
+            # Live microphone: reopen on errors and keep listening until stopped.
+            while not self._stopping():
+                try:
+                    await self._run_once(stt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._error(f"mic: {exc}")
+                    self._mic_resolved = False
+                if self._stopping():
+                    return
+                try:
+                    await asyncio.sleep(2.0)
+                except asyncio.CancelledError:
+                    raise
+        finally:
+            aclose = getattr(stt, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+            if self._stt is stt:
+                self._stt = None

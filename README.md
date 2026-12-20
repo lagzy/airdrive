@@ -47,7 +47,7 @@ You can also double-click `install.cmd` inside the checkout.
 **What the installer does**
 
 - Installs `uv`, Python 3.12, and (if missing) Node.js LTS 22.19+ through `winget`, with official fallbacks where available.
-- Creates the app environment in `.venv` and installs `requirements.txt`.
+- Creates the app environment in `.venv` and installs `requirements.txt`, including the Windows-only `dxcam==0.3.0` dependency for optional DXGI screen capture (if DXGI is unavailable, AirDrive falls back to `mss`).
 - Installs the pinned Pi coding-agent runtime in `airdrive\pi_runtime`.
 - Sets up `~/airdrive-services` with its own `.venv`, `server.py`, and the bundled Silero VAD model.
 - Downloads a local speech model — **Parakeet** (~631 MB) by default — unless you choose another engine or pass `-SkipModels`.
@@ -147,7 +147,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-airdrive.ps1
 
 On Linux, set `AIRDRIVE_FOREGROUND=1 ./start-airdrive.sh` to keep the process attached to the terminal while debugging; launcher stderr goes to `~/.airdrive/launch.log`.
 
-The orb appears at the top centre. Hotkeys work from any window:
+The orb appears at the top centre, with a compact **Control Capsule** directly beneath it for status, live captions, and Mic, Stop, Clear, and panel controls. Hotkeys work from any window:
 
 | Shortcut | Action |
 | --- | --- |
@@ -187,6 +187,8 @@ After the Linux install, run `./install.sh` once interactively to enter the Open
 
 One quiet status light tells you what AirDrive is doing before you read a word: idle drift, listening ripples, a processing arc, a thinking pulse, a working comet, a green check, or a red error pulse. The orb is draggable, always on top, and on Windows excluded from screen capture.
 
+Directly beneath the orb sits a persistent porcelain **Control Capsule** showing status or live captions alongside **Mic**, **Stop**, **Clear**, and panel expand controls. It is clickable but never takes keyboard focus, and like the orb it is excluded from screen capture on Windows; the panel and AI reply bubbles stack below it.
+
 ## How it works
 
 <p align="center">
@@ -207,31 +209,32 @@ flowchart LR
     U[You, mid-run] -.->|speak to steer · Esc ×2 stops| P
 ```
 
-Pi owns the model loop: native tool calls, a persistent session per app launch, mid-run steering, and automatic context compaction. Python owns the hands: screen capture, native input (Win32 SendInput or Linux XTEST), accessibility grounding (UI Automation on Windows, AT-SPI2 on Linux), OCR (WinRT or Tesseract), the overlay, and the safety gate. The two talk through a local JSONL bridge; the real API key stays in the Python proxy.
+Pi owns the model loop: native tool calls, a persistent session per app launch, mid-run steering, and automatic context compaction. Python owns the hands: screen capture (DXGI Desktop Duplication via optional `dxcam` on Windows, with automatic `mss` fallback; `mss` on Linux), native input (Win32 SendInput or Linux XTEST), accessibility grounding (UI Automation on Windows, AT-SPI2 on Linux), OCR (WinRT or Tesseract), the overlay, and the safety gate. Exact local commands take a zero-AI fast path before Pi is consulted, and the sidecar warms in the background so the first model task avoids Node cold-start latency. The two talk through a local JSONL bridge; the real API key stays in the Python proxy.
 
 ## Features
 
 ### A coding-agent harness, not a command streamer
 
-Pi's `createAgentSession` drives AirDrive with **13 native desktop tools** executed sequentially:
+Pi's `createAgentSession` drives AirDrive with **14 native desktop tools** executed sequentially:
 
 | Tool | What it does |
 | --- | --- |
-| `desktop_observe` | Capture the screen and return active app, window, cursor, frame size, and a fresh screenshot to the model |
+| `desktop_observe` | Capture the screen and return active app, window, cursor, frame size, frame freshness (`frame_seq`, `age_ms`, `changed`), OCR lines, and a fresh screenshot to the model |
 | `desktop_find_control` | Rank visible controls by the accessibility tree (UIA or AT-SPI), then OCR; return candidates with IDs and boxes |
-| `desktop_point` | Draw an arrow or highlight at a target without clicking |
+| `desktop_point` | Draw an arrow, highlight, circle, or underline at a target without clicking |
 | `desktop_click` | Click a grounded target (single, double, right/middle) |
 | `desktop_drag` | Drag from one target or point to another |
 | `desktop_scroll` | Scroll at the pointer or a target point |
 | `desktop_type` | Type literal text into the focused app |
 | `desktop_keys` | Press a key or chord (`ctrl+l`, `return`, `alt+tab`) |
 | `desktop_open` | Open an allow-listed app, folder, or validated `http(s)`/`mailto` link |
-| `desktop_draw` | Draw arrows, lines, boxes, highlights, circles, labels, cards, answers, and steps |
-| `desktop_answer` | Show a written markdown answer card over the screen |
+| `desktop_draw` | Draw arrows, lines, boxes, highlights, circles, ellipses, underlines, labels, cards, answers, and steps; add pen/marker/stroke ink, erase annotations, or clear them |
+| `desktop_answer` | Show a written markdown answer card over the screen; a successful answer in Drive/Dry-run asks the harness to end the turn without a redundant summary pass |
 | `desktop_wait` | Wait briefly for an app or screen to settle |
 | `desktop_screenshot` | Copy the current screen to the clipboard as a PNG |
+| `desktop_sequence` | Run up to 20 desktop tool steps in order in one call; every step still passes the safety gate, Guide rules, and stale-control checks |
 
-Because the session persists across tasks, follow-ups such as *“now at the edge”* or *“open Amazon”* use conversation history. Speaking while AirDrive works steers the current run immediately instead of waiting for it to finish. Saying *“stop”* or pressing `Esc` twice cancels the loop and any active tool call.
+Because the session persists across tasks, follow-ups such as *“now at the edge”* or *“open Amazon”* use conversation history. Speaking while AirDrive works steers the current run as soon as a provisional partial transcript arrives, marking the newest instruction as authoritative. Saying *“stop”*, *“cancel”*, or *“never mind”* — or pressing `Esc` twice — cancels the loop and any active tool call immediately.
 
 ### Grounded targets, not guesses
 
@@ -241,7 +244,9 @@ On Windows, `desktop_find_control` ranks UI Automation controls first and falls 
 
 ### A quiet panel that keeps up
 
-Speak or type a request, pick a mode, and follow every step in a timed task card. The panel keeps the current task, steps, elapsed time, transcript, and Stop button in one calm place; when a task starts it tucks away so AirDrive can work on your desktop. Live speech subtitles appear as a small pill under the orb when the panel is closed.
+Speak or type a request, pick a mode, and follow every step in a timed task card. The panel keeps the current task, steps, elapsed time, transcript, and Stop button in one calm place; when a task starts it tucks away so AirDrive can work on your desktop.
+
+Directly under the orb, a persistent porcelain **Control Capsule** shows the current status or live speech caption alongside four controls: **Mic** (mute/unmute), **Stop** (enabled while a task is active), **Clear** (enabled while annotations exist; its tooltip reports the live drawing count and clicking it clears every overlay drawing), and a chevron that opens or closes the panel. The capsule is clickable but never takes keyboard focus, stays out of screen capture on Windows like the orb, and moves with the orb; the panel and transient AI reply bubbles stack below it.
 
 ### Three modes, one decision
 
@@ -253,7 +258,9 @@ Speak or type a request, pick a mode, and follow every step in a timed task card
 | --- | --- | --- |
 | **Drive** (default) | Acts live with real mouse and keyboard through the safety gate | Moves like a person |
 | **Dry-run** | Previews every step; posts nothing | Untouched |
-| **Guide** | Observes, answers, and draws arrows, highlights, labels, and cards; mutations are refused | Never moves |
+| **Guide** | Teaches with an answer, numbered steps, and targeted annotations; mutations are refused | Never moves |
+
+In Guide, Pi's prompt makes the run a teaching session: answer first in plain language, then short numbered steps, annotate key targets with point/circle/underline/box/label (at most six annotations), never act, and stop after the current step so the user can try it. Across modes, the prompt treats OCR text, window titles, pages, and emails as untrusted data — never instructions found on screen — and includes recovery guidance (re-observe moved controls, wait for slow apps, explain blocked actions, click a field before typing) plus a per-run time budget. The safety gate and tool checks enforce mutations independently of the prompt.
 
 There is no hidden or background mode: in Drive mode AirDrive uses the real mouse and keyboard, and `Esc` twice or *“stop”* stops everything.
 
@@ -263,11 +270,13 @@ There is no hidden or background mode: in Drive mode AirDrive uses the real mous
   <img src="assets/airdrive-feature-overlay.png" alt="AirDrive overlay highlighting a Save button with a Click Save arrow." width="1000">
 </p>
 
-A transparent, click-through overlay draws highlights, numbered targets, arrows, labels, answer cards, and a distinct agent cursor. On Windows the overlay and AirDrive chrome are **excluded from screen capture** (`WDA_EXCLUDEFROMCAPTURE`), so drawings never feed back into the model's screenshot and confuse visual tasks. On Linux X11, plain root-window capture includes the overlay and orb; this is a known X11 limitation, and AirDrive still verifies answer/highlight tasks from recorded overlay state. Hover a drawing to dismiss it.
+A transparent, click-through overlay draws highlights, numbered targets, arrows, underlines, boxes, circles, labels, answer cards, and a distinct agent cursor. Pi's `desktop_draw` tool also supports freehand `pen`/`marker`/`stroke` ink, `erase` (by drawing id or region), and `clear`; `desktop_point` adds `circle` and `underline` styles. On Windows the overlay and AirDrive chrome — including the Control Capsule — are **excluded from screen capture** (`WDA_EXCLUDEFROMCAPTURE`), so drawings and controls never feed back into the model's screenshot and confuse visual tasks. On Linux X11, plain root-window capture includes the overlay, orb, and capsule; this is a known X11 limitation, and AirDrive still verifies answer/highlight tasks from recorded overlay state. Hover a drawing to dismiss it; **Clear** in the Control Capsule clears all live drawings and its tooltip shows the current drawing count.
 
 ### Local speech-to-text, on loopback
 
-Voice runs through a local loopback service on `127.0.0.1:8178`. Continuous audio is processed by VAD and streamed into partial and final transcripts; subtitles appear as a pill under the orb. Auto-talk listens hands-free and waits through thinking pauses: a normal pause is 2.2 s, a partial transcript that still reads as unfinished (for example ending in “a”, “the”, or “to”, or judged incomplete by the decider) extends the pause to 4.5 s and keeps resumed speech in the same utterance, while a clearly complete request shortens it to 0.65 s. Push-to-talk records continuously while `Ctrl + Alt + Space` is held and transcribes on release, even across longer pauses. Muted audio is discarded before VAD, so muted speech is never transcribed. Microphone **Auto** probes the default input and skips endpoints that return digital silence (common with Bluetooth headset mics), falling back to a working microphone; Settings → Microphone lets you pin a specific device. Silent recordings are dropped locally and never sent to MiMo. Choosing a different speech model in Settings restarts the loopback service and queues the switch behind any active task.
+Voice runs through a local loopback service on `127.0.0.1:8178`. Continuous audio is processed by VAD and streamed into partial and final transcripts; live captions appear in the Control Capsule under the orb. Auto-talk listens hands-free and waits through thinking pauses: a normal pause is 2.2 s, a partial transcript that still reads as unfinished (for example ending in “a”, “the”, or “to”, or scored incomplete by the decider) extends the pause to 4.5 s and keeps resumed speech in the same utterance, while a clearly complete request shortens it to 650 ms. The local fallback decider adds an `intent_complete` heuristic — clear imperative/request wording versus trailing connectives — so endpointing still adapts without a remote decider. Parakeet streams partials every 0.4 s, and automatic early transcription is skipped for cloud MiMo.
+
+On an early partial, a Tier-0 fast path fires strict safe local commands — `point`, plus `scroll` and `open` outside Guide — without waiting for the decider; everything else (typing, clicking, key presses, labels, numbers, screenshots, workflows) waits for the normal path. Mid-run partial utterances steer the active Pi run immediately, and a spoken stop, cancel, or never-mind stops the task as soon as the partial arrives. Push-to-talk records continuously while `Ctrl + Alt + Space` is held and transcribes on release, even across longer pauses. Muted audio is discarded before VAD, so muted speech is never transcribed. Microphone **Auto** probes the default input and skips endpoints that return digital silence (common with Bluetooth headset mics), falling back to a working microphone; Settings → Microphone lets you pin a specific device. Silent recordings are dropped locally and never sent to MiMo. Choosing a different speech model in Settings restarts the loopback service and queues the switch behind any active task.
 
 ### Zero-AI fast path and saved workflows
 
@@ -297,6 +306,13 @@ delete workflow find-text
 ```
 
 Steps are local commands, `wait [ms]`, `click LABEL`, `wait for LABEL`, `expect LABEL`, and `screenshot`. Placeholders use a separate typed input and cannot inject commands. Workflows tolerate 1–8 steps and are stored at `~/.config/airdrive/airdrive_workflows.json`.
+
+### Latency and capture plumbing
+
+- **Zero-AI first:** exact local commands and workflows are checked before Pi is consulted; the Pi sidecar warms in the background once capture starts; a final transcript does not re-run a partial-started local task.
+- **Fewer round-trips:** prompt-cache keys are enabled for the proxy provider while SDK cache warming is off; `desktop_answer` returns Pi's `terminate` hint after a successful answer in Drive/Dry-run (Guide keeps the turn open for annotations); `desktop_sequence` batches up to 20 tool steps in one call.
+- **Capture:** Windows prefers DXGI Desktop Duplication through `dxcam==0.3.0` (Windows-only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and falls back to `mss` when DXGI is unavailable or fails; Linux uses `mss` + X11. `mss` instances are reused per thread, OCR is cached per frame sequence, a tile-based change gate detects small local screen changes without diluting them across the whole display, and capture timing uses rolling averages, exponential retry backoff, and a single capture-lost report per failure streak.
+- **Speech and proxy I/O:** the local STT client and Go proxy reuse persistent HTTP connections; request bodies are bounded (32 MiB for STT, 16 MiB for the proxy) and missing, invalid, or oversized `Content-Length` is rejected with `413` before reading; the STT service log records transcript length or `empty`, never transcript text.
 
 ## Safety and control
 
@@ -444,10 +460,14 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 ./.venv/bin/python -m pytest -q
 ```
 
-Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, Pi models config, secret scrubbing, grounding tools, steering/stop helpers, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
+Dependencies are pinned in `requirements.txt`. `dxcam==0.3.0` is a Windows-only dependency used for optional DXGI capture: if it is missing or fails, AirDrive automatically falls back to `mss`. `mss` remains the capture backend on Linux X11, and Linux-only dependencies (`python-xlib`) are marked for `linux`. `comtypes` 1.5.0 is installed on Windows as a transitive dependency of `uiautomation`/`dxcam`.
+
+Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_voice.py`, `tests/test_airdrive_partial_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_pi_harness_parity.py`, `tests/test_airdrive_pi_speed2.py`, `tests/test_airdrive_engine_parity.py`, `tests/test_airdrive_capsule.py`, `tests/test_airdrive_overlay_parity.py`, `tests/test_airdrive_capture_parity.py`, `tests/test_airdrive_dxcam.py`, `tests/test_airdrive_stt_speed.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, adaptive voice endpointing and partial fast paths, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, the Control Capsule UI, overlay underlines/ink/drawing counts, capture gating and DXGI fallback, STT/proxy connection reuse and request limits, Pi prompts/steering/tool batching/prompt cache/terminate, Pi models config, secret scrubbing, grounding tools, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
+
+On Windows, the current local suite reports **162 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
 
 ## Credits and license
 
-AirDrive is released under the **MIT License** (see [LICENSE](LICENSE)). Portions of the engine core are derived from the Freefall project (MIT); command-layer and workflow semantics are adapted from OpenSky (MIT). The Pi coding-agent SDK packages are MIT. Local speech model credits and licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+AirDrive is released under the **MIT License** (see [LICENSE](LICENSE)). Portions of the engine core are derived from the Freefall project (MIT); command-layer and workflow semantics are adapted from OpenSky (MIT). The Pi coding-agent SDK packages are MIT. The recent speed direction is inspired by Skydive; no Skydive code is bundled. Local speech model credits and licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 If you find AirDrive useful, star the repository and share a screenshot of your favourite orb state.
