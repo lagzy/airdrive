@@ -21,6 +21,7 @@ import builtins
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -729,6 +730,31 @@ def _read_result(result_path: Path) -> dict[str, Any]:
         return {}
 
 
+def _hidden_process_options() -> dict[str, Any]:
+    """Keep controller subprocesses completely windowless on Windows.
+
+    ``python.exe`` is used so redirected stdin/stdout pipes are reliable in
+    pythonw-launched AirDrive builds. Without CREATE_NO_WINDOW each call opens
+    a visible console, steals focus from the target app and covers the screen
+    (the controller's own ``api.grab()`` then sees the console instead of the
+    game/app). CREATE_NO_WINDOW prevents any console from being attached; the
+    SW_HIDE startup hint covers wrappers that ignore it.
+    """
+    if sys.platform != "win32":
+        return {}
+    opts: dict[str, Any] = {
+        "creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+    try:
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 1))
+        startup.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        opts["startupinfo"] = startup
+    except Exception:
+        pass
+    return opts
+
+
 def _python_exe() -> str:
     exe = sys.executable
     try:
@@ -804,6 +830,7 @@ async def run_controller_subprocess(
             stderr=asyncio.subprocess.PIPE,
             cwd=str(Path(__file__).resolve().parent.parent),
             env=_controller_env(),
+            **_hidden_process_options(),
         )
         comm_task = asyncio.create_task(proc.communicate())
         try:

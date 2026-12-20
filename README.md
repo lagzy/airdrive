@@ -520,7 +520,7 @@ Test suite: the `tests/test_airdrive_*.py`, Wave 0 `tests/test_w0_*.py`, Wave 1 
 
 `airdrive bench-suite` (alias `benchmark`) runs the same catalog: each case executes real local parsers, routing, verification, checkpoint/undo, safety and coordinate helpers; latency budgets are enforced per case. The suite is an **offline regression signal** — it does not measure live model quality, real desktop input, token cost, or cloud latency; the separate `--list-live` prompts are for that manual evaluation.
 
-On Windows, the current local suite reports **622 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
+On Windows, the current local suite reports **623 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
 
 ## Credits and license
 

@@ -207,6 +207,20 @@ def test_controller_stop_file_aborts_api_calls(tmp_path):
         api.press("right")
 
 
+def test_controller_subprocess_is_headless_on_windows():
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows creation flags only")
+    opts = script_runner._hidden_process_options()
+    assert opts.get("creationflags", 0) & int(subprocess.CREATE_NO_WINDOW)
+    startup = opts.get("startupinfo")
+    assert startup is not None
+    assert startup.dwFlags & int(subprocess.STARTF_USESHOWWINDOW)
+    assert startup.wShowWindow == int(subprocess.SW_HIDE)
+
+
 def test_controller_subprocess_runs_clean_script():
     code = "def run(api):\n    api.log('child ok')\n    return 'done'\n"
     out = asyncio.run(script_runner.run_controller_subprocess(code, _config(seconds=5), timeout_s=15.0))
