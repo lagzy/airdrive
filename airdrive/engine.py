@@ -1348,6 +1348,8 @@ class AirDriveEngine:
                 brain.add_utterance(text)
             else:
                 self._pending_voice_final = text
+                if brain is not None:
+                    asyncio.create_task(self._steer_when_running(brain, text))
             return
         self._start_task(text, from_voice=False, from_partial=False)
 

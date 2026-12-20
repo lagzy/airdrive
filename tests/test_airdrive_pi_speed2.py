@@ -358,6 +358,15 @@ assert.equal(toolResultForHost({ text: "" }).content[0].text, "ok");
     _run_node(node, script)
 
 
+def test_bridge_returns_leftover_steering_and_marks_steering_urgent():
+    source = BRIDGE.read_text(encoding="utf-8")
+    assert "URGENT USER UPDATE" in source
+    assert "takeLeftoverSteering" in source
+    assert "leftoverSteering" in source
+    assert "clearSteeringQueue" in source
+    assert 'streamingBehavior: "steer"' in source
+
+
 def test_bridge_settings_disable_cache_warming_in_sdk():
     node = pi_node_path()
     if not node:

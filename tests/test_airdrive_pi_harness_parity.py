@@ -163,7 +163,7 @@ def test_add_utterance_steers_with_marker():
     assert "newest instructions win" in service.steered[0]
 
 
-def test_add_utterance_idle_steer_buffers_marked_text():
+def test_add_utterance_idle_steer_buffers_raw_followup_text():
     service = _FakeService(ack={"ok": False, "idle": True})
     harness = _make_harness(service=service)
 
@@ -174,9 +174,66 @@ def test_add_utterance_idle_steer_buffers_marked_text():
 
     asyncio.run(go())
     assert service.steered == [_STEERING_MARKER + "switch to the other tab"]
-    assert harness.take_late_utterances() == [
-        _STEERING_MARKER + "switch to the other tab"
-    ]
+    # Follow-up tasks should receive the user's raw words, not the marker.
+    assert harness.take_late_utterances() == ["switch to the other tab"]
+
+
+def test_add_utterance_error_requeues_raw_followup():
+    service = _FakeService(ack={"ok": False, "error": "queue unavailable"})
+    harness = _make_harness(service=service)
+
+    async def go():
+        harness._running = True
+        harness.add_utterance("open amazon instead")
+        await asyncio.gather(*list(harness._bg_tasks))
+
+    asyncio.run(go())
+    assert harness.take_late_utterances() == ["open amazon instead"]
+
+
+def test_inflight_steer_at_run_end_is_preserved_as_followup():
+    class BlockingService(_FakeService):
+        def __init__(self):
+            super().__init__()
+            self.started = None
+            self.release = None
+
+        async def steer(self, *, text, images=None, timeout=8.0):
+            self.steered.append(text)
+            self.started.set()
+            await self.release.wait()
+            return {"ok": True}
+
+    service = BlockingService()
+    harness = _make_harness(service=service)
+
+    async def go():
+        service.started = asyncio.Event()
+        service.release = asyncio.Event()
+        harness._running = True
+        harness.add_utterance("open first link")
+        await asyncio.wait_for(service.started.wait(), timeout=1.0)
+        harness._running = False
+        await harness._settle_steers(timeout=0.02)
+        await asyncio.sleep(0)
+        assert harness.take_late_utterances() == ["open first link"]
+        assert harness._bg_tasks == set()
+
+    asyncio.run(go())
+
+
+def test_leftover_steering_from_run_done_requeues_raw_text():
+    harness = _make_harness()
+    harness._ingest_leftover_steering(
+        {"leftoverSteering": [_STEERING_MARKER + "open first link", "Open first link"]}
+    )
+    assert harness.take_late_utterances() == ["open first link"]
+
+
+def test_steering_marker_is_urgent_and_overrides_old_plan():
+    assert "URGENT USER UPDATE" in _STEERING_MARKER
+    assert "newest instructions win" in _STEERING_MARKER
+    assert "override" in _STEERING_MARKER
 
 
 def test_add_utterance_keeps_raw_late_text_when_not_running():

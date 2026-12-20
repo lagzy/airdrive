@@ -50,7 +50,8 @@ _SPOKEN_STOP = re.compile(
     re.I,
 )
 _STEERING_MARKER = (
-    "User steering update (newest instructions win; adjust the current task): "
+    "URGENT USER UPDATE (mid-run steering; newest instructions win and override "
+    "the previous plan and any remaining steps): "
 )
 
 
@@ -732,6 +733,7 @@ class PiHarness:
         self._watch_task: asyncio.Task | None = None
         self._stop_wait_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._steer_records: dict[asyncio.Task, dict[str, Any]] = {}
         self._late_utterances: list[str] = []
         self._abort_task: asyncio.Task | None = None
         self._turns = 0
@@ -739,13 +741,30 @@ class PiHarness:
         self._last_error: str | None = None
         self.takeovers = 0
 
+    def _queue_late(self, text: str) -> None:
+        """Remember an undelivered instruction for a follow-up task (raw text)."""
+        clean = " ".join(str(text or "").split()).strip()
+        if clean and all(clean.casefold() != old.casefold() for old in self._late_utterances):
+            self._late_utterances.append(clean)
+
+    def _ingest_leftover_steering(self, msg: dict[str, Any]) -> None:
+        """Recover steering messages that Pi queued too late to consume."""
+        leftovers = msg.get("leftoverSteering") if isinstance(msg, dict) else None
+        if not isinstance(leftovers, list):
+            return
+        for item in leftovers:
+            raw = str(item or "").strip()
+            if raw.startswith(_STEERING_MARKER):
+                raw = raw[len(_STEERING_MARKER):].strip()
+            self._queue_late(raw)
+
     def add_utterance(self, text: str) -> None:
         """Mid-run voice/typed instruction: steer Pi immediately."""
         text = (text or "").strip()
         if not text:
             return
         if not self._running or self._stopped:
-            self._late_utterances.append(text)
+            self._queue_late(text)
             return
         # A bare "stop"/"cancel" is a spoken kill switch, matching the legacy
         # brain's mid-run behaviour rather than becoming a new goal.
@@ -767,25 +786,70 @@ class PiHarness:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._late_utterances.append(steered)
+            self._queue_late(text)
             return
-        task = loop.create_task(self._steer(steered))
+        record = {"raw": text, "resolved": False}
+        task = loop.create_task(self._steer(steered, record))
+        self._steer_records[task] = record
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(lambda t, rec=record: self._on_steer_done(t, rec))
 
-    async def _steer(self, text: str) -> None:
+    def _on_steer_done(self, task: asyncio.Task, record: dict[str, Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not record.get("resolved"):
+            record["resolved"] = True
+            self._queue_late(str(record.get("raw") or ""))
+        self._steer_records.pop(task, None)
+
+    async def _steer(self, text: str, record: dict[str, Any]) -> None:
         try:
             ack = await self.service.steer(text=text)
             if ack.get("ok"):
                 _debug(f"steer accepted: {text[:80]!r}")
-            elif ack.get("idle"):
-                self._late_utterances.append(text)
+                record["resolved"] = True
+                return
+            if ack.get("idle"):
+                _debug(f"steer idle; queued as follow-up: {record.get('raw', '')[:80]!r}")
             else:
                 _debug(f"steer failed: {ack.get('error')}")
+            record["resolved"] = True
+            self._queue_late(str(record.get("raw") or ""))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _debug(f"steer exception: {exc}")
+            record["resolved"] = True
+            self._queue_late(str(record.get("raw") or ""))
+
+    async def _settle_steers(self, timeout: float = 0.3) -> None:
+        """Give in-flight steer requests a brief chance to ack at run end; any
+        unacknowledged instruction is preserved as a raw follow-up task."""
+        pending = [
+            (task, rec)
+            for task, rec in list(self._steer_records.items())
+            if not rec.get("resolved")
+        ]
+        if not pending:
+            return
+        tasks = [task for task, _ in pending if not task.done()]
+        if tasks:
+            try:
+                await asyncio.wait(tasks, timeout=timeout)
+            except asyncio.CancelledError:
+                pass
+        cancelled: list[asyncio.Task] = []
+        for task, rec in pending:
+            if not rec.get("resolved"):
+                rec["resolved"] = True
+                self._queue_late(str(rec.get("raw") or ""))
+                if not task.done():
+                    task.cancel()
+                    cancelled.append(task)
+        if cancelled:
+            try:
+                await asyncio.gather(*cancelled, return_exceptions=True)
+            except asyncio.CancelledError:
+                pass
 
     def interrupt(self, reason: str = "user stopped") -> None:
         if self._stopped:
@@ -1045,6 +1109,7 @@ class PiHarness:
                     commands=self.host.tool_calls,
                     elapsed=time.monotonic() - started,
                 )
+            self._ingest_leftover_steering(msg)
             if msg.get("ok"):
                 text = " ".join(str(msg.get("text") or "").split()).strip()
                 summary = text or self.host.last_summary or "Done"
@@ -1108,10 +1173,15 @@ class PiHarness:
             if self._stop_wait_task is not None and not self._stop_wait_task.done():
                 self._stop_wait_task.cancel()
             self._stop_wait_task = None
+            try:
+                await self._settle_steers()
+            except Exception:
+                pass
             for task in list(self._bg_tasks):
                 if not task.done():
                     task.cancel()
             self._bg_tasks.clear()
+            self._steer_records.clear()
             try:
                 self.service.set_handlers(event_callback=None, tool_handler=None)
             except Exception:
