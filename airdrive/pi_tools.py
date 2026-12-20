@@ -25,6 +25,7 @@ from typing import Any
 
 from airdrive.core.act.self_window import point_is_own_window
 from airdrive.core.commands import Command, parse_line, quote
+from airdrive.core.safety.secure import is_secure_control, redact_secure_controls
 
 from . import ocr, open_targets, script_runner
 from .verification import verify_action, verify_expectations
@@ -47,8 +48,73 @@ _SPECULATIVE_ALLOWED = frozenset(
         "desktop_wait",
         "desktop_answer",
         "desktop_verify",
+        "desktop_skill",
     }
 )
+_BROWSER_ACTIONS = frozenset(
+    {
+        "open",
+        "navigate",
+        "observe",
+        "click",
+        "type_text",
+        "key",
+        "scroll",
+        "screenshot",
+        "close",
+        "status",
+    }
+)
+_BROWSER_READ_ONLY = frozenset({"observe", "status", "screenshot"})
+_BROWSER_MUTATING = frozenset({"open", "navigate", "click", "type_text", "key", "scroll", "close"})
+
+# Foreground dialogs that must stop a sequence before the agent acts inside
+# them: UAC/security prompts are never approved, and an unexpected
+# Open/Save file dialog is treated as a focus steal.
+_SECURITY_FG_APPS = frozenset(
+    {
+        "consent",
+        "logonui",
+        "credentialuibroker",
+        "sechealthui",
+        "smartscreen",
+        "securityhealthsystray",
+        "windowssecurity",
+        "useraccountcontrol",
+    }
+)
+_SECURITY_FG_TITLES = tuple(
+    re.compile(p, re.I)
+    for p in (
+        r"user account control",
+        r"windows security",
+        r"windows defender",
+        r"security (?:warning|alert)",
+        r"windows protected your pc",
+        r"smart\s?screen",
+        r"\bpermission\b",
+        r"\bfirewall\b",
+        r"controlled folder access",
+        r"allow (?:this )?app",
+        r"run as administrator",
+    )
+)
+_OPEN_SAVE_FG_TITLES = tuple(
+    re.compile(p, re.I)
+    for p in (
+        r"^(?:open|save(?:\s+as)?|open\s+file|save\s+file|select\s+(?:file|folder)|"
+        r"choose\s+(?:file|folder)|browse(?:\s+for)?(?:\s+folder)?|file\s+upload)"
+        r"(?:\s*[-–—:(].*)?$",
+    )
+)
+_SECURE_QUERY_TOKENS = ("password", "passcode", "pin", "secret", "пароль")
+
+
+def _new_browser_session():
+    """Factory for the isolated CDP browser session (tests can override)."""
+    from airdrive.core.browser import BrowserSession
+
+    return BrowserSession()
 
 
 @dataclass
@@ -63,6 +129,11 @@ class ControlRef:
     automation_id: str = ""
     control_type: str = ""
     score: float = 0.0
+    password: bool = False
+
+    @property
+    def secure(self) -> bool:
+        return bool(self.password)
 
     @property
     def center(self) -> tuple[float, float]:
@@ -106,6 +177,57 @@ def _linux_window_title() -> str:
         return ""
 
 
+def _foreground_pid_safe() -> int:
+    """PID owning the OS foreground window, or 0 when unavailable."""
+    if sys.platform.startswith("linux"):
+        try:
+            from Xlib import X, display as xdisplay
+
+            disp = xdisplay.Display()
+            try:
+                root = disp.screen().root
+                prop = root.get_full_property(disp.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+                wid = int(prop.value[0]) if prop is not None and prop.value else 0
+                if not wid:
+                    return 0
+                win = disp.create_resource_object("window", wid)
+                pid_prop = win.get_full_property(disp.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
+                return int(pid_prop.value[0]) if pid_prop is not None and pid_prop.value else 0
+            finally:
+                try:
+                    disp.close()
+                except Exception:
+                    pass
+        except Exception:
+            return 0
+    if sys.platform != "win32":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _foreground_dialog_kind(info: dict[str, Any]) -> tuple[str, str] | None:
+    """(kind, label) for a security/permission dialog or Open/Save dialog."""
+    app = str((info or {}).get("app") or "").strip().casefold()
+    if app.endswith(".exe"):
+        app = app[:-4]
+    title = " ".join(str((info or {}).get("title") or "").split())
+    if app in _SECURITY_FG_APPS or any(rx.search(title) for rx in _SECURITY_FG_TITLES):
+        return "security", f"{app or 'dialog'} — {title or 'security dialog'}"
+    if any(rx.match(title) for rx in _OPEN_SAVE_FG_TITLES):
+        return "file_dialog", f"{app or 'dialog'} — {title}"
+    return None
+
+
 def foreground_window_info() -> dict[str, Any]:
     """Foreground app process name and window title (best effort)."""
     app = None
@@ -128,7 +250,7 @@ def foreground_window_info() -> dict[str, Any]:
                 title = buf.value or ""
         except Exception:
             pass
-    return {"app": app, "title": title}
+    return {"app": app, "title": title, "pid": _foreground_pid_safe()}
 
 
 def _open_target_matches(target: str, info: dict[str, Any]) -> bool:
@@ -373,6 +495,7 @@ class PiToolHost:
         self.mutated = False
         self.limit_check: Any = None
         self._controller_runs = 0
+        self._browser: Any = None
         self._dispatch = {
             "desktop_observe": self.desktop_observe,
             "desktop_find_control": self.desktop_find_control,
@@ -391,6 +514,9 @@ class PiToolHost:
             "desktop_verify": self.desktop_verify,
             "desktop_sequence": self.desktop_sequence,
             "desktop_controller": self.desktop_controller,
+            "desktop_browser": self.desktop_browser,
+            "desktop_skill": self.desktop_skill,
+            "desktop_memory": self.desktop_memory,
         }
 
     def set_speculative(self, enabled: bool) -> None:
@@ -423,6 +549,12 @@ class PiToolHost:
     def _speculative_allows(self, name: str, args: Any) -> bool:
         if name in _SPECULATIVE_ALLOWED:
             return True
+        if name == "desktop_browser":
+            action = str(args.get("action") or "").strip().lower() if isinstance(args, dict) else ""
+            return action in _BROWSER_READ_ONLY
+        if name == "desktop_memory":
+            action = str(args.get("action") or "list").strip().lower() if isinstance(args, dict) else "list"
+            return action == "list"
         if name == "desktop_sequence":
             steps = args.get("steps") if isinstance(args, dict) else None
             if not isinstance(steps, list) or not steps:
@@ -495,6 +627,7 @@ class PiToolHost:
 
     def _check_alive(self) -> None:
         if getattr(self.engine, "_shutdown_requested", False) or self.killswitch.stopped:
+            self._close_browser_sync()
             raise ToolError("Task was stopped.")
         reason = self._limit_message()
         if reason:
@@ -586,26 +719,30 @@ class PiToolHost:
         return ref
 
     def _from_uia(self, target, *, source: str = "uia") -> ControlRef:
+        text = str(getattr(target, "text", "") or "")
+        control_type = str(getattr(target, "control_type", "") or "")
         return self._register(
             ControlRef(
                 id="",
-                text=str(getattr(target, "text", "") or ""),
+                text=text,
                 x=float(getattr(target, "x", 0.0)),
                 y=float(getattr(target, "y", 0.0)),
                 w=float(getattr(target, "w", 0.0)),
                 h=float(getattr(target, "h", 0.0)),
                 source=source,
                 automation_id=str(getattr(target, "automation_id", "") or ""),
-                control_type=str(getattr(target, "control_type", "") or ""),
+                control_type=control_type,
                 score=float(getattr(target, "score", 0.0) or 0.0),
+                password=bool(is_secure_control(target)),
             )
         )
 
     def _from_ocr(self, target: ocr.OcrTarget, score: float = 90.0) -> ControlRef:
+        text = str(getattr(target, "text", "") or "")
         return self._register(
             ControlRef(
                 id="",
-                text=str(getattr(target, "text", "") or ""),
+                text=text,
                 x=float(target.x),
                 y=float(target.y),
                 w=float(target.w),
@@ -613,11 +750,13 @@ class PiToolHost:
                 source="ocr",
                 control_type="Text",
                 score=float(score),
+                password=bool(is_secure_control({"text": text, "control_type": "Text"})),
             )
         )
 
     def _as_details(self, ref: ControlRef) -> dict[str, Any]:
         cx, cy = ref.center
+        protected = bool(getattr(ref, "password", False) or is_secure_control(ref))
         return {
             "id": ref.id,
             "source": ref.source,
@@ -627,6 +766,8 @@ class PiToolHost:
             "rect": [round(ref.x, 1), round(ref.y, 1), round(ref.w, 1), round(ref.h, 1)],
             "center": [round(cx, 1), round(cy, 1)],
             "score": round(ref.score, 1),
+            "password": protected,
+            "secure": protected,
         }
 
     def _as_line(self, ref: ControlRef) -> str:
@@ -635,6 +776,8 @@ class PiToolHost:
         extra = f' auto_id={ref.automation_id!r}' if ref.automation_id else ""
         if ref.source == "uia":
             extra += f" score={ref.score:.0f}"
+        if getattr(ref, "password", False) or is_secure_control(ref):
+            extra += " [password/secure field — protected; typing refused]"
         return (
             f"[{ref.id}] {ref.source} {kind} {_short(ref.text, 70)!r} "
             f"center=({cx:.0f},{cy:.0f}) rect=({ref.x:.0f},{ref.y:.0f},{ref.w:.0f},{ref.h:.0f}){extra}"
@@ -702,6 +845,7 @@ class PiToolHost:
                     source="ocr",
                     control_type=ref.control_type or "Text",
                     score=95.0,
+                    password=bool(ref.password or is_secure_control(ref)),
                 )
         else:
             query = ref.automation_id or ref.text
@@ -722,6 +866,7 @@ class PiToolHost:
                         automation_id=ref.automation_id or str(cur.automation_id or ""),
                         control_type=ref.control_type or str(cur.control_type or ""),
                         score=float(cur.score or ref.score),
+                        password=bool(ref.password or is_secure_control(ref) or is_secure_control(cur)),
                     )
         raise ToolError(
             f"Control {ref.id or 'target'} ({_short(ref.text, 40)!r}) moved or is no longer visible. "
@@ -1212,12 +1357,17 @@ class PiToolHost:
             pass
 
     @staticmethod
-    def _attach_frame_image(result: dict[str, Any], frame: Any) -> bool:
-        """Attach at most one JPEG frame image to a tool result."""
+    def _attach_frame_image(
+        result: dict[str, Any], frame: Any, secure_rows: Any = None
+    ) -> bool:
+        """Attach at most one JPEG frame image (redacting secure fields) to a result."""
         if frame is None or result.get("images"):
             return False
         try:
-            data = base64.b64encode(bytes(frame.jpeg)).decode("ascii")
+            raw = bytes(frame.jpeg)
+            if secure_rows:
+                raw = PiToolHost._redact_frame_jpeg(frame, secure_rows)
+            data = base64.b64encode(raw).decode("ascii")
         except Exception:
             return False
         result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
@@ -1302,7 +1452,10 @@ class PiToolHost:
             if not isinstance(include_image, bool):
                 include_image = True
             if self.live and not self.dry_run and include_image:
-                self._attach_frame_image(result, post_frame)
+                secure_rows: list[dict[str, Any]] = []
+                if isinstance(after, dict) and after.get("ocr_lines"):
+                    secure_rows = self._secure_rows_from_lines(after.get("ocr_lines"))
+                self._attach_frame_image(result, post_frame, secure_rows or None)
         except Exception:
             pass
         return result
@@ -1314,6 +1467,7 @@ class PiToolHost:
         if not isinstance(include_image, bool):
             include_image = True
         res = await self.engine._read_ocr(frame)
+        secure_rows = await self._secure_rows_for_frame(frame, ocr_res=res, include_uia=True)
         win = foreground_window_info()
         ptr = self.engine._pointer_frame(frame)
         lines: list[str] = []
@@ -1338,22 +1492,30 @@ class PiToolHost:
         body = "Visible OCR lines (screenshot pixels):\n" + ("\n".join(lines) if lines else "  (none)")
         if total > len(lines):
             body += f"\n  … {total - len(lines)} more lines; use desktop_find_control for a specific target."
+        body += "\nPassword/secure fields are protected: AirDrive refuses to type or press keys into them."
+        details: dict[str, Any] = {
+            "width": int(frame.width),
+            "height": int(frame.height),
+            "active_app": win.get("app"),
+            "window_title": win.get("title"),
+            "cursor": list(ptr) if ptr else None,
+            "ocr_lines": total,
+            "image": bool(include_image),
+            **self._freshness(frame),
+        }
+        if secure_rows:
+            details["secure_fields"] = len(secure_rows)
         result: dict[str, Any] = {
             "text": head + body,
-            "details": {
-                "width": int(frame.width),
-                "height": int(frame.height),
-                "active_app": win.get("app"),
-                "window_title": win.get("title"),
-                "cursor": list(ptr) if ptr else None,
-                "ocr_lines": total,
-                "image": bool(include_image),
-                **self._freshness(frame),
-            },
+            "details": details,
             "isError": False,
         }
         if include_image:
-            data = base64.b64encode(bytes(frame.jpeg)).decode("ascii")
+            raw = bytes(frame.jpeg)
+            if secure_rows:
+                raw = self._redact_frame_jpeg(frame, secure_rows)
+                details["secure_redacted"] = True
+            data = base64.b64encode(raw).decode("ascii")
             result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
         return result
 
@@ -1474,6 +1636,9 @@ class PiToolHost:
             refs.append(self._from_ocr(target, score))
 
         head = f"Frame {frame.width}x{frame.height}; query={query!r}; {len(refs)} candidate(s) (prefer UIA ids over OCR duplicates)."
+        secure_count = sum(
+            1 for ref in refs if getattr(ref, "password", False) or is_secure_control(ref)
+        )
         if refs:
             text = head + "\n" + "\n".join(self._as_line(ref) for ref in refs)
             text += "\nPass a control_id to desktop_click/desktop_point/desktop_scroll/desktop_drag, or use x/y from the screenshot."
@@ -1483,10 +1648,24 @@ class PiToolHost:
                 f"No matching controls for {query!r}. Active app: {win.get('app') or 'unknown'}, "
                 f"window: {win.get('title') or 'unknown'}. Call desktop_observe and use x/y from the screenshot."
             )
+        if secure_count:
+            text += (
+                f"\n{secure_count} password/secure candidate(s) are protected: "
+                "AirDrive refuses to type or press keys into them."
+            )
+        else:
+            text += "\nPassword/secure fields are protected: AirDrive refuses to type or press keys into them."
+        details_out: dict[str, Any] = {
+            "query": query,
+            "role": role,
+            "frame": [int(frame.width), int(frame.height)],
+            "candidates": [self._as_details(ref) for ref in refs],
+        }
+        if secure_count:
+            details_out["secure_candidates"] = secure_count
         return {
             "text": text,
-            "details": {"query": query, "role": role, "frame": [int(frame.width), int(frame.height)],
-                        "candidates": [self._as_details(ref) for ref in refs]},
+            "details": details_out,
             "isError": False,
         }
 
@@ -1747,16 +1926,182 @@ class PiToolHost:
             return False
         return bool(result)
 
+    @staticmethod
+    def _point_in_rect(px: float, py: float, x: float, y: float, w: float, h: float, pad: float = 0.0) -> bool:
+        return x - pad <= px <= x + w + pad and y - pad <= py <= y + h + pad
+
+    @classmethod
+    def _point_over_secure_row(cls, px: float, py: float, row: Any) -> bool:
+        """Whether a coordinate targets a secure row or the field beside its label."""
+        try:
+            x = float(row.get("x"))
+            y = float(row.get("y"))
+            w = float(row.get("w"))
+            h = float(row.get("h"))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        if cls._point_in_rect(px, py, x, y, w, h, 10.0):
+            return True
+        # A credential label directly above or to the left of the field.
+        if y + h <= py <= y + h + 90.0 and x - 120.0 <= px <= x + w + 120.0:
+            return True
+        if x + w <= px <= x + w + 240.0 and y - 20.0 <= py <= y + h + 20.0:
+            return True
+        return False
+
+    @staticmethod
+    def _secure_rows_from_lines(lines: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for line in lines or ():
+            try:
+                text = " ".join(str(getattr(line, "text", "") or "").split())
+                if not text:
+                    continue
+                x, y, w, h = line.rect
+            except Exception:
+                continue
+            if is_secure_control({"text": text, "control_type": "Text"}):
+                out.append(
+                    {
+                        "name": text,
+                        "text": text,
+                        "x": float(x),
+                        "y": float(y),
+                        "w": float(w),
+                        "h": float(h),
+                        "source": "ocr",
+                    }
+                )
+        return out
+
+    async def _secure_rows_for_frame(
+        self,
+        frame: Any,
+        *,
+        ocr_res: Any = None,
+        include_uia: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Visible password/secure target rows in frame coordinates (read-only)."""
+        rows: list[dict[str, Any]] = []
+        if ocr_res is None:
+            try:
+                ocr_res = await self.engine._read_ocr(frame)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ocr_res = None
+        if ocr_res is not None and not getattr(ocr_res, "empty", True):
+            rows.extend(self._secure_rows_from_lines(getattr(ocr_res, "lines", ())))
+        if include_uia:
+            disp = self._display_tuple(frame)
+            try:
+                fw, fh = int(frame.width), int(frame.height)
+            except Exception:
+                fw = fh = 0
+            seen: set[tuple[Any, ...]] = set()
+            for query in _SECURE_QUERY_TOKENS:
+                try:
+                    cands = await self._uia_candidates(
+                        query, display=disp, frame_w=fw, frame_h=fh
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    cands = []
+                for target in cands or ():
+                    if not is_secure_control(target):
+                        continue
+                    try:
+                        x = float(getattr(target, "x"))
+                        y = float(getattr(target, "y"))
+                        w = float(getattr(target, "w"))
+                        h = float(getattr(target, "h"))
+                    except Exception:
+                        continue
+                    text = str(getattr(target, "text", "") or "")
+                    key = (round(x, 1), round(y, 1), round(w, 1), round(h, 1), text)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    rows.append(
+                        {
+                            "name": text,
+                            "text": text,
+                            "automation_id": str(getattr(target, "automation_id", "") or ""),
+                            "control_type": str(getattr(target, "control_type", "") or ""),
+                            "x": x,
+                            "y": y,
+                            "w": w,
+                            "h": h,
+                            "password": bool(getattr(target, "password", False)),
+                            "source": "uia",
+                        }
+                    )
+        return rows
+
+    async def _coords_secure(self, px: float, py: float, frame: Any) -> bool:
+        for ref in self._refs.values():
+            if is_secure_control(ref) and self._point_in_rect(
+                px, py, ref.x, ref.y, ref.w, ref.h, 10.0
+            ):
+                return True
+        try:
+            ocr_res = await self.engine._read_ocr(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            ocr_res = None
+        ocr_rows = self._secure_rows_from_lines(
+            getattr(ocr_res, "lines", ()) if ocr_res is not None else ()
+        )
+        if any(self._point_over_secure_row(px, py, row) for row in ocr_rows):
+            return True
+        rows = await self._secure_rows_for_frame(frame, ocr_res=ocr_res, include_uia=True)
+        return any(self._point_over_secure_row(px, py, row) for row in rows)
+
+    async def _ref_is_secure(self, ref: ControlRef, frame: Any) -> bool:
+        if getattr(ref, "password", False) or is_secure_control(ref):
+            return True
+        if ref.source == "coords":
+            cx, cy = ref.center
+            return await self._coords_secure(cx, cy, frame)
+        return False
+
+    @staticmethod
+    def _redact_frame_jpeg(frame: Any, rows: Any) -> bytes:
+        try:
+            import io as _io
+
+            from PIL import Image
+
+            data = bytes(getattr(frame, "jpeg", b"") or b"")
+            if not data:
+                return data
+            img = Image.open(_io.BytesIO(data)).convert("RGB")
+            redacted = redact_secure_controls(img, rows)
+            buf = _io.BytesIO()
+            redacted.save(buf, format="JPEG", quality=88)
+            return buf.getvalue()
+        except Exception:
+            return bytes(getattr(frame, "jpeg", b"") or b"")
+
     async def _focus_before_input(self, args: dict[str, Any], frame, *, noun: str) -> ControlRef | None:
         """Resolve an optional field target and verify keyboard focus before input.
 
         Live mode requires the accessibility resolver's verified focus; if the
         resolver cannot prove focus, input is refused fail-closed. Dry-run
-        still grounds the target but never touches real focus.
+        still grounds the target but never touches real focus. Password/secure
+        targets are always refused before any focus or typing.
         """
         if not self._has_target_args(args):
             return None
         ref = await self._resolve_ref(args, frame)
+        if await self._ref_is_secure(ref, frame):
+            raise ToolError(
+                f"Refused: {_short(ref.text, 40)!r} is a password/secure field; "
+                "password fields are protected and AirDrive never types or presses keys into them. "
+                f"Nothing was {noun}."
+            )
         if not self.live:
             return ref
         ok = await self._focus_target_ok(ref, frame)
@@ -2635,6 +2980,533 @@ class PiToolHost:
         self.last_summary = f"Ran local controller ({status})"
         return result
 
+    # ---------------- isolated browser (CDP) ----------------
+    @staticmethod
+    def _browser_alive(session: Any) -> bool:
+        if session is None:
+            return False
+        running = getattr(session, "running", False)
+        if callable(running):
+            try:
+                running = running()
+            except Exception:
+                return False
+        return bool(running)
+
+    def _close_browser_sync(self) -> None:
+        session = getattr(self, "_browser", None)
+        self._browser = None
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def close_browser_sync(self) -> None:
+        """Public synchronous cleanup hook (engine/app shutdown)."""
+        self._close_browser_sync()
+
+    async def close_browser(self) -> None:
+        """Close any browser session opened by this task host (idempotent)."""
+        session = getattr(self, "_browser", None)
+        self._browser = None
+        if session is not None:
+            try:
+                await asyncio.to_thread(session.close)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    @staticmethod
+    def _browser_number(value: Any, name: str) -> float:
+        if isinstance(value, bool) or value is None:
+            raise ToolError(f"{name} must be a number.")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ToolError(f"{name} must be a number.") from None
+        if not math.isfinite(number):
+            raise ToolError(f"{name} must be finite.")
+        return number
+
+    def _browser_plan(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Validate browser action arguments and build its safety-gate Command."""
+        from .core import browser as browser_core
+
+        plan: dict[str, Any] = {"action": action}
+        if action == "open":
+            raw = args.get("url")
+            url = None
+            if raw is not None and raw != "":
+                url = browser_core.validate_url(raw)
+            plan["url"] = url
+            target = url or "about:blank"
+            plan["gate"] = Command("open", {"text": target}, f"open {quote(target)}", 0)
+            plan["summary"] = "Would open an isolated browser" + (f" at {url}" if url else "")
+        elif action == "navigate":
+            raw = args.get("url")
+            url = browser_core.validate_url(raw if raw is not None else "")
+            plan["url"] = url
+            plan["gate"] = Command("open", {"text": url}, f"open {quote(url)}", 0)
+            plan["summary"] = f"Would navigate to {url}"
+        elif action == "click":
+            ref = args.get("ref")
+            if isinstance(ref, str) and ref.strip():
+                key = ref.strip().lower()
+                plan["ref"] = key
+                plan["x"] = None
+                plan["y"] = None
+                plan["gate"] = Command(
+                    "click", {"x": 0, "y": 0, "button": "left", "count": 1}, "click 0 0", 0
+                )
+                plan["summary"] = f"Would click [{key}] in the isolated browser"
+            else:
+                if args.get("x") is None or args.get("y") is None:
+                    raise ToolError("click needs a ref or both x and y.")
+                x = self._browser_number(args.get("x"), "x")
+                y = self._browser_number(args.get("y"), "y")
+                if x < 0 or y < 0:
+                    raise ToolError("x and y must be non-negative viewport pixels.")
+                if x > 100000 or y > 100000:
+                    raise ToolError("x and y are too large.")
+                cmd = parse_line(f"click {int(round(x))} {int(round(y))}", width=None, height=None)
+                if not isinstance(cmd, Command):
+                    raise ToolError(str(getattr(cmd, "reason", None) or "Invalid click coordinates."))
+                plan["ref"] = None
+                plan["x"] = x
+                plan["y"] = y
+                plan["gate"] = cmd
+                plan["summary"] = f"Would click at ({x:.0f},{y:.0f}) in the isolated browser"
+        elif action == "type_text":
+            ref = args.get("ref")
+            if not isinstance(ref, str) or not ref.strip():
+                raise ToolError("type_text needs a ref from observe.")
+            text = args.get("text")
+            if not isinstance(text, str) or not text:
+                raise ToolError("text is required.")
+            if len(text) > 2000:
+                raise ToolError("Text is too long (2000 characters max). Split it into smaller calls.")
+            for ch in text:
+                if (ord(ch) < 32 and ch not in "\n\r\t") or ord(ch) == 127:
+                    raise ToolError("text must not contain control characters.")
+            cmd = parse_line(f"type {quote(text)}", width=None, height=None)
+            if not isinstance(cmd, Command):
+                raise ToolError(str(getattr(cmd, "reason", None) or "Could not validate typed text."))
+            key = ref.strip().lower()
+            plan.update(
+                ref=key,
+                text=text,
+                gate=cmd,
+                summary=f"Would type {len(text)} character{'s' if len(text) != 1 else ''} into [{key}]",
+            )
+        elif action == "key":
+            spec = browser_core.parse_key_spec(args.get("keys"))
+            cmd = parse_line(spec["gate"], width=None, height=None)
+            if not isinstance(cmd, Command):
+                raise ToolError(str(getattr(cmd, "reason", None) or "Invalid key chord."))
+            plan.update(
+                spec=spec,
+                keys=args.get("keys"),
+                gate=cmd,
+                summary=f"Would press {spec['display']} in the isolated browser",
+            )
+        elif action == "scroll":
+            dy = args.get("dy")
+            pages = args.get("pages")
+            if dy is None and pages is None:
+                raise ToolError("scroll needs dy (pixels) or pages.")
+            if dy is not None and pages is not None:
+                raise ToolError("Provide either dy or pages, not both.")
+            if dy is not None:
+                val = self._browser_number(dy, "dy")
+                if abs(val) > 10000:
+                    raise ToolError("dy is too large (max 10000 pixels per call).")
+                total = val
+                plan.update(dy=val, pages=None, summary=f"Would scroll {val:+.0f} px vertically")
+            else:
+                val = self._browser_number(pages, "pages")
+                if abs(val) > 10:
+                    raise ToolError("pages is too large (max 10 pages per call).")
+                total = val * 680.0
+                plan.update(dy=None, pages=val, summary=f"Would scroll {val:+g} page(s) vertically")
+            cmd = parse_line(f"scroll 640 400 0 {int(round(total))}", width=None, height=None)
+            if not isinstance(cmd, Command):
+                raise ToolError(str(getattr(cmd, "reason", None) or "Invalid scroll delta."))
+            plan["gate"] = cmd
+        elif action == "close":
+            plan["gate"] = parse_line("press escape", width=None, height=None)
+            plan["summary"] = "Would close the isolated browser and clear its temporary profile"
+        elif action == "observe":
+            plan["summary"] = "Would observe the isolated browser"
+        elif action == "screenshot":
+            plan["summary"] = "Would capture an isolated browser screenshot"
+        elif action == "status":
+            plan["summary"] = "Would report isolated browser status (no browser is running)"
+        return plan
+
+    def _browser_simulated(self, action: str, summary: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        details: dict[str, Any] = {
+            "ok": True,
+            "action": action,
+            "dry_run": True,
+            "simulated": True,
+        }
+        if extra:
+            details.update(extra)
+        return {
+            "text": self._dry_text(summary + "."),
+            "details": details,
+            "isError": False,
+        }
+
+    def _browser_result(self, action: str, snap: Any, include_image: bool) -> dict[str, Any]:
+        from .core import browser as browser_core
+
+        snap = dict(snap) if isinstance(snap, dict) else {}
+        jpeg = snap.pop("jpeg", None)
+        summary = str(snap.get("summary") or "").strip()
+        text = browser_core.format_snapshot(snap)
+        if summary:
+            text = f"{summary}.\n{text}"
+        details: dict[str, Any] = {"ok": True, "action": action}
+        details.update(browser_core.snapshot_details(snap))
+        if summary:
+            details["summary"] = summary
+        result: dict[str, Any] = {"text": text, "details": details, "isError": False}
+        if include_image and isinstance(jpeg, (bytes, bytearray)) and jpeg:
+            try:
+                result["images"] = [
+                    {"data": base64.b64encode(bytes(jpeg)).decode("ascii"), "mimeType": "image/jpeg"}
+                ]
+            except Exception:
+                pass
+        return result
+
+    async def desktop_browser(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .core import browser as browser_core
+
+        action = str(args.get("action") or "").strip().lower()
+        if action not in _BROWSER_ACTIONS:
+            raise ToolError(
+                "action must be one of: open, navigate, observe, click, type_text, key, scroll, "
+                "screenshot, close, status."
+            )
+        if self.guide:
+            raise ToolError(
+                "Guide mode only observes, answers and annotates; desktop_browser never opens or "
+                "controls a browser."
+            )
+        include_image = args.get("include_image", True)
+        if not isinstance(include_image, bool):
+            include_image = True
+        try:
+            plan = self._browser_plan(action, args)
+        except browser_core.BrowserError as exc:
+            raise ToolError(str(exc)) from None
+
+        if action in _BROWSER_READ_ONLY:
+            if self.dry_run:
+                extra = {"running": False} if action == "status" else {}
+                return self._browser_simulated(action, str(plan.get("summary") or action), extra)
+            if not self.live:
+                raise ToolError("desktop_browser only runs in live Drive mode (not Guide or dry-run).")
+            self._check_alive()
+            session = self._browser
+            if action == "status":
+                if session is None:
+                    stat: dict[str, Any] = {"running": False}
+                else:
+                    try:
+                        stat = await asyncio.to_thread(session.status)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        raise ToolError("Could not read browser status.") from None
+                if not isinstance(stat, dict):
+                    stat = {"running": False}
+                running = bool(stat.get("running"))
+                if running:
+                    text = (
+                        f'Browser running ({stat.get("browser") or "browser"}): '
+                        f'"{_short(stat.get("title") or "", 120)}" — {stat.get("url") or ""} '
+                        f'({int(stat.get("elements") or 0)} element(s) in the last snapshot).'
+                    )
+                else:
+                    text = "No browser is open."
+                details: dict[str, Any] = {"ok": True, "action": "status", "running": running}
+                for key in ("browser", "url", "title", "elements", "popups_closed"):
+                    if key in stat:
+                        details[key] = stat[key]
+                return {"text": text, "details": details, "isError": False}
+            if session is None or not self._browser_alive(session):
+                raise ToolError("No browser is open. Call desktop_browser with action 'open' first.")
+            try:
+                if action == "observe":
+                    snap = await asyncio.to_thread(session.observe, include_image=include_image)
+                else:
+                    snap = await asyncio.to_thread(session.screenshot, include_image=include_image)
+            except asyncio.CancelledError:
+                raise
+            except browser_core.BrowserError as exc:
+                raise ToolError(str(exc)) from None
+            except Exception:
+                raise ToolError("Browser operation failed.") from None
+            self._check_alive()
+            return self._browser_result(action, snap, include_image)
+
+        # Mutating actions: dry-run simulates; live Drive passes safety, pause and limit checks.
+        if self.dry_run:
+            gate_cmd = plan.get("gate")
+            if gate_cmd is not None and self.gate is not None:
+                await self._gate(gate_cmd, None)
+            extra: dict[str, Any] = {}
+            if action in ("open", "navigate"):
+                extra["url"] = plan.get("url") or ""
+            return self._browser_simulated(action, str(plan.get("summary") or action), extra)
+        if not self.live:
+            raise ToolError("desktop_browser only runs in live Drive mode (not Guide or dry-run).")
+
+        session = self._browser
+        target_ref: ControlRef | None = None
+        if action in ("click", "type_text") and plan.get("ref") and session is not None:
+            peek = None
+            peek_fn = getattr(session, "peek_ref", None)
+            if callable(peek_fn):
+                try:
+                    peek = peek_fn(plan["ref"])
+                except Exception:
+                    peek = None
+            if isinstance(peek, dict):
+                target_ref = ControlRef(
+                    id=str(peek.get("ref") or plan["ref"]),
+                    text=str(peek.get("text") or ""),
+                    x=0.0,
+                    y=0.0,
+                    w=0.0,
+                    h=0.0,
+                    source="browser",
+                    control_type=str(peek.get("type") or ""),
+                )
+        frame = await self._fresh_frame() if self.gate is not None else None
+        await self._gate(plan["gate"], frame, target_ref)
+        await self._wait_if_paused()
+        self._check_alive()
+        if action not in ("open", "close") and not self._browser_alive(session):
+            raise ToolError("No browser is open. Call desktop_browser with action 'open' first.")
+        self.mutated = True
+
+        if action == "close":
+            session = self._browser
+            self._browser = None
+            if session is None:
+                return {
+                    "text": "No browser was open; nothing to close.",
+                    "details": {"ok": True, "action": "close", "running": False, "closed": False},
+                    "isError": False,
+                }
+            try:
+                await asyncio.to_thread(session.close)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise ToolError("Could not close the browser cleanly.") from None
+            self.last_summary = "Closed the isolated browser"
+            return {
+                "text": "Closed the isolated browser and cleared its temporary profile.",
+                "details": {"ok": True, "action": "close", "running": False, "closed": True},
+                "isError": False,
+            }
+
+        try:
+            if action == "open":
+                if session is None:
+                    session = _new_browser_session()
+                    self._browser = session
+                snap = await asyncio.to_thread(
+                    session.open, plan.get("url"), include_image=include_image
+                )
+            elif action == "navigate":
+                snap = await asyncio.to_thread(
+                    session.navigate, plan.get("url"), include_image=include_image
+                )
+            elif action == "click":
+                snap = await asyncio.to_thread(
+                    session.click,
+                    ref=plan.get("ref"),
+                    x=plan.get("x"),
+                    y=plan.get("y"),
+                    include_image=include_image,
+                )
+            elif action == "type_text":
+                snap = await asyncio.to_thread(
+                    session.type_text,
+                    plan.get("ref"),
+                    plan.get("text"),
+                    include_image=include_image,
+                )
+            elif action == "key":
+                snap = await asyncio.to_thread(
+                    session.key, plan.get("keys"), include_image=include_image
+                )
+            elif action == "scroll":
+                snap = await asyncio.to_thread(
+                    session.scroll,
+                    dy=plan.get("dy"),
+                    pages=plan.get("pages"),
+                    include_image=include_image,
+                )
+            else:
+                raise ToolError(f"Unknown browser action: {action}")
+        except ToolError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except browser_core.BrowserError as exc:
+            if self._browser is session and not self._browser_alive(session):
+                self._browser = None
+            raise ToolError(str(exc)) from None
+        except Exception:
+            raise ToolError("Browser operation failed.") from None
+        self._check_alive()
+        if isinstance(snap, dict) and snap.get("summary"):
+            self.last_summary = str(snap.get("summary"))
+        return self._browser_result(action, snap, include_image)
+
+    def _is_mutating_tool(self, tool: str, args: Any) -> bool:
+        name = str(tool or "").strip()
+        if name in _SPECULATIVE_ALLOWED:
+            return False
+        if name == "desktop_browser":
+            action = str(args.get("action") or "").strip().lower() if isinstance(args, dict) else ""
+            return action not in _BROWSER_READ_ONLY
+        return True
+
+    def _takeover_monitor(self):
+        for owner in (getattr(self, "engine", None), getattr(self, "executor", None)):
+            if owner is None:
+                continue
+            for attr in ("_active_monitor", "monitor"):
+                try:
+                    obj = getattr(owner, attr, None)
+                except Exception:
+                    obj = None
+                if obj is not None:
+                    return obj
+        return None
+
+    def _takeover_state(self) -> dict[str, Any]:
+        """Read-only snapshot of physical user input / interrupt state."""
+        monitor = self._takeover_monitor()
+        events = 0
+        last: Any = None
+        if monitor is not None:
+            try:
+                value = getattr(monitor, "user_events", None)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    events = int(value)
+            except Exception:
+                pass
+            try:
+                last = getattr(monitor, "last_user_input", None)
+            except Exception:
+                last = None
+        else:
+            fn = getattr(getattr(self, "executor", None), "user_event_count", None)
+            if callable(fn):
+                try:
+                    value = fn()
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        events = int(value)
+                except Exception:
+                    pass
+        brain = getattr(self.engine, "_active_brain", None)
+        brain_takeovers = 0
+        interrupted = False
+        if brain is not None:
+            try:
+                value = getattr(brain, "takeovers", 0)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    brain_takeovers = int(value)
+            except Exception:
+                pass
+            try:
+                flag = getattr(brain, "interrupted", None)
+                interrupted = bool(flag.is_set()) if hasattr(flag, "is_set") else bool(flag)
+            except Exception:
+                interrupted = False
+        return {
+            "events": events,
+            "last": last,
+            "brain": brain_takeovers,
+            "interrupted": interrupted,
+        }
+
+    def _takeover_reason(self, mark: dict[str, Any]) -> str | None:
+        now = self._takeover_state()
+        if now["interrupted"] and not mark.get("interrupted"):
+            return "user took over (interrupt set)"
+        if now["brain"] > mark.get("brain", 0):
+            return "user took over (physical input detected since the sequence started)"
+        if now["events"] > mark.get("events", 0):
+            return "user took over (physical input detected since the sequence started)"
+        last_now, last_mark = now["last"], mark.get("last")
+        if last_now is not None and last_now != last_mark:
+            if last_mark is None:
+                return "user took over (physical input detected since the sequence started)"
+            try:
+                if float(last_now) > float(last_mark):
+                    return "user took over (physical input detected since the sequence started)"
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _foreground_state(self) -> dict[str, Any]:
+        info = self._foreground_info_safe()
+        try:
+            pid = info.get("pid")
+        except Exception:
+            pid = None
+        if pid is None:
+            try:
+                pid = _foreground_pid_safe()
+            except Exception:
+                pid = 0
+        own = bool(info.get("own") or info.get("is_own") or info.get("own_window"))
+        if not own:
+            try:
+                own = int(pid or 0) == os.getpid()
+            except (TypeError, ValueError):
+                own = False
+        sig = (
+            str(info.get("app") or "").strip().casefold(),
+            " ".join(str(info.get("title") or "").split()).casefold(),
+        )
+        return {
+            "info": info,
+            "own": own,
+            "kind": _foreground_dialog_kind(info),
+            "sig": sig,
+        }
+
+    def _foreground_halt_reason(
+        self, state: dict[str, Any], expected: dict[str, Any] | None
+    ) -> str | None:
+        if state.get("own"):
+            return "unexpected dialog: AirDrive's own window has focus"
+        kind = state.get("kind")
+        if not kind:
+            return None
+        category, label = kind
+        if category == "security":
+            return (
+                f"unexpected dialog: permission/UAC/security dialog ({label}); "
+                "never approve security dialogs"
+            )
+        if expected is None or state.get("sig") != expected.get("sig"):
+            return f"unexpected dialog: Open/Save dialog ({label}) appeared"
+        return None
+
     async def desktop_sequence(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_steps = args.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps:
@@ -2667,7 +3539,9 @@ class PiToolHost:
             plan.append((tool, step_args))
 
         if self.speculative:
-            blocked = [tool for tool, _ in plan if tool not in _SPECULATIVE_ALLOWED]
+            blocked = [
+                tool for tool, step_args in plan if not self._speculative_allows(tool, step_args)
+            ]
             if blocked:
                 raise ToolError(
                     f"Speculative run cannot run desktop_sequence: step {blocked[0]!r} has side effects; "
@@ -2680,6 +3554,11 @@ class PiToolHost:
         ok = True
         stopped = False
         denied = False
+        halted_reason: str | None = None
+        halted_at = 0
+        halted_tool = ""
+        takeover_mark = self._takeover_state()
+        fg_expected: dict[str, Any] | None = self._foreground_state()
         confirm_plan = [
             {"tool": tool, "args": copy.deepcopy(step_args)} for tool, step_args in plan
         ]
@@ -2696,7 +3575,7 @@ class PiToolHost:
             decided: dict[str, bool | None] = {"ok": None}
 
             async def _sequence_confirm(step_cmd, verdict) -> bool:
-                nonlocal denied
+                nonlocal denied, takeover_mark, fg_expected
                 cached = decided["ok"]
                 if cached is not None:
                     return cached
@@ -2713,6 +3592,13 @@ class PiToolHost:
                 decided["ok"] = granted
                 if not granted:
                     denied = True
+                # The user's physical click on the approval dialog is not a
+                # takeover: re-baseline after the confirmation closes.
+                try:
+                    takeover_mark = self._takeover_state()
+                    fg_expected = self._foreground_state()
+                except Exception:
+                    pass
                 return granted
 
             try:
@@ -2739,9 +3625,29 @@ class PiToolHost:
                         "isError": True,
                     }
                 else:
+                    if self._is_mutating_tool(tool, resolved_args):
+                        reason = self._takeover_reason(takeover_mark)
+                        if reason is None:
+                            try:
+                                fg_state = self._foreground_state()
+                            except Exception:
+                                fg_state = {"own": False, "kind": None, "sig": None}
+                            reason = self._foreground_halt_reason(fg_state, fg_expected)
+                        if reason:
+                            halted_reason = reason
+                            halted_at = i
+                            halted_tool = tool
+                            ok = False
+                            stopped = True
+                            break
                     res = await self.call(tool, resolved_args, f"seq-{i}")
                 retained[i] = {key: val for key, val in res.items() if key != "images"}
                 step_ok = not bool(res.get("isError"))
+                if step_ok and tool == "desktop_open":
+                    try:
+                        fg_expected = self._foreground_state()
+                    except Exception:
+                        pass
                 text = str(res.get("text") or "")
                 step_details = res.get("details")
                 verification = (
@@ -2805,7 +3711,14 @@ class PiToolHost:
                 except Exception:
                     pass
 
-        if ok:
+        if halted_reason:
+            if halted_tool:
+                lines.append(f"{halted_at}. {halted_tool}: HALTED — halted: {halted_reason}")
+            head = (
+                f"Sequence halted at step {halted_at} of {len(plan)}: "
+                f"halted: {halted_reason}; remaining steps aborted."
+            )
+        elif ok:
             head = f"Sequence completed: {len(records)}/{len(plan)} step(s) succeeded."
         elif stopped and denied:
             last = records[-1]["index"] if records else 0
@@ -2823,17 +3736,28 @@ class PiToolHost:
         else:
             failed = sum(1 for r in records if not r["ok"])
             head = f"Sequence finished with {failed} failed step(s) out of {len(plan)}."
+        details_seq: dict[str, Any] = {
+            "ok": ok,
+            "stopped": stopped,
+            "stop_on_error": stop_on_error,
+            "steps": records,
+        }
+        if halted_reason:
+            details_seq["halted"] = True
+            details_seq["halt_reason"] = halted_reason
+            details_seq["halted_at_step"] = halted_at
+            if halted_tool:
+                details_seq["halted_tool"] = halted_tool
         result: dict[str, Any] = {
             "text": head + "\n" + "\n".join(lines),
-            "details": {
-                "ok": ok,
-                "stopped": stopped,
-                "stop_on_error": stop_on_error,
-                "steps": records,
-            },
+            "details": details_seq,
             "isError": not ok,
         }
-        if self.live and records:
+        password_refused = any(
+            "password/secure field" in str(rec.get("text") or "").lower()
+            for rec in records
+        )
+        if self.live and records and not halted_reason and not password_refused:
             include_image = args.get("include_image", True)
             if not isinstance(include_image, bool):
                 include_image = True
@@ -2845,5 +3769,120 @@ class PiToolHost:
                 except Exception:
                     fresh = None
                 if fresh is not None:
-                    self._attach_frame_image(result, fresh)
+                    secure_rows: list[dict[str, Any]] = []
+                    try:
+                        secure_rows = await self._secure_rows_for_frame(
+                            fresh, include_uia=True
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        secure_rows = []
+                    self._attach_frame_image(result, fresh, secure_rows or None)
         return result
+
+    # ---------------- skills / memory ----------------
+    @staticmethod
+    def _format_memory_snapshot(snapshot: Any) -> str:
+        lines: list[str] = []
+        pinned = list(getattr(snapshot, "pinned", []) or [])
+        entries = list(getattr(snapshot, "entries", []) or [])
+        if pinned:
+            lines.append("Pinned anchors:")
+            for i, item in enumerate(pinned):
+                lines.append(f"  [{i}] {item}")
+        if entries:
+            lines.append("Memory entries:")
+            for i, item in enumerate(entries):
+                lines.append(f"  [{i}] {item}")
+        if not lines:
+            lines.append("Memory is empty.")
+        lines.append(f"Revision: {int(getattr(snapshot, 'revision', 0) or 0)}")
+        return "\n".join(lines)
+
+    async def desktop_skill(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import skills as skills_mod
+
+        name = str(args.get("name") or "").strip()
+        try:
+            if not name:
+                listing = skills_mod.list_skills()
+                lines = [f"- {item['name']}: {item['description']}" for item in listing]
+                text = (
+                    "Available skills (load one with desktop_skill(name=...)):\n" + "\n".join(lines)
+                    if lines
+                    else "No skills are installed."
+                )
+                return {
+                    "text": text,
+                    "details": {"ok": True, "skills": [item["name"] for item in listing]},
+                    "isError": False,
+                }
+            body = skills_mod.load_skill(name)
+        except Exception as exc:
+            raise ToolError(f"Could not load skill: {exc}") from None
+        if body is None:
+            raise ToolError(f"Unknown skill {name!r}. Call desktop_skill with no name to list installed skills.")
+        return {
+            "text": f"Skill {name}:\n\n{body}",
+            "details": {"ok": True, "name": name, "chars": len(body)},
+            "isError": False,
+        }
+
+    async def desktop_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import user_memory as memory_mod
+
+        action = str(args.get("action") or "list").strip().lower()
+        if action not in ("list", "add", "forget"):
+            raise ToolError("action must be list, add or forget.")
+        if self.guide and action != "list":
+            raise ToolError("Guide mode can only list memory; it never changes it.")
+        if action == "list":
+            try:
+                snapshot = memory_mod.load_memory()
+            except memory_mod.UserMemoryError as exc:
+                raise ToolError(str(exc)) from None
+            return {
+                "text": self._format_memory_snapshot(snapshot),
+                "details": {"ok": True, **snapshot.as_dict()},
+                "isError": False,
+            }
+        pinned = bool(args.get("pinned"))
+        if self.dry_run or not self.live:
+            summary = (
+                "Would add a pinned anchor" if action == "add" and pinned
+                else "Would add a memory entry" if action == "add"
+                else "Would forget a memory entry"
+            )
+            return {
+                "text": self._dry_text(summary + "."),
+                "details": {"ok": True, "dry_run": True, "action": action, "pinned": pinned},
+                "isError": False,
+            }
+        try:
+            if action == "add":
+                text_value = str(args.get("text") or "").strip()
+                if not text_value:
+                    raise ToolError("text is required for action 'add'.")
+                if len(text_value) > 500:
+                    raise ToolError("memory text is too long (max 500 characters per entry).")
+                snapshot = memory_mod.add_memory(text_value, pinned=pinned)
+                summary = "Added pinned anchor" if pinned else "Added memory entry"
+            else:
+                if "target" not in args or args.get("target") is None:
+                    raise ToolError("target (index or text) is required for action 'forget'.")
+                target = args.get("target")
+                if isinstance(target, bool) or not isinstance(target, (int, str)):
+                    raise ToolError("target must be an entry index or text.")
+                if isinstance(target, str) and len(target) > 500:
+                    raise ToolError("target text is too long.")
+                snapshot = memory_mod.forget_memory(target, pinned=pinned)
+                summary = "Forgot memory entry"
+        except memory_mod.UserMemoryError as exc:
+            raise ToolError(str(exc)) from None
+        self.mutated = True
+        return {
+            "text": f"{summary}. {self._format_memory_snapshot(snapshot)}",
+            "details": {"ok": True, **snapshot.as_dict()},
+            "isError": False,
+        }

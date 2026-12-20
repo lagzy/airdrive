@@ -1471,11 +1471,38 @@ class _ConfirmBody(QScrollArea):
 
 
 class ConfirmCard(QFrame):
+    """Production confirmation card with Cancel / Allow.
+
+    Allow stays unarmed for a short guard window after the prompt appears so
+    a stray click or key press from the triggering action cannot approve it.
+    Cancel stays available immediately.
+    """
+
     cancel_clicked = Signal()
     allow_clicked = Signal()
+    ARM_DELAY_MS = 400
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        arm_delay_ms: int | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        delay = self.ARM_DELAY_MS if arm_delay_ms is None else arm_delay_ms
+        try:
+            self._arm_delay_ms = max(0, int(delay))
+        except (TypeError, ValueError):
+            self._arm_delay_ms = int(self.ARM_DELAY_MS)
+        self._armed = False
+        self._arm_deadline = 0.0
+        self.high_risk = False
+        self._base_allow_name = "Allow action"
+        self._base_allow_tip = "Approve and run this action"
+        self._arm_timer = QTimer(self)
+        self._arm_timer.setInterval(25)
+        self._arm_timer.timeout.connect(self._check_armed)
         self.setObjectName("confirmCard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
@@ -1519,13 +1546,15 @@ class ConfirmCard(QFrame):
         self.allow_btn = _make_button("Allow", "accent", height=32, font_px=11.5,
                                       parent=self, min_width=78)
         self.cancel_btn.clicked.connect(lambda: self.cancel_clicked.emit())
-        self.allow_btn.clicked.connect(lambda: self.allow_clicked.emit())
+        self.allow_btn.clicked.connect(self._on_allow_clicked)
+        self.allow_btn.installEventFilter(self)
         btns.addStretch(1)
         btns.addWidget(self.cancel_btn)
         btns.addWidget(self.allow_btn)
         layout.addLayout(btns)
         self.sequence_count = 0
         self._apply_confirmation_labels(0)
+        self._apply_armed_state(False)
 
     def _apply_confirmation_labels(self, count: int) -> None:
         if count >= 2:
@@ -1536,32 +1565,155 @@ class ConfirmCard(QFrame):
             self.cmd_body.setToolTip(
                 f"Scroll to review all {count} steps before allowing"
             )
-            self.allow_btn.setAccessibleName(f"Allow all {count} steps")
-            self.allow_btn.setToolTip(f"Approve and run all {count} steps")
+            base_name = f"Allow all {count} steps"
+            base_tip = f"Approve and run all {count} steps"
         else:
             title = "Allow this action?"
             self.setAccessibleName("Confirm action")
             self.setToolTip("Review and approve this action")
             self.cmd_body.setAccessibleName("Command to confirm")
             self.cmd_body.setToolTip("Review the command before allowing it")
-            self.allow_btn.setAccessibleName("Allow action")
-            self.allow_btn.setToolTip("Approve and run this action")
+            base_name = "Allow action"
+            base_tip = "Approve and run this action"
+        self._base_allow_name = base_name
+        self._base_allow_tip = base_tip
         self.title.setText(title)
         self.title.setAccessibleName(title)
         self.title.setToolTip(title)
         self.cancel_btn.setAccessibleName("Cancel")
         self.cancel_btn.setToolTip("Decline this request without running it")
         self.reason.setToolTip("Why AirDrive is asking for approval")
+        self._apply_armed_state(self._armed)
 
-    def set_content(self, cmd_text: str, reason: str) -> None:
+    # -- arming guard -----------------------------------------------------
+    def set_arm_delay(self, delay_ms: int | None) -> None:
+        try:
+            self._arm_delay_ms = max(
+                0, int(self.ARM_DELAY_MS if delay_ms is None else delay_ms)
+            )
+        except (TypeError, ValueError):
+            self._arm_delay_ms = int(self.ARM_DELAY_MS)
+
+    def arm_delay_ms(self) -> int:
+        return int(self._arm_delay_ms)
+
+    def begin_arming(self, delay_ms: int | None = None) -> None:
+        """(Re)start the guard window for a newly shown confirmation."""
+        try:
+            delay = self._arm_delay_ms if delay_ms is None else max(0, int(delay_ms))
+        except (TypeError, ValueError):
+            delay = int(self._arm_delay_ms)
+        self._arm_timer.stop()
+        self._arm_deadline = time.monotonic() + (delay / 1000.0)
+        if delay <= 0:
+            self._apply_armed_state(True)
+        else:
+            self._apply_armed_state(False)
+            self._arm_timer.start()
+
+    def disarm(self) -> None:
+        self._arm_timer.stop()
+        self._arm_deadline = 0.0
+        self._apply_armed_state(False)
+
+    def _apply_armed_state(self, armed: bool) -> None:
+        self._armed = bool(armed)
+        if not hasattr(self, "allow_btn"):
+            return
+        self.allow_btn.setEnabled(self._armed)
+        if self._armed:
+            self._arm_timer.stop()
+            self.allow_btn.setAccessibleName(self._base_allow_name)
+            tip = self._base_allow_tip
+            if self.high_risk:
+                tip = f"{tip} (high-risk action)"
+            self.allow_btn.setToolTip(tip)
+        else:
+            self.allow_btn.setAccessibleName(f"{self._base_allow_name} (arming)")
+            self.allow_btn.setToolTip(
+                f"{self._base_allow_tip} — Allow unlocks in a moment"
+            )
+
+    def _check_armed(self) -> None:
+        if self._armed:
+            self._arm_timer.stop()
+            return
+        if time.monotonic() >= self._arm_deadline:
+            self._apply_armed_state(True)
+
+    def is_armed(self) -> bool:
+        if not self._armed:
+            self._check_armed()
+        return bool(self._armed)
+
+    def arm_remaining_ms(self) -> int:
+        if self._armed:
+            return 0
+        remaining = self._arm_deadline - time.monotonic()
+        return max(0, int(math.ceil(remaining * 1000.0)))
+
+    def _on_allow_clicked(self) -> None:
+        if not self.is_armed():
+            return
+        self.allow_clicked.emit()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.allow_btn:
+            etype = event.type()
+            if etype in (
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.MouseButtonRelease,
+                QEvent.Type.MouseButtonDblClick,
+            ):
+                if not self.is_armed():
+                    return True
+            elif etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+                if not self.is_armed():
+                    return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.cancel_clicked.emit()
+            event.accept()
+            return
+        mods = event.modifiers()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            shortcut = (
+                key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and bool(mods & Qt.KeyboardModifier.ControlModifier)
+                and bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            )
+            if shortcut:
+                # Let AskPanel handle its explicit Ctrl+Shift+Enter shortcut
+                # (which itself checks the arming guard).
+                super().keyPressEvent(event)
+                return
+            # Focused child buttons own their activation keys; a bubbling
+            # Return from Cancel must never approve the action.
+            if self.cancel_btn.hasFocus() or self.allow_btn.hasFocus():
+                event.accept()
+                return
+            if self.is_armed():
+                self.allow_clicked.emit()
+            event.accept()
+            return
+        # Other keys (Y shortcut, Escape handling in AskPanel, stray typing)
+        # bubble to the panel, whose confirm key router enforces arming.
+        super().keyPressEvent(event)
+
+    def set_content(self, cmd_text: str, reason: str, *, high_risk: bool = False) -> None:
         text = str(cmd_text) if cmd_text else "(no command)"
         count = _sequence_step_count(text)
         self.sequence_count = count
+        self.high_risk = bool(high_risk)
         self._apply_confirmation_labels(count)
         self.cmd_body.set_text(text)
         self.reason.setText(str(reason or ""))
         self.reason.setVisible(bool(str(reason or "").strip()))
         self.updateGeometry()
+        self.begin_arming()
 
     def set_remaining(self, seconds: int) -> None:
         self.countdown.setText(f"Auto-decline in {max(0, int(seconds))}s")
@@ -2909,8 +3061,38 @@ class AskPanel(QWidget):
         except Exception:
             pass
 
+    def _handle_confirm_key(self, event) -> bool:
+        """Route keys while a confirmation is open; never let them leak."""
+        if not self._confirm_active:
+            return False
+        key = event.key()
+        mods = event.modifiers()
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_N):
+            self._reply_confirm(False)
+            event.accept()
+            return True
+        if not self.confirm_card.is_armed():
+            # During arming every other key (Return/Space/typing/Y/shortcuts)
+            # is swallowed and can neither approve nor submit anything.
+            event.accept()
+            return True
+        if key == Qt.Key.Key_Y or (
+            key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and bool(mods & Qt.KeyboardModifier.ControlModifier)
+            and bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        ):
+            self._reply_confirm(True)
+        # Focused Cancel/Allow buttons already handled their own activation
+        # keys before bubbling here; swallow the rest so stray typing never
+        # reaches the ask entry or submits.
+        event.accept()
+        return True
+
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is self.entry:
+            if self._confirm_active and event.type() == QEvent.Type.KeyPress:
+                self._handle_confirm_key(event)
+                return True
             if event.type() == QEvent.Type.FocusIn:
                 self.ask_box.set_focused(True)
             elif event.type() == QEvent.Type.FocusOut:
@@ -3126,6 +3308,7 @@ class AskPanel(QWidget):
         was_visible = self.confirm_card.isVisible()
         self._confirm_timer.stop()
         self._confirm_active = False
+        self.confirm_card.disarm()
         self.confirm_card.setVisible(False)
         if was_visible:
             self._relayout()
@@ -3153,10 +3336,14 @@ class AskPanel(QWidget):
     def _reply_confirm(self, allow: bool) -> None:
         if not self._confirm_active:
             return
+        if allow and not self.confirm_card.is_armed():
+            return
         self._confirm_timer.stop()
         self._confirm_active = False
+        self.confirm_card.disarm()
         self.confirm_card.setVisible(False)
         self._relayout()
+        self.confirm_card.clearFocus()
         self.confirm_card.cancel_btn.clearFocus()
         self.confirm_card.cmd_body.clearFocus()
         self.hide_panel()
@@ -3326,6 +3513,7 @@ class AskPanel(QWidget):
             # Hiding the panel while a confirmation is pending declines it.
             self._confirm_active = False
             self._confirm_timer.stop()
+            self.confirm_card.disarm()
             self.confirm_card.setVisible(False)
             try:
                 self.confirm_card.cancel_btn.clearFocus()
@@ -3440,21 +3628,10 @@ class AskPanel(QWidget):
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
-        mods = event.modifiers()
         if self._confirm_active:
-            if key in (Qt.Key.Key_Escape, Qt.Key.Key_N):
-                self._reply_confirm(False)
-                event.accept()
-                return
-            if key == Qt.Key.Key_Y or (
-                key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-                and bool(mods & Qt.KeyboardModifier.ControlModifier)
-                and bool(mods & Qt.KeyboardModifier.ShiftModifier)
-            ):
-                self._reply_confirm(True)
-                event.accept()
-                return
-        elif key == Qt.Key.Key_Escape:
+            self._handle_confirm_key(event)
+            return
+        if key == Qt.Key.Key_Escape:
             if self._state in ("thinking", "processing", "working"):
                 self.stop_clicked.emit()
             else:
@@ -3465,6 +3642,8 @@ class AskPanel(QWidget):
 
     # -- internal slots ---------------------------------------------------
     def _submit(self) -> None:
+        if self._confirm_active:
+            return
         text = self.entry.text().strip()
         if not text:
             return
