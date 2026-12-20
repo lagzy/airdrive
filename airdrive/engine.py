@@ -32,6 +32,7 @@ from airdrive.core import draw, instant
 from airdrive.core.act.backend import make_input_backend
 from airdrive.core.act.executor import ExecResult, Executor
 from airdrive.core.act.interrupt import UserInputMonitor
+from airdrive.core.audio import session_context as stt_session_context
 from airdrive.core.brain import Brain, BrainConfig
 from airdrive.core.capture.backends import make_backend
 from airdrive.core.capture.capturer import Capturer
@@ -51,12 +52,15 @@ from airdrive.core.tasks import TaskStore
 from airdrive.core.telemetry import Telemetry
 
 from . import fastpath, ocr, open_targets, services, uia, workflows
+from .checkpoints import CheckpointStore, RESUMABLE_STATUSES, UndoEntry, UndoJournal
+from .history import TaskHistory
 from .llm import (
     DEFAULT_EFFORT,
     DEFAULT_PLANNER_MODEL,
     normalize_effort,
     normalize_planner_model,
 )
+from .model_routing import RouteDecision, route_for_task
 from .pi_harness import PiHarness, PiService, pi_available
 from .pi_tools import PiToolHost
 from .voice import VoiceController
@@ -321,13 +325,14 @@ class AirDriveExecutor(Executor):
     }
 
     def __init__(self, backend, clock, killswitch, live, *, bridge, step_start, step_end,
-                 speed_factor=1.0, display_rect=None):
+                 speed_factor=1.0, display_rect=None, on_overlay=None):
         super().__init__(backend, clock, killswitch, live=live)
         self.bridge = bridge
         self._step_start = step_start
         self._step_end = step_end
         self.speed_factor = speed_factor
         self._display_rect = tuple(display_rect) if display_rect else (0.0, 0.0, 0.0, 0.0)
+        self._on_overlay = on_overlay
         self.visual_only = True
 
     def _cursor_frame_pos(self, fw: int, fh: int) -> tuple[float, float] | None:
@@ -410,6 +415,12 @@ class AirDriveExecutor(Executor):
                 text = cmd.args.get("text") or ""
                 if text:
                     self.bridge.answer_text.emit(text)
+            hook = self._on_overlay
+            if callable(hook) and verb not in ("clear", "erase"):
+                try:
+                    hook(verb, dict(cmd.args), {"live": bool(self.live)})
+                except Exception:
+                    pass
             return ExecResult(cmd, posted_t=self.clock.now())
 
         if verb in ("point_at", "el_point"):
@@ -599,6 +610,7 @@ class AirDriveEngine:
         planner_model: str = DEFAULT_PLANNER_MODEL,
         reasoning_effort: str = DEFAULT_EFFORT,
         confirm_mode: str = "yolo",
+        adaptive_routing: bool | None = None,
     ):
         self.bridge = bridge
         self.config_path = config_path
@@ -616,6 +628,32 @@ class AirDriveEngine:
         self.planner_model = normalize_planner_model(planner_model)
         self.reasoning_effort = normalize_effort(self.planner_model, reasoning_effort)
         self.confirm_mode = confirm_mode if confirm_mode in ("yolo", "risky") else "yolo"
+        # None = defer to config.toml at bootstrap; an explicit bool (e.g.
+        # the app's persisted Settings choice) is authoritative.
+        self.adaptive_routing = True if adaptive_routing is None else bool(adaptive_routing)
+        self._adaptive_routing_override = adaptive_routing is not None
+        self._paused = False
+        self._pause_lock = threading.RLock()
+        self._checkpoint_lock = threading.RLock()
+        self._history_lock = threading.RLock()
+        self._store_lock = threading.RLock()
+        self._current_checkpoint_id: str | None = None
+        self._current_checkpoint: dict | None = None
+        self._adopt_checkpoint: dict | None = None
+        self._checkpoint_prior_steps: list[dict] = []
+        self._task_text: str | None = None
+        self._resume_prev_mode: str | None = None
+        self._history_recorded = False
+        self._task_final_status = ""
+        self._task_final_summary = ""
+        self._task_corrections = 0
+        self._current_route: RouteDecision | None = None
+        self._checkpoint_store_obj: CheckpointStore | None = None
+        self._checkpoint_store_key: str | None = None
+        self._history_store_obj: TaskHistory | None = None
+        self._history_store_key: str | None = None
+        self._undo_journal_obj: UndoJournal | None = None
+        self._undo_journal_key: str | None = None
         self._last_scroll: tuple[float, int, int] | None = None
         self._ocr: ocr.WinOcr | ocr.LinuxOcr | None = None
         self._ocr_cache: OrderedDict[tuple[int, int, int], ocr.OcrResult] = OrderedDict()
@@ -752,7 +790,22 @@ class AirDriveEngine:
             self._call(self._submit_text, text)
 
     def stop_task(self) -> None:
-        self._call_async(self._stop_task_async)
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call_async(self._stop_task_async)
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                asyncio.run(self._stop_task_async())
+            except Exception:
+                pass
+        else:
+            try:
+                asyncio.create_task(self._stop_task_async())
+            except Exception:
+                pass
 
     def answer_confirm(self, ok: bool) -> None:
         self._call(self._answer_confirm, bool(ok))
@@ -857,6 +910,135 @@ class AirDriveEngine:
         if mode in ("yolo", "risky"):
             self.confirm_mode = mode
 
+    # ---------------- engines / routing / history / pause / undo ----------------
+    def set_adaptive_routing(self, enabled: bool) -> None:
+        """Enable/disable fast routing for simple Pi tasks (user setting kept)."""
+        self.adaptive_routing = bool(enabled)
+        self._adaptive_routing_override = True
+        cfg = getattr(self, "cfg", None)
+        if cfg is not None:
+            try:
+                setattr(cfg, "adaptive_routing", bool(enabled))
+            except Exception:
+                pass
+
+    def get_history(self) -> list[dict]:
+        """Persistent task history, newest first (thread-safe)."""
+        try:
+            return self._history_store().list()
+        except Exception:
+            return []
+
+    def rerun_task(self, history_id: str) -> bool:
+        """Submit the original task text of a history entry when idle."""
+        try:
+            entry = self._history_store().get(history_id)
+        except Exception:
+            entry = None
+        if not entry:
+            return False
+        task = str(entry.get("task") or "").strip()
+        if not task:
+            return False
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call(self._rerun_on_loop, task)
+        else:
+            try:
+                self._rerun_on_loop(task)
+            except RuntimeError:
+                pass
+        return True
+
+    def _rerun_on_loop(self, task: str) -> None:
+        if self._shutdown_requested:
+            return
+        if self._task_active:
+            self._queue_pending_input(task)
+        else:
+            self._submit_text(task)
+
+    def pause_task(self) -> None:
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call(self._set_paused, True)
+        else:
+            self._set_paused(True)
+
+    def resume_task(self) -> None:
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call(self._set_paused, False)
+        else:
+            self._set_paused(False)
+
+    def toggle_pause(self) -> None:
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call(self._toggle_pause)
+        else:
+            self._toggle_pause()
+
+    def resume_checkpoint(self) -> bool:
+        """Resume a paused task or the latest resumable checkpoint."""
+        if self._shutdown_requested:
+            return False
+        if self._task_active:
+            if self._paused:
+                self.resume_task()
+                return True
+            return False
+        try:
+            cp = self._checkpoint_store().latest(include_resumable=True)
+        except Exception:
+            cp = None
+        if not cp or str(cp.get("status") or "") not in RESUMABLE_STATUSES:
+            return False
+        if not str(cp.get("task") or "").strip():
+            return False
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call_async(self._resume_checkpoint_async)
+        else:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    asyncio.run(self._resume_checkpoint_async())
+                except Exception:
+                    return False
+            else:
+                try:
+                    asyncio.create_task(self._resume_checkpoint_async())
+                except Exception:
+                    return False
+        return True
+
+    def get_latest_checkpoint(self) -> dict | None:
+        try:
+            return self._checkpoint_store().latest(include_resumable=False)
+        except Exception:
+            return None
+
+    def undo_last(self) -> None:
+        """Safely reverse the last action when an exact inverse is known."""
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            self._call_async(self._undo_last_async)
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                asyncio.run(self._undo_last_async())
+            except Exception:
+                pass
+        else:
+            try:
+                asyncio.create_task(self._undo_last_async())
+            except Exception:
+                pass
+
     def _bind_provider_auth(self, provider) -> None:
         """Use the local service token when a legacy provider targets the proxy.
 
@@ -904,6 +1086,11 @@ class AirDriveEngine:
 
     def shutdown(self) -> None:
         self._shutdown_requested = True
+        with self._pause_lock:
+            was_paused = self._paused
+            self._paused = False
+        if was_paused:
+            self._emit_signal("paused_changed", False)
         if self.loop is not None and not self.loop.is_closed():
             try:
                 self.loop.call_soon_threadsafe(self._request_shutdown)
@@ -915,6 +1102,770 @@ class AirDriveEngine:
     # ---------------- asyncio side ----------------
     def _set_state(self, state: str, detail: str = "") -> None:
         self.bridge.state_changed.emit(state, detail)
+
+    def _emit_signal(self, name: str, *args) -> None:
+        sig = getattr(self.bridge, name, None)
+        if sig is None:
+            return
+        try:
+            sig.emit(*args)
+        except Exception:
+            pass
+
+    # ---------------- persistent stores ----------------
+    def _data_dir_path(self) -> Path | None:
+        cfg = getattr(self, "cfg", None)
+        raw = getattr(cfg, "data_dir", None) if cfg is not None else None
+        try:
+            text = str(raw or "").strip()
+        except Exception:
+            text = ""
+        return Path(text) if text else None
+
+    def _checkpoint_store(self) -> CheckpointStore:
+        with self._store_lock:
+            directory = self._data_dir_path()
+            key = str(directory) if directory is not None else ""
+            if self._checkpoint_store_obj is None or self._checkpoint_store_key != key:
+                path = (directory / "checkpoints.json") if directory is not None else None
+                self._checkpoint_store_obj = CheckpointStore(path)
+                self._checkpoint_store_key = key
+            return self._checkpoint_store_obj
+
+    def _history_store(self) -> TaskHistory:
+        with self._store_lock:
+            directory = self._data_dir_path()
+            key = str(directory) if directory is not None else ""
+            if self._history_store_obj is None or self._history_store_key != key:
+                path = (directory / "history.json") if directory is not None else None
+                self._history_store_obj = TaskHistory(path)
+                self._history_store_key = key
+            return self._history_store_obj
+
+    def _undo_journal(self) -> UndoJournal:
+        with self._store_lock:
+            directory = self._data_dir_path()
+            key = str(directory) if directory is not None else ""
+            if self._undo_journal_obj is None or self._undo_journal_key != key:
+                path = (directory / "undo_journal.json") if directory is not None else None
+                self._undo_journal_obj = UndoJournal(path)
+                self._undo_journal_key = key
+            return self._undo_journal_obj
+
+    # ---------------- pause / resume ----------------
+    def _set_paused(self, paused: bool) -> None:
+        value = bool(paused)
+        with self._pause_lock:
+            if self._paused == value:
+                return
+            self._paused = value
+        if value:
+            if self._task_active or self._current_checkpoint_id:
+                self._checkpoint_touch(status="paused", last_action="Paused")
+            self._log("Task paused")
+        else:
+            if self._task_active or self._current_checkpoint_id:
+                self._checkpoint_touch(status="in_progress", last_action="Resumed")
+            self._log("Task resumed")
+        self._emit_signal("paused_changed", value)
+
+    def _toggle_pause(self) -> None:
+        self._set_paused(not self._paused)
+
+    def _clear_pause(self) -> None:
+        self._set_paused(False)
+
+    async def _wait_if_paused(self, killswitch=None) -> None:
+        """Block while paused; wake immediately on resume, stop or shutdown."""
+        while self._paused and not self._shutdown_requested:
+            ks = killswitch if killswitch is not None else getattr(self, "_active_killswitch", None)
+            if ks is not None and getattr(ks, "stopped", False):
+                return
+            await asyncio.sleep(0.05)
+
+    # ---------------- checkpoints ----------------
+    @staticmethod
+    def _checkpoint_safe_label(text: Any) -> str:
+        """Never persist typed text in checkpoint step labels/last_action."""
+        label = " ".join(str(text or "").split())
+        if not label:
+            return ""
+        if re.match(r"(?i)^type\b", label):
+            return "Type text"
+        return label[:160]
+
+    def _begin_checkpoint(self, task_text: str, adopt: dict | None = None) -> None:
+        try:
+            with self._checkpoint_lock:
+                adopt = adopt if isinstance(adopt, dict) else None
+                cp_task = adopt.get("task") if adopt and adopt.get("task") else task_text
+                prior_steps = []
+                if adopt and isinstance(adopt.get("steps"), list):
+                    prior_steps = [
+                        {
+                            "label": self._checkpoint_safe_label(step.get("label")),
+                            "done": bool(step.get("done")),
+                        }
+                        for step in adopt.get("steps")[-100:]
+                        if isinstance(step, dict) and step.get("label")
+                    ]
+                payload: dict[str, Any] = {
+                    "task": str(cp_task or ""),
+                    "mode": self.mode,
+                    "status": "in_progress",
+                    "steps": prior_steps,
+                    "last_action": "",
+                    "route": None,
+                }
+                if adopt and adopt.get("id"):
+                    payload["id"] = str(adopt["id"])
+                saved = self._checkpoint_store().save(payload)
+                self._current_checkpoint_id = saved["id"]
+                self._current_checkpoint = saved
+        except Exception as exc:
+            _debug(f"checkpoint start failed: {exc}")
+
+    def _checkpoint_touch(
+        self,
+        *,
+        status: str | None = None,
+        last_action: str | None = None,
+        route: dict | None = None,
+        steps: list | None = None,
+        task: str | None = None,
+    ) -> None:
+        try:
+            with self._checkpoint_lock:
+                cid = self._current_checkpoint_id
+                if not cid:
+                    return
+                cp = dict(self._current_checkpoint or {})
+                if status is None:
+                    status = "paused" if self._paused else "in_progress"
+                prior = []
+                for old_step in (getattr(self, "_checkpoint_prior_steps", None) or []):
+                    if not isinstance(old_step, dict):
+                        continue
+                    old_item = dict(old_step)
+                    if "label" in old_item:
+                        old_item["label"] = self._checkpoint_safe_label(old_item.get("label"))
+                    if "done" in old_item:
+                        old_item["done"] = bool(old_item.get("done"))
+                    prior.append(old_item)
+                if steps is None:
+                    steps_summary: list[dict] = []
+                    for step in list(getattr(self, "_steps", None) or [])[-40:]:
+                        if not isinstance(step, dict):
+                            continue
+                        item = {
+                            "label": self._checkpoint_safe_label(step.get("label")),
+                            "done": bool(step.get("done")),
+                        }
+                        if "icon" in step:
+                            item["ok"] = step.get("icon") == "✓"
+                        steps_summary.append(item)
+                    steps = prior + steps_summary
+                elif prior:
+                    steps = prior + [
+                        {
+                            "label": self._checkpoint_safe_label(s.get("label")),
+                            "done": bool(s.get("done")),
+                        }
+                        for s in steps
+                        if isinstance(s, dict)
+                    ]
+                last_action_value = cp.get("last_action") if last_action is None else last_action
+                if last_action_value is not None:
+                    last_action_value = self._checkpoint_safe_label(last_action_value)
+                payload: dict[str, Any] = {
+                    "id": cid,
+                    "task": cp.get("task") or (str(task).strip() if task else ""),
+                    "mode": cp.get("mode") or self.mode,
+                    "status": status,
+                    "steps": steps[-100:],
+                    "last_action": last_action_value,
+                    "route": cp.get("route") if route is None else route,
+                }
+                if task is not None:
+                    payload["task"] = " ".join(str(task).split())[:4000]
+                if cp.get("created_at") is not None:
+                    payload["created_at"] = cp["created_at"]
+                saved = self._checkpoint_store().save(payload)
+                self._current_checkpoint = saved
+                self._current_checkpoint_id = saved["id"]
+        except Exception as exc:
+            _debug(f"checkpoint update failed: {exc}")
+
+    def _update_checkpoint_route(self, route: RouteDecision) -> None:
+        data = {
+            "model": route.model,
+            "effort": route.effort,
+            "tier": route.tier,
+            "reason": route.reason,
+        }
+        try:
+            with self._checkpoint_lock:
+                if self._current_checkpoint:
+                    self._current_checkpoint = {**self._current_checkpoint, "route": data}
+            self._checkpoint_touch(route=data)
+        except Exception:
+            pass
+
+    def _checkpoint_finish(self, status: str) -> None:
+        try:
+            with self._checkpoint_lock:
+                if not self._current_checkpoint_id:
+                    return
+                self._checkpoint_touch(status=status)
+                self._current_checkpoint_id = None
+                self._current_checkpoint = None
+        except Exception as exc:
+            _debug(f"checkpoint finish failed: {exc}")
+
+    @staticmethod
+    def _checkpoint_status_for(status: str) -> str:
+        s = str(status or "").strip().lower()
+        if s == "done":
+            return "done"
+        if s in ("paused",):
+            return "paused"
+        if s in ("error", "failed"):
+            return "error"
+        if s in ("stopped", "cancelled", "canceled", "max_turns", "asked", "unverified"):
+            return "stopped"
+        if s in ("in_progress", "in-progress"):
+            return "in_progress"
+        return "done" if s else "error"
+
+    @staticmethod
+    def _continuation_prompt(task: str, steps: Any) -> str:
+        task_text = " ".join(str(task or "").split()).strip()
+        completed: list[str] = []
+        for step in list(steps or []):
+            if isinstance(step, dict):
+                label = " ".join(str(step.get("label") or "").split())
+                if step.get("done") and label:
+                    completed.append(label[:80])
+            elif isinstance(step, str):
+                label = " ".join(step.split())
+                if label:
+                    completed.append(label[:80])
+        unique: list[str] = []
+        seen: set[str] = set()
+        for label in completed:
+            low = label.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            unique.append(label)
+            if len(unique) >= 8:
+                break
+        lines = [task_text]
+        if unique:
+            note = "; ".join(f"{i}) {label}" for i, label in enumerate(unique, 1))
+            lines.append(f"Already completed steps (do not repeat unless needed): {note}")
+        else:
+            lines.append("No steps were completed yet; continue this task from the beginning.")
+        return "\n".join(lines)
+
+    async def _resume_checkpoint_async(self) -> bool:
+        if self._shutdown_requested:
+            return False
+        if self._task_active:
+            if self._paused:
+                self._set_paused(False)
+                return True
+            return False
+        try:
+            cp = self._checkpoint_store().latest(include_resumable=True)
+        except Exception:
+            cp = None
+        if not cp:
+            return False
+        status = str(cp.get("status") or "").strip().lower()
+        if status not in RESUMABLE_STATUSES:
+            return False
+        task = " ".join(str(cp.get("task") or "").split()).strip()
+        if not task:
+            return False
+        cp_mode = str(cp.get("mode") or "").strip().lower()
+        current_mode = str(getattr(self, "mode", "drive") or "drive").strip().lower()
+        self._resume_prev_mode = current_mode or "drive"
+        if current_mode == "dry-run" or cp_mode == "dry-run":
+            self.mode = "dry-run"
+        elif current_mode == "guide" or cp_mode == "guide":
+            self.mode = "guide"
+        elif cp_mode == "drive":
+            self.mode = "drive"
+        prompt = self._continuation_prompt(task, cp.get("steps"))
+        self._adopt_checkpoint = {
+            "id": cp.get("id"),
+            "task": task,
+            "created_at": cp.get("created_at"),
+            "steps": list(cp.get("steps") or []),
+        }
+        if not getattr(self, "_boot_done", True):
+            self._boot_pending_text = prompt
+            return True
+        self._submit_text(prompt)
+        if self._adopt_checkpoint is not None and self._task_active:
+            self._adopt_checkpoint = None
+        return True
+
+    def _finish_task(self, task_text: str, status: str, summary: str, started: float) -> None:
+        with self._history_lock:
+            if self._history_recorded:
+                return
+            self._history_recorded = True
+        status_s = str(status or "done").strip().lower() or "done"
+        summary_s = " ".join(str(summary or "").split())[:240]
+        task_s = str(getattr(self, "_task_text", None) or task_text or "").strip()
+        # Compact session context for cloud STT (MiMo) only: what the user
+        # actually asked and the task result so far. Never a fixed vocabulary.
+        try:
+            if task_s:
+                stt_session_context.remember_user_text(task_s)
+            if summary_s:
+                stt_session_context.remember_task_summary(summary_s)
+            stt_session_context.set_active_task("")
+        except Exception:
+            pass
+        try:
+            started_f = float(started or 0.0)
+        except (TypeError, ValueError):
+            started_f = 0.0
+        elapsed = max(0.0, time.monotonic() - started_f) if started_f > 0 else 0.0
+        try:
+            if task_s:
+                store = self._history_store()
+                store.add(
+                    task_s,
+                    self.mode,
+                    status_s,
+                    summary_s,
+                    started_at=(time.time() - elapsed) if started_f > 0 else time.time(),
+                    duration=elapsed,
+                )
+                self._emit_signal("history_changed", store.list())
+        except Exception as exc:
+            _debug(f"history record failed: {exc}")
+        self._checkpoint_finish(self._checkpoint_status_for(status_s))
+        # Checkpoint-resume may temporarily switch mode; restore the user's
+        # selected mode after the resumed leg finishes.
+        prev_mode = getattr(self, "_resume_prev_mode", None)
+        if prev_mode is not None:
+            self.mode = prev_mode
+            self._resume_prev_mode = None
+        self._task_text = None
+        self._checkpoint_prior_steps = []
+
+    # ---------------- safe undo ----------------
+    def _journal_record(self, tool: str, label: str, reversible: bool, payload: dict | None) -> None:
+        try:
+            self._undo_journal().record(
+                str(tool or ""),
+                str(label or ""),
+                reversible=bool(reversible),
+                payload=dict(payload or {}),
+            )
+        except Exception as exc:
+            _debug(f"undo journal record failed: {exc}")
+
+    @staticmethod
+    def _int_in_range(value: Any, default: int = 1, low: int = 1, high: int = 50) -> int:
+        try:
+            if isinstance(value, str):
+                text = value.strip().lower()
+                if not text:
+                    return default
+                number = int(float(text))
+            else:
+                number = int(float(value))
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, number))
+
+    def _record_overlay_action(self, verb: str, args: Any, details: Any = None) -> None:
+        try:
+            payload = dict(details) if isinstance(details, dict) else {}
+            self._record_action(str(verb or ""), dict(args) if isinstance(args, dict) else {}, payload)
+        except Exception:
+            pass
+
+    def _record_action(self, tool: str, args: Any, details: Any = None, verification: Any = None) -> None:
+        """Contract hook (PiToolHost + local actions): journal + checkpoint update."""
+        try:
+            name = str(tool or "").strip()
+            if not name:
+                return
+            key = name.lower()
+            a = dict(args) if isinstance(args, dict) else {}
+            d = dict(details) if isinstance(details, dict) else {}
+            read_only = {
+                "desktop_observe",
+                "desktop_find_control",
+                "desktop_wait",
+                "desktop_hover",
+                "desktop_screenshot",
+                "desktop_verify",
+                "wait",
+                "say",
+                "done",
+                "inspect",
+                "note",
+                "task",
+                "move",
+                "point_at",
+                "el_point",
+                "battery",
+                "numbers",
+                "show_numbers",
+                "hide_numbers",
+            }
+            if key in read_only:
+                return
+            live = bool(d.get("live")) if "live" in d else str(getattr(self, "mode", "drive")) == "drive"
+            if key in ("desktop_system", "system", "system_action"):
+                sub = str(a.get("action") or a.get("name") or "").strip().lower()
+                if sub:
+                    key = sub
+                    if "target" not in a and "text" in a:
+                        a["target"] = a.get("text")
+            if key in ("desktop_volume_up", "desktop_volume_down"):
+                key = key[len("desktop_") :]
+
+            # --- overlay annotations: clear through the existing overlay path ---
+            draw_verbs = set(draw.ALL_DRAW_VERBS)
+            overlay_keys = draw_verbs | {"desktop_draw", "desktop_point", "desktop_answer", "overlay"}
+            if key in overlay_keys:
+                kind = str(a.get("kind") or "").strip().lower()
+                if key in ("clear", "erase") or (key == "desktop_draw" and kind in ("clear", "erase")):
+                    return
+                label = "Annotation"
+                self._journal_record(key, label, True, {"action": "overlay_clear"})
+                self._checkpoint_touch(last_action=label)
+                return
+
+            # --- system volume: reverse the exact step count ---
+            if key in ("volume_up", "volume_down", "desktop_volume", "volume"):
+                if key in ("volume_up", "volume_down"):
+                    direction = "up" if key == "volume_up" else "down"
+                    raw_target = a.get("target", d.get("target", ""))
+                else:
+                    action = str(a.get("action") or a.get("direction") or d.get("action") or "").strip().lower()
+                    if action in ("up", "increase", "louder", "volume_up"):
+                        direction = "up"
+                    elif action in ("down", "decrease", "quieter", "volume_down"):
+                        direction = "down"
+                    else:
+                        return
+                    raw_target = a.get(
+                        "steps",
+                        a.get("count", a.get("amount", a.get("target", d.get("steps", "")))),
+                    )
+                steps = self._int_in_range(raw_target, 1)
+                target_text = "" if raw_target in (None, "") else str(raw_target).strip()
+                label = f"Volume {direction}" + (f" by {steps} steps" if steps > 1 else "")
+                self._checkpoint_touch(last_action=label)
+                if not live:
+                    return
+                self._journal_record(
+                    key,
+                    label,
+                    True,
+                    {
+                        "action": "volume",
+                        "direction": direction,
+                        "steps": steps,
+                        "target": target_text,
+                    },
+                )
+                return
+
+            # --- window switch: reverse next/previous ---
+            if key in ("switch_window", "desktop_switch_window", "desktop_switch", "switch"):
+                target = str(a.get("target") or a.get("direction") or d.get("target") or "").strip().lower()
+                effective = "previous" if target in ("previous", "prev", "back", "last") else "next"
+                label = "Switch window"
+                self._checkpoint_touch(last_action=label)
+                if not live:
+                    return
+                self._journal_record(
+                    key,
+                    label,
+                    True,
+                    {"action": "switch_window", "target": effective},
+                )
+                return
+
+            # --- scroll: reverse dx/dy at the same screen point ---
+            if key in ("scroll", "desktop_scroll"):
+                dx = dy = None
+                if "dx" in d or "dy" in d:
+                    dx = int(round(float(d.get("dx") or 0)))
+                    dy = int(round(float(d.get("dy") or 0)))
+                elif "dx" in a or "dy" in a:
+                    dx = int(round(float(a.get("dx") or 0)))
+                    dy = int(round(float(a.get("dy") or 0)))
+                else:
+                    direction = str(a.get("direction") or "").strip().lower()
+                    if direction in ("up", "down", "left", "right"):
+                        try:
+                            amount = float(a.get("amount", 3))
+                        except (TypeError, ValueError):
+                            amount = 3.0
+                        amount = max(1.0, min(50.0, amount))
+                        px = int(round(amount * 40.0))
+                        dx, dy = {
+                            "down": (0, px),
+                            "up": (0, -px),
+                            "right": (px, 0),
+                            "left": (-px, 0),
+                        }[direction]
+                    else:
+                        dx, dy = 0, 0
+                x = y = None
+                if key == "scroll":
+                    try:
+                        x = int(round(float(a.get("x"))))
+                        y = int(round(float(a.get("y"))))
+                    except (TypeError, ValueError, KeyError):
+                        x = y = None
+                else:
+                    anchor = d.get("anchor")
+                    if isinstance(anchor, dict):
+                        center = anchor.get("center")
+                        rect = anchor.get("rect")
+                        try:
+                            if isinstance(center, (list, tuple)) and len(center) >= 2:
+                                x = int(round(float(center[0])))
+                                y = int(round(float(center[1])))
+                            elif isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                x = int(round(float(rect[0]) + float(rect[2]) / 2.0))
+                                y = int(round(float(rect[1]) + float(rect[3]) / 2.0))
+                            else:
+                                x = int(round(float(anchor.get("x")) + float(anchor.get("w") or 0.0) / 2.0))
+                                y = int(round(float(anchor.get("y")) + float(anchor.get("h") or 0.0) / 2.0))
+                        except (TypeError, ValueError, IndexError):
+                            x = y = None
+                    if x is None or y is None:
+                        try:
+                            x = int(round(float(a.get("x"))))
+                            y = int(round(float(a.get("y"))))
+                        except (TypeError, ValueError, KeyError):
+                            x = y = None
+                if not dx and not dy:
+                    return
+                label = "Scroll"
+                self._checkpoint_touch(last_action=label)
+                if not live:
+                    return
+                self._journal_record(
+                    key,
+                    label,
+                    True,
+                    {"action": "scroll", "x": x, "y": y, "dx": int(dx), "dy": int(dy)},
+                )
+                return
+
+            # --- everything else: never auto-undo; record a manual hint ---
+            hint = "Press Ctrl+Z in the app to undo this."
+            label = key.replace("desktop_", "").replace("_", " ").strip().title() or "Action"
+            if key in ("open", "desktop_open"):
+                label = "Open"
+                hint = "Close what opened, or press Ctrl+Z in the app if it changed something."
+            elif key in ("type", "desktop_type"):
+                label = "Type text"
+                hint = "Press Ctrl+Z in the app to undo this."
+            elif key in ("press", "desktop_keys", "keys", "hold", "release"):
+                label = "Press keys"
+                hint = "Press Ctrl+Z in the app to undo this."
+            elif key in ("click", "double", "desktop_click"):
+                label = "Click"
+                hint = "Press Ctrl+Z in the app to undo this."
+            elif key in ("drag", "desktop_drag"):
+                label = "Drag"
+                hint = "Press Ctrl+Z in the app to undo this."
+            elif key in ("copy", "copy_region", "screenshot"):
+                label = "Copy"
+                hint = "Copy the previous content again if you need the old clipboard."
+            elif key in ("mute", "desktop_mute"):
+                label = "Mute"
+                hint = "Press the mute key again to reverse this."
+            elif "pay" in key or "purchase" in key or "checkout" in key:
+                label = "Payment"
+                hint = "Check the app to confirm or cancel the payment; it cannot be undone automatically."
+            elif "lock" in key and "unlock" not in key:
+                label = "Lock"
+                hint = "Unlock the screen manually."
+            elif key in ("minimize", "maximize", "restore", "move_window", "move_to_monitor"):
+                hint = "Use the window controls to reverse this."
+            self._checkpoint_touch(last_action=label)
+            if not live:
+                return
+            self._journal_record(key, label, False, {"hint": hint})
+        except Exception as exc:
+            _debug(f"_record_action failed: {exc}")
+
+    def _pop_undo_entry(self, journal: UndoJournal, entry: UndoEntry) -> UndoEntry | None:
+        try:
+            last = journal.last()
+            if last is not None and last.id == entry.id:
+                return journal.pop_undoable()
+        except Exception:
+            pass
+        return None
+
+    def _report_undo(self, message: str) -> None:
+        msg = " ".join(str(message or "").split())
+        if not msg:
+            return
+        self._emit_signal("say_text", msg)
+        self._emit_signal("state_changed", "done", msg)
+
+    async def _undo_last_async(self) -> None:
+        try:
+            async with self._async_lock("undo"):
+                if self._shutdown_requested:
+                    return
+                journal = self._undo_journal()
+                entry = journal.last()
+                if entry is None:
+                    self._report_undo("Nothing to undo.")
+                    return
+                if not entry.reversible:
+                    hint = ""
+                    if isinstance(entry.payload, dict):
+                        hint = str(entry.payload.get("hint") or "").strip()
+                    if not hint:
+                        hint = "Can't undo that automatically. Press Ctrl+Z in the app."
+                    self._report_undo(hint)
+                    return
+                if self._task_active:
+                    self._report_undo("Can't undo while a task is running.")
+                    return
+                payload = entry.payload if isinstance(entry.payload, dict) else {}
+                action = str(payload.get("action") or "").strip().lower()
+                mode = str(getattr(self, "mode", "drive") or "drive").strip().lower()
+                if action == "overlay_clear":
+                    try:
+                        self.bridge.draw_cmd.emit(Command("clear", {}, "clear", 0), 0, 0)
+                    except Exception as exc:
+                        self._report_undo(f"Couldn't clear annotations: {type(exc).__name__}")
+                        return
+                    self._pop_undo_entry(journal, entry)
+                    self._report_undo("Cleared annotations.")
+                    return
+                if mode == "guide":
+                    self._report_undo("Guide mode never acts; switch to Drive to undo.")
+                    return
+                if action == "volume":
+                    direction = str(payload.get("direction") or "").strip().lower()
+                    inverse = "volume_down" if direction == "up" else "volume_up"
+                    label = "volume up" if direction == "up" else "volume down"
+                    target = payload.get("target")
+                    if target is None:
+                        steps = self._int_in_range(payload.get("steps"), 1)
+                        target = "" if steps == 1 else str(steps)
+                    if mode == "dry-run":
+                        self._report_undo(f"Dry-run: would undo {label} (simulation; no input sent).")
+                        return
+                    try:
+                        msg = self._system_perform(inverse, str(target))
+                        if hasattr(msg, "__await__"):
+                            msg = await msg
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        detail = str(exc) or type(exc).__name__
+                        self._report_undo(f"Couldn't undo {label}: {detail}")
+                        return
+                    self._pop_undo_entry(journal, entry)
+                    self._report_undo(f"Undid {label}.")
+                    return
+                if action == "switch_window":
+                    previous = str(payload.get("target") or "next").strip().lower() in (
+                        "previous",
+                        "prev",
+                        "back",
+                        "last",
+                    )
+                    inverse = "next" if previous else "previous"
+                    if mode == "dry-run":
+                        self._report_undo("Dry-run: would undo window switch (simulation; no input sent).")
+                        return
+                    try:
+                        msg = self._system_perform("switch_window", inverse)
+                        if hasattr(msg, "__await__"):
+                            msg = await msg
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        detail = str(exc) or type(exc).__name__
+                        self._report_undo(f"Couldn't undo window switch: {detail}")
+                        return
+                    self._pop_undo_entry(journal, entry)
+                    self._report_undo("Undid window switch.")
+                    return
+                if action == "scroll":
+                    try:
+                        x = int(payload.get("x"))
+                        y = int(payload.get("y"))
+                        dx = int(payload.get("dx") or 0)
+                        dy = int(payload.get("dy") or 0)
+                    except (TypeError, ValueError):
+                        self._report_undo("Couldn't safely undo scroll: the screen point is unknown.")
+                        return
+                    if not dx and not dy:
+                        self._report_undo("Couldn't safely undo scroll: the scroll delta is unknown.")
+                        return
+                    if mode == "dry-run":
+                        self._report_undo("Dry-run: would undo scroll (simulation; no input sent).")
+                        return
+                    frame = await self._fresh_frame(1.0)
+                    if frame is None:
+                        self._report_undo("Couldn't undo scroll: no screen frame is available yet.")
+                        return
+                    prev_exec = getattr(self, "_active_executor", None)
+                    prev_ks = getattr(self, "_active_killswitch", None)
+                    executor = None
+                    try:
+                        executor, _ks = self._make_local_executor(live=True)
+                        cmd = Command(
+                            "scroll",
+                            {"x": x, "y": y, "dx": -dx, "dy": -dy},
+                            f"scroll {x} {y} {-dx} {-dy}",
+                            0,
+                        )
+                        res = await executor.execute(cmd, frame)
+                        if getattr(res, "error", None):
+                            self._report_undo(f"Couldn't undo scroll: {res.error}")
+                            return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self._report_undo(f"Couldn't undo scroll: {type(exc).__name__}: {exc}")
+                        return
+                    finally:
+                        if executor is not None:
+                            try:
+                                executor.release_all()
+                            except Exception:
+                                pass
+                        self._active_executor = prev_exec
+                        self._active_killswitch = prev_ks
+                    self._pop_undo_entry(journal, entry)
+                    self._report_undo("Undid scroll.")
+                    return
+                self._report_undo("Can't undo that action automatically. Press Ctrl+Z in the app.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _debug(f"undo failed: {exc}")
+            try:
+                self._report_undo("Couldn't undo the last action.")
+            except Exception:
+                pass
 
     def _set_capturer_fps(self, value: float) -> None:
         capturer = getattr(self, "capturer", None)
@@ -991,6 +1942,8 @@ class AirDriveEngine:
             self.bridge.error.emit(f"Config error: {exc}")
             self._set_state("error", "Config error")
             return
+        if not getattr(self, "_adaptive_routing_override", False):
+            self.adaptive_routing = bool(getattr(self.cfg, "adaptive_routing", True))
         # Local speech-to-text: this app's Settings choice picks the engine
         # and model; the local services are (re)started to match it.
         spec = STT_MODELS.get(self.stt_model, STT_MODELS["parakeet"])
@@ -1338,6 +2291,10 @@ class AirDriveEngine:
     async def _teardown(self) -> None:
         self._shutdown_requested = True
         self._voice_generation += 1
+        try:
+            stt_session_context.clear()
+        except Exception:
+            pass
         try:
             await self._stop_task_async(force_after=3.0)
         except Exception:
@@ -1721,6 +2678,12 @@ class AirDriveEngine:
             if within and self._fuzzy_same(late, task_text):
                 same = True
         if not same:
+            try:
+                self._task_text = late
+                self._checkpoint_touch(task=late)
+                stt_session_context.set_active_task(late)
+            except Exception:
+                pass
             return late, False, True
         # The authoritative final matches (or paraphrases) the provisional
         # task text; earlier queued instructions stay ordered behind it.
@@ -1958,6 +2921,10 @@ class AirDriveEngine:
         text = (text or "").strip()
         if not text or self._shutdown_requested:
             return
+        try:
+            stt_session_context.remember_user_text(text)
+        except Exception:
+            pass
         self._reset_fast_intent_state()
         self.bridge.transcript.emit("you", text)
         self._log(f"voice final: {self._utterance_tag(text)}")
@@ -1975,6 +2942,7 @@ class AirDriveEngine:
                 if same:
                     self._unblock_speculative_host(host)
                     self._pi_provisional_text = None
+                    self._set_authoritative_task_text(text)
                     _debug(f"voice final confirms provisional task: {self._utterance_tag(text)}")
                     return
                 harness = self._active_brain
@@ -1994,6 +2962,7 @@ class AirDriveEngine:
                     self._unblock_speculative_host(host)
                     self._pi_provisional_text = None
                     self._note_voice_partial_handled(text)
+                    self._set_authoritative_task_text(text)
                     _debug(
                         f"voice final differed and was steered before unblocking: "
                         f"{self._utterance_tag(text)}"
@@ -2013,10 +2982,12 @@ class AirDriveEngine:
             self._pi_speculative = False
             self._pi_provisional_text = None
             if same:
+                self._set_authoritative_task_text(text)
                 _debug(f"voice final confirms provisional task: {self._utterance_tag(text)}")
                 return
             _debug(f"voice final differs from provisional; steering: {self._utterance_tag(text)}")
             self._forward_voice_steer(text)
+            self._set_authoritative_task_text(text)
             return
 
         # Flush any buffered partial steer first so final dedup sees it.
@@ -2225,6 +3196,10 @@ class AirDriveEngine:
         if not getattr(self, "_boot_done", True):
             self._boot_pending_text = text
             return
+        try:
+            stt_session_context.remember_user_text(text)
+        except Exception:
+            pass
         self.bridge.transcript.emit("you", text)
         if self._task_active:
             brain = self._active_brain
@@ -2235,11 +3210,45 @@ class AirDriveEngine:
             return
         self._start_task(text, from_voice=False, from_partial=False)
 
+    def _set_authoritative_task_text(self, text: str) -> None:
+        """Update checkpoint/history/context with the authoritative final text."""
+        clean = " ".join(str(text or "").split()).strip()
+        if not clean:
+            return
+        self._task_text = clean
+        try:
+            self._checkpoint_touch(task=clean)
+        except Exception:
+            pass
+        try:
+            stt_session_context.set_active_task(clean)
+        except Exception:
+            pass
+
     def _start_task(self, text: str, *, from_voice: bool, from_partial: bool) -> None:
         if self._shutdown_requested or self._task_active:
             return
+        self._clear_pause()
+        adopt = self._adopt_checkpoint
+        self._adopt_checkpoint = None
+        if adopt is None:
+            self._resume_prev_mode = None
+        task_label = str((adopt or {}).get("task") or text)
+        self._task_text = task_label
+        self._checkpoint_prior_steps = (
+            list((adopt or {}).get("steps") or []) if isinstance(adopt, dict) else []
+        )
+        try:
+            stt_session_context.set_active_task(task_label)
+        except Exception:
+            pass
         self._task_active = True
         self._task_started = time.monotonic()
+        self._history_recorded = False
+        self._task_final_status = ""
+        self._task_final_summary = ""
+        self._task_corrections = 0
+        self._current_route = None
         self._last_voice_steer = None
         self._clear_coalesced_steer()
         self._reset_fast_intent_state()
@@ -2250,6 +3259,7 @@ class AirDriveEngine:
         self._voice_processing_on = False
         self._steps = []
         self._last_step = None
+        self._begin_checkpoint(text, adopt)
         self.bridge.steps_changed.emit([])
         self.bridge.task_changed.emit(text)
         self.bridge.elapsed.emit(0.0)
@@ -2273,6 +3283,7 @@ class AirDriveEngine:
         entry["done"] = True
         entry["dur"] = round(dur, 1) if dur is not None else None
         self.bridge.steps_changed.emit([dict(s) for s in self._steps[-6:]])
+        self._checkpoint_touch(last_action=str(entry.get("label") or ""))
 
     # ---------------- local fast path (zero-AI commands) ----------------
     def _clear_numbers(self, *, emit: bool = True) -> None:
@@ -2310,9 +3321,15 @@ class AirDriveEngine:
         a = " ".join(str(summary or "").split())[:240]
         if q:
             self._recent_tasks.append((q, a))
+        if a:
+            self._task_final_summary = a
+            if not self._task_final_status:
+                self._task_final_status = "stopped" if self._paused else "done"
 
     def _local_fail(self, message: str) -> None:
         msg = " ".join(str(message or "Something went wrong.").split())[:400] or "Something went wrong."
+        self._task_final_status = "error"
+        self._task_final_summary = msg
         self._log(f"local task failed: {msg}")
         try:
             self.bridge.error.emit(msg)
@@ -2619,7 +3636,7 @@ class AirDriveEngine:
             backend, self.clock, ks, live=bool(live), bridge=self.bridge,
             step_start=self._step_start, step_end=self._step_end,
             speed_factor=SPEED_FACTOR.get(self.action_speed, 1.0),
-            display_rect=rect,
+            display_rect=rect, on_overlay=self._record_overlay_action,
         )
         self._active_killswitch = ks
         self._active_executor = executor
@@ -2691,10 +3708,12 @@ class AirDriveEngine:
         if frame is None:
             raise _LocalFailure("No screen frame is available yet.")
         for cmd in commands:
+            await self._wait_if_paused(ks)
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
             if not pre_confirmed:
                 await self._maybe_confirm_local(cmd)
+            await self._wait_if_paused(ks)
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
             self._local_acted = True
@@ -2710,6 +3729,12 @@ class AirDriveEngine:
                 raise _LocalTerminalFailure(f"{type(exc).__name__}: {exc}") from None
             if res.error:
                 raise _LocalTerminalFailure(str(res.error))
+            if cmd.verb not in draw.ALL_DRAW_VERBS:
+                self._record_action(
+                    cmd.verb,
+                    dict(cmd.args),
+                    {"raw": getattr(cmd, "raw", ""), "live": bool(getattr(executor, "live", False))},
+                )
             if cmd.verb == "scroll":
                 try:
                     dx = int(cmd.args.get("dx", 0) or 0)
@@ -2818,6 +3843,7 @@ class AirDriveEngine:
                     self.bridge.draw_cmd.emit(cmd, frame.width, frame.height)
                 except Exception:
                     pass
+                self._record_overlay_action(cmd.verb, dict(cmd.args), {"live": True})
             summary = f"{'Highlighted' if highlight else 'Pointed to'} {short(label, 24)}"
             self._set_state("done", summary)
             self._remember_task(parsed.raw, summary)
@@ -2843,6 +3869,7 @@ class AirDriveEngine:
                 raise _LocalFailure("Could not draw that label.")
             self._local_acted = True
             self.bridge.draw_cmd.emit(cmd, frame.width, frame.height)
+            self._record_overlay_action(cmd.verb, dict(cmd.args), {"live": True})
             summary = f"Labeled “{short(text, 24)}”"
             self._set_state("done", summary)
             self._remember_task(parsed.raw, summary)
@@ -3205,6 +4232,9 @@ class AirDriveEngine:
         target = str(getattr(parsed, "text", "") or "").strip()
         if not action:
             raise _LocalFailure("Unknown system command.")
+        await self._wait_if_paused()
+        if self._shutdown_requested:
+            raise _LocalStopped()
         label = _SYSTEM_LABELS.get(action, action.replace("_", " ").capitalize())
         if self._numbers_active():
             self._clear_numbers()
@@ -3229,6 +4259,11 @@ class AirDriveEngine:
                     raise _LocalTerminalFailure(detail) from None
                 summary = str(msg or "").strip() or f"{label} done"
                 ok = True
+                self._record_action(
+                    action,
+                    {"target": target},
+                    {"live": mode == "drive"},
+                )
             try:
                 self.bridge.say_text.emit(summary)
             except Exception:
@@ -3245,6 +4280,9 @@ class AirDriveEngine:
         last_frame = None
         while True:
             ks = self._active_killswitch
+            if self._shutdown_requested or (ks is not None and ks.stopped):
+                raise _LocalStopped()
+            await self._wait_if_paused(ks)
             if self._shutdown_requested or (ks is not None and ks.stopped):
                 raise _LocalStopped()
             frame = await self._fresh_frame(0.5)
@@ -3270,6 +4308,7 @@ class AirDriveEngine:
         mode: str,
     ) -> None:
         for step in outcome.steps:
+            await self._wait_if_paused(ks)
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
             kind = step.get("kind")
@@ -3285,6 +4324,12 @@ class AirDriveEngine:
                     while True:
                         if ks.stopped or self._shutdown_requested:
                             raise _LocalStopped()
+                        if self._paused:
+                            remaining = max(0.0, deadline - time.monotonic())
+                            await self._wait_if_paused(ks)
+                            if ks.stopped or self._shutdown_requested:
+                                raise _LocalStopped()
+                            deadline = time.monotonic() + remaining
                         left = deadline - time.monotonic()
                         if left <= 0:
                             break
@@ -3482,6 +4527,8 @@ class AirDriveEngine:
                 return coerce_local_outcome(await self._handle_instant(parsed, mode))
             return LocalOutcome.MISS
         except _LocalStopped:
+            self._task_final_status = "stopped"
+            self._task_final_summary = "Stopped"
             if not self._shutdown_requested:
                 self._set_state("idle", "Stopped")
             return LocalOutcome.HANDLED
@@ -3577,15 +4624,21 @@ class AirDriveEngine:
         if clock is None or display is None:
             return False
 
+        self._history_recorded = False
+        self._task_final_status = ""
+        self._task_final_summary = ""
         mode = self.mode
         live = mode == "drive"
         guide = mode == "guide"
         dry_run = mode == "dry-run"
         monitor = None
         executor = None
+        killswitch = None
         harness = None
         host = None
         late_to_run: list[str] = []
+        finish_status: str | None = None
+        finish_summary = ""
         try:
             # A final transcript that landed while the previous setup ran is
             # authoritative for a partial-started task.
@@ -3608,6 +4661,7 @@ class AirDriveEngine:
                 step_end=self._step_end,
                 speed_factor=SPEED_FACTOR.get(self.action_speed, 1.0),
                 display_rect=(display.x, display.y, display.width_pt, display.height_pt),
+                on_overlay=self._record_overlay_action,
             )
             gate = SafetyGate(
                 self.decider,
@@ -3689,6 +4743,21 @@ class AirDriveEngine:
             result = None
             attempt = 0
             while True:
+                adaptive = bool(getattr(self, "adaptive_routing", True))
+                route = route_for_task(
+                    task_text,
+                    base_model=self.planner_model,
+                    base_effort=self.reasoning_effort,
+                    mode=mode,
+                    adaptive=adaptive,
+                    corrections=getattr(self, "_task_corrections", 0),
+                )
+                self._current_route = route
+                self._update_checkpoint_route(route)
+                self._log(
+                    f"route: tier={route.tier} model={route.model} "
+                    f"effort={route.effort or 'default'} reason={route.reason}"
+                )
                 host = PiToolHost(
                     self,
                     executor=executor,
@@ -3701,8 +4770,8 @@ class AirDriveEngine:
                     current_service,
                     engine=self,
                     host=host,
-                    model=self.planner_model,
-                    effort=self.reasoning_effort,
+                    model=route.model,
+                    effort=route.effort,
                     mode=mode,
                     custom_instructions=self.custom_instructions,
                     max_seconds=float(getattr(self.cfg, "max_seconds", 120.0)),
@@ -3771,6 +4840,8 @@ class AirDriveEngine:
 
             status = result.status
             summary = result.summary or ""
+            finish_status = status
+            finish_summary = summary
             self._log(
                 f"task result: {status} turns={result.turns} commands={result.commands} "
                 f"summary={self._utterance_tag(summary)}"
@@ -3795,9 +4866,13 @@ class AirDriveEngine:
                 self._set_state("idle", summary or status)
         except asyncio.CancelledError:
             _debug("pi task cancelled")
+            finish_status = "stopped"
+            finish_summary = ""
             raise
         except _MonitorFailure as exc:
             _debug(str(exc))
+            finish_status = "error"
+            finish_summary = "Input monitor unavailable"
             try:
                 self.bridge.error.emit(str(exc))
             except Exception:
@@ -3805,6 +4880,8 @@ class AirDriveEngine:
             self._set_state("error", "Input monitor unavailable")
         except Exception as exc:
             _debug("pi task error:\n" + traceback.format_exc())
+            finish_status = "error"
+            finish_summary = f"{type(exc).__name__}: {exc}"
             self.bridge.error.emit(f"{type(exc).__name__}: {exc}")
             self._set_state("error", "Engine error")
         finally:
@@ -3844,6 +4921,15 @@ class AirDriveEngine:
                 pass
             remaining = self._take_pending_inputs()
             self._task_active = False
+            if finish_status is None:
+                ks_stopped = bool(killswitch is not None and getattr(killswitch, "stopped", False))
+                finish_status = "stopped" if (self._shutdown_requested or ks_stopped) else "error"
+            self._finish_task(
+                task_text,
+                finish_status,
+                finish_summary,
+                getattr(self, "_task_started", 0.0),
+            )
             self._clear_coalesced_steer()
             self._last_step = None
             self._capturer_idle_fps()
@@ -3877,17 +4963,23 @@ class AirDriveEngine:
         )
         if changed:
             self.bridge.task_changed.emit(task_text)
+        self._history_recorded = False
+        self._task_final_status = ""
+        self._task_final_summary = ""
 
         try:
             local_outcome = coerce_local_outcome(
                 await self._try_local_task(task_text, from_voice=from_voice)
             )
-        except BaseException:
+        except BaseException as exc:
             # Local handlers own their executor/monitor lifecycle, but the
             # task flag belongs to _task_body: always release it on failure or
             # cancellation (a stuck True wedges every later request).
             remaining = self._take_pending_inputs()
             self._task_active = False
+            status = "stopped" if isinstance(exc, asyncio.CancelledError) else "error"
+            summary = str(exc) or type(exc).__name__
+            self._finish_task(task_text, status, summary, getattr(self, "_task_started", 0.0))
             self._active_brain = None
             self._active_executor = None
             self._active_killswitch = None
@@ -3897,11 +4989,18 @@ class AirDriveEngine:
             self._schedule_followups(remaining, task_text)
             raise
         if local_outcome in (LocalOutcome.HANDLED, LocalOutcome.FAILED):
+            final_status = self._task_final_status or (
+                "done" if local_outcome is LocalOutcome.HANDLED else "error"
+            )
+            final_summary = self._task_final_summary or (
+                "Done" if local_outcome is LocalOutcome.HANDLED else "Task failed"
+            )
             remaining = self._take_pending_inputs()
             self._active_brain = None
             self._active_executor = None
             self._active_killswitch = None
             self._task_active = False
+            self._finish_task(task_text, final_status, final_summary, getattr(self, "_task_started", 0.0))
             self._clear_coalesced_steer()
             self._last_step = None
             self._capturer_idle_fps()
@@ -3940,6 +5039,8 @@ class AirDriveEngine:
         executor = None
         killswitch = KillSwitch()
         result = None
+        finish_status: str | None = None
+        finish_summary = ""
         try:
             # If the final transcript for a partial-started task arrived during
             # setup, start with the complete request instead.
@@ -3994,6 +5095,7 @@ class AirDriveEngine:
                 speed_factor=SPEED_FACTOR.get(self.action_speed, 1.0),
                 display_rect=(self.display.x, self.display.y,
                               self.display.width_pt, self.display.height_pt),
+                on_overlay=self._record_overlay_action,
             )
             brain_cfg = BrainConfig(
                 max_turns=self.cfg.turns_for("drive" if live else "dry-run"),
@@ -4129,6 +5231,8 @@ class AirDriveEngine:
 
             status = result.status
             summary = result.summary or ""
+            finish_status = status
+            finish_summary = summary
             self._log(
                 f"task result: {status} turns={result.turns} commands={result.commands} "
                 f"summary={self._utterance_tag(summary)}"
@@ -4157,9 +5261,13 @@ class AirDriveEngine:
                 self._set_state("idle", summary or status)
         except asyncio.CancelledError:
             _debug("task cancelled")
+            finish_status = "stopped"
+            finish_summary = ""
             raise
         except _MonitorFailure as exc:
             _debug(str(exc))
+            finish_status = "error"
+            finish_summary = "Input monitor unavailable"
             try:
                 self.bridge.error.emit(str(exc))
             except Exception:
@@ -4167,6 +5275,8 @@ class AirDriveEngine:
             self._set_state("error", "Input monitor unavailable")
         except Exception as exc:
             _debug("task error:\n" + traceback.format_exc())
+            finish_status = "error"
+            finish_summary = f"{type(exc).__name__}: {exc}"
             self.bridge.error.emit(f"{type(exc).__name__}: {exc}")
             self._set_state("error", "Engine error")
         finally:
@@ -4201,6 +5311,15 @@ class AirDriveEngine:
                 pass
             remaining = self._take_pending_inputs()
             self._task_active = False
+            if finish_status is None:
+                ks_stopped = bool(getattr(killswitch, "stopped", False))
+                finish_status = "stopped" if (self._shutdown_requested or ks_stopped) else "error"
+            self._finish_task(
+                task_text,
+                finish_status,
+                finish_summary,
+                getattr(self, "_task_started", 0.0),
+            )
             self._clear_coalesced_steer()
             self._active_pi_host = None
             self._pi_speculative = False
@@ -4236,6 +5355,7 @@ class AirDriveEngine:
                 pass
 
     async def _stop_task_async(self, force_after: float = 5.0) -> None:
+        self._clear_pause()
         self._clear_numbers()
         self._reset_fast_intent_state()
         self._clear_coalesced_steer()

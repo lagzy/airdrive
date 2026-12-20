@@ -1,4 +1,4 @@
-"""airdrive run | doctor | replay | bench | serve | mcp | update"""
+"""airdrive run | doctor | replay | bench | bench-suite | serve | mcp | update"""
 
 from __future__ import annotations
 
@@ -1436,6 +1436,27 @@ def cmd_bench(args) -> int:
     return 0
 
 
+# ----------------------------------------------------------------- bench-suite
+def cmd_bench_suite(args) -> int:
+    """Run the offline Wave 2 desktop benchmark/regression suite (no network, no input)."""
+    from .. import benchmarks
+
+    argv: list[str] = []
+    if args.list_live:
+        argv.append("--list-live")
+    if args.json:
+        argv.append("--json")
+    if args.markdown:
+        argv.append("--markdown")
+    if args.out:
+        argv.extend(["--out", args.out])
+    if args.fail_under is not None:
+        argv.extend(["--fail-under", str(args.fail_under)])
+    for case_id in args.case or []:
+        argv.extend(["--case", case_id])
+    return benchmarks.main(argv, prog="airdrive bench-suite")
+
+
 # ---------------------------------------------------------------------- models
 def cmd_models(args) -> int:
     """Public model list of OpenRouter or Vercel AI Gateway, no key sent."""
@@ -1584,6 +1605,28 @@ def build_parser() -> argparse.ArgumentParser:
     lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
     lb.add_argument("--json", help="also copy results.json here")
     b.set_defaults(func=cmd_bench)
+    bs = sub.add_parser(
+        "bench-suite",
+        aliases=["benchmark"],
+        help="run the offline Wave 2 desktop benchmark/regression suite (no network, no live input)",
+    )
+    render = bs.add_mutually_exclusive_group()
+    render.add_argument("--json", action="store_true", help="print the full JSON report")
+    render.add_argument("--markdown", action="store_true", help="print the Markdown report table")
+    bs.add_argument("--out", metavar="PATH", help="write the report to PATH (JSON, or Markdown with --markdown)")
+    bs.add_argument(
+        "--fail-under",
+        type=float,
+        metavar="RATE",
+        help="exit 1 below this pass rate (0..1 fraction, e.g. 0.95, or >1 percent, e.g. 95)",
+    )
+    bs.add_argument(
+        "--list-live",
+        action="store_true",
+        help="list realistic manual/live evaluation prompts and exit (not part of the offline suite)",
+    )
+    bs.add_argument("--case", action="append", metavar="ID", help="run only this case id (repeatable)")
+    bs.set_defaults(func=cmd_bench_suite)
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)

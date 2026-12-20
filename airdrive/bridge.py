@@ -32,3 +32,7 @@ class Bridge(QObject):
     error = Signal(str)
     log = Signal(str)
     stt_model_changed = Signal(str)           # confirmed active STT model after switch
+
+    # --- tasks / pause / history ---
+    paused_changed = Signal(bool)             # task paused/resumed
+    history_changed = Signal(list)            # list[dict] persistent task history

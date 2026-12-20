@@ -7,6 +7,7 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 
@@ -95,13 +96,35 @@ def _key_input(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
 
 
 def normalize_absolute(x: float, y: float, left: int, top: int, width: int, height: int) -> tuple[int, int]:
-    """Virtual-screen pixel -> SendInput ABSOLUTE 0..65535 coordinates."""
+    """Virtual-screen pixel -> SendInput ABSOLUTE 0..65535 coordinates.
+
+    ``left/top/width/height`` describe the physical virtual screen (as returned
+    by ``GetSystemMetrics`` for ``SM_*VIRTUALSCREEN``) and may start at a
+    negative origin on multi-monitor mixed-DPI setups. The left/top edge maps
+    to 0 and the right/bottom-most pixel maps to 65535; points outside the
+    virtual screen clamp to those limits. Degenerate spans or non-finite
+    values fail closed to 0 instead of raising.
+    """
 
     def axis(value: float, origin: int, span: int) -> int:
-        if span <= 1:
+        try:
+            v = float(value)
+            o = float(origin)
+            s = float(span)
+        except (TypeError, ValueError):
             return 0
-        scaled = round((value - origin) * 65535 / (span - 1))
-        return max(0, min(65535, int(scaled)))
+        if not (math.isfinite(o) and math.isfinite(s)) or s <= 1.0:
+            return 0
+        if math.isnan(v) or v == float("-inf"):
+            return 0
+        if v == float("inf"):
+            return 65535
+        ratio = (v - o) / (s - 1.0)
+        if ratio <= 0.0:
+            return 0
+        if ratio >= 1.0:
+            return 65535
+        return max(0, min(65535, int(round(ratio * 65535.0))))
 
     return axis(x, left, width), axis(y, top, height)
 
@@ -222,6 +245,9 @@ class WindowsBackend:
         )
 
     def _move_inputs(self, x: float, y: float) -> list[INPUT]:
+        # VIRTUALDESK + ABSOLUTE addresses the full virtual screen, not just
+        # the primary monitor. normalize_absolute subtracts the possibly
+        # negative virtual-screen origin before scaling to 0..65535.
         left, top, width, height = self._virtual_screen()
         nx, ny = normalize_absolute(x, y, left, top, width, height)
         return [_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)]

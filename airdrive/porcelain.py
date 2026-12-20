@@ -1715,6 +1715,25 @@ class SettingsDialog(QDialog):
         root.addLayout(llm_cols)
         self.model_combo.currentIndexChanged.connect(self._sync_effort_choices)
 
+        root.addWidget(self._caption("MODEL ROUTING"))
+        self.adaptive_routing_combo = PorcelainCombo(
+            [
+                (
+                    "Adaptive model routing — fast model for simple tasks, "
+                    "primary for complex (recommended)",
+                    "true",
+                ),
+                ("Off — always use selected planner model", "false"),
+            ],
+            self,
+        )
+        self.adaptive_routing_combo.setAccessibleName("Adaptive model routing")
+        self.adaptive_routing_combo.setToolTip(
+            "Adaptive routing uses a fast model for simple tasks and your primary "
+            "planner model for complex ones."
+        )
+        root.addWidget(self.adaptive_routing_combo)
+
         info = QFrame(self)
         info.setObjectName("infoCard")
         info.setStyleSheet(
@@ -1727,10 +1746,12 @@ class SettingsDialog(QDialog):
         grid.setVerticalSpacing(4)
         rows = [
             ("Hotkey (panel)", "Ctrl + Space"),
+            ("Pause / resume", "Ctrl + Alt + P"),
             ("Push-to-talk", "Hold Ctrl + Alt + Space"),
             ("Toggle voice", "Ctrl + D"),
             ("Fast commands", "scroll down · show numbers · point to Save"),
             ("Speech recognition", "On-device — audio stays on this PC"),
+            ("Sensitive windows", "Masked by default (config.toml)"),
         ]
         for r, (k, v) in enumerate(rows):
             k_lab = _label(k, 11.0, QFont.Weight.Normal, MUTED, parent=info)
@@ -1818,6 +1839,7 @@ class SettingsDialog(QDialog):
             "reduced_motion": self.reduced_motion_combo.value() == "true",
             "planner_model": self.model_combo.value() or DEFAULT_PLANNER_MODEL,
             "reasoning_effort": self.effort_combo.value(),
+            "adaptive_routing": _norm_bool(self.adaptive_routing_combo.value(), True),
         }
 
     def set_settings(self, settings: dict[str, Any] | None) -> None:
@@ -1843,6 +1865,10 @@ class SettingsDialog(QDialog):
             self.reduced_motion_combo.set_value(
                 "true" if _norm_bool(s.get("reduced_motion")) else "false"
             )
+        if "adaptive_routing" in s:
+            self.adaptive_routing_combo.set_value(
+                "true" if _norm_bool(s.get("adaptive_routing"), True) else "false"
+            )
         if "planner_model" in s:
             self.model_combo.blockSignals(True)
             self.model_combo.set_value(normalize_planner_model(s.get("planner_model")))
@@ -1856,6 +1882,339 @@ class SettingsDialog(QDialog):
         data = self.settings()
         self.settings_changed.emit(data)
         self.accept()
+
+    # -- window behaviour -------------------------------------------------
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._fit()
+        super().showEvent(event)
+        self._apply_capture_exclusion()
+        QTimer.singleShot(0, self._apply_capture_exclusion)
+        self._capture_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._capture_timer.stop()
+        super().hideEvent(event)
+
+    def _apply_capture_exclusion(self) -> None:
+        if theme.capture_visible():
+            return
+        try:
+            theme.exclude_from_capture(int(self.winId()))
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        m = DIALOG_SHADOW
+        card = QRectF(self.rect()).adjusted(m, m, -m, -m)
+        _shadow_card(p, card, DIALOG_RADIUS, layers=10)
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# History dialog (recent tasks, rerun, resume checkpoint)
+# ---------------------------------------------------------------------------
+class HistoryDialog(QDialog):
+    """Porcelain Light task history: scrollable rows with rerun + resume."""
+
+    rerun_requested = Signal(str)
+    resume_requested = Signal()
+
+    MAX_ROWS = 50
+    _SCROLL_QSS = (
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }"
+        "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
+        "QScrollBar::handle:vertical { background: rgba(27, 28, 32, 0.18); "
+        "border-radius: 4px; min-height: 28px; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("AirDrive History")
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setModal(False)
+        self.setFixedWidth(DIALOG_CARD_W + 2 * DIALOG_SHADOW)
+        self._drag_offset: QPoint | None = None
+        self._history: list[dict[str, str]] = []
+        self.row_widgets: list[QWidget] = []
+        self.rerun_buttons: list[QPushButton] = []
+        self._capture_timer = QTimer(self)
+        self._capture_timer.setInterval(5000)
+        self._capture_timer.timeout.connect(self._apply_capture_exclusion)
+
+        m = DIALOG_SHADOW
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(m, m, m, m)
+        outer.setSpacing(0)
+
+        # Header and footer stay pinned; only the rows area scrolls.
+        self._head = QWidget(self)
+        self._head.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        head_lay = QVBoxLayout(self._head)
+        head_lay.setContentsMargins(24, 20, 24, 0)
+        head_lay.setSpacing(8)
+        header = QHBoxLayout()
+        header.setSpacing(9)
+        header.addWidget(SlipstreamLogo(24, self), 0, Qt.AlignmentFlag.AlignVCenter)
+        title = _label("History", 17.0, QFont.Weight.DemiBold, INK,
+                       display=True, spacing=-0.3, parent=self._head)
+        header.addWidget(title, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addStretch(1)
+        self.close_btn = IconButton("close", 32, 32, self._head, style="ghost",
+                                    tooltip="Close history")
+        self.close_btn.setAccessibleName("Close history")
+        self.close_btn.clicked.connect(lambda: self.hide())
+        header.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        head_lay.addLayout(header)
+        subtitle = _label(
+            "Recent tasks and checkpoints. Rerun a task, or resume the last saved checkpoint.",
+            11.5, QFont.Weight.Normal, MUTED, wrap=True, parent=self._head,
+        )
+        head_lay.addWidget(subtitle)
+        outer.addWidget(self._head)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet(self._SCROLL_QSS)
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        content = QWidget(self._scroll)
+        content.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._content = content
+        self._scroll.setWidget(content)
+        outer.addWidget(self._scroll, 1)
+        root = QVBoxLayout(content)
+        root.setContentsMargins(24, 8, 24, 8)
+        root.setSpacing(8)
+
+        self.empty_label = _label(
+            "No recent tasks yet. Tasks you run will appear here.",
+            11.5, QFont.Weight.Normal, MUTED, wrap=True, parent=content,
+        )
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setAccessibleName("No recent tasks")
+        root.addWidget(self.empty_label)
+
+        self._rows_container = QWidget(content)
+        self._rows_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._rows_layout = QVBoxLayout(self._rows_container)
+        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setSpacing(8)
+        root.addWidget(self._rows_container)
+        root.addStretch(1)
+
+        self._foot = QWidget(self)
+        self._foot.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        foot_lay = QHBoxLayout(self._foot)
+        foot_lay.setContentsMargins(24, 8, 24, 20)
+        foot_lay.setSpacing(8)
+        self.resume_btn = _make_button(
+            "Resume last checkpoint", "ghost", height=36, font_px=11.5,
+            parent=self._foot, min_width=180, icon="history", icon_color=INK_SOFT,
+        )
+        self.resume_btn.setAccessibleName("Resume last checkpoint")
+        self.resume_btn.setToolTip("Resume the most recent task from its saved checkpoint")
+        self.resume_btn.clicked.connect(self._on_resume)
+        foot_lay.addWidget(self.resume_btn)
+        foot_lay.addStretch(1)
+        outer.addWidget(self._foot)
+
+        self._fit()
+        self.set_history([])
+
+    # -- data -------------------------------------------------------------
+    @staticmethod
+    def _format_time(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return ""
+        if isinstance(value, (int, float)):
+            try:
+                return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(value)))
+            except Exception:
+                return ""
+        return " ".join(str(value).split())[:48]
+
+    @staticmethod
+    def _clip(value: Any, limit: int) -> str:
+        """Wrap long unbroken tokens with zero-width breaks and cap length."""
+        text = " ".join(str(value if value is not None else "").split())
+        parts: list[str] = []
+        for token in text.split(" "):
+            while len(token) > 48:
+                parts.append(token[:48] + "\u200b")
+                token = token[48:]
+            parts.append(token)
+        return " ".join(parts)[:limit]
+
+    @classmethod
+    def _normalize(cls, items: Any) -> list[dict[str, str]]:
+        if not isinstance(items, (list, tuple)):
+            return []
+        out: list[dict[str, str]] = []
+        for raw in items:
+            if len(out) >= cls.MAX_ROWS:
+                break
+            if not isinstance(raw, dict):
+                continue
+            row_id = raw.get("id", raw.get("task_id", ""))
+            title = raw.get("title") or raw.get("task") or raw.get("prompt") or ""
+            status = raw.get("status") or raw.get("state") or ""
+            when = raw.get(
+                "time",
+                raw.get("when", raw.get("created_at", raw.get("timestamp", ""))),
+            )
+            summary = raw.get("summary") or raw.get("result") or raw.get("detail") or ""
+            out.append({
+                "id": str(row_id if row_id is not None else "").strip(),
+                "title": cls._clip(title, 400) or "(untitled task)",
+                "status": " ".join(str(status or "").split()),
+                "time": cls._format_time(when),
+                "summary": cls._clip(summary, 300),
+            })
+        return out
+
+    def history(self) -> list[dict[str, str]]:
+        return [dict(row) for row in self._history]
+
+    def set_history(self, items: Any) -> None:
+        rows = self._normalize(items)
+        self._history = rows
+        for widget in self.row_widgets:
+            try:
+                widget.setParent(None)
+                widget.deleteLater()
+            except Exception:
+                pass
+        self.row_widgets.clear()
+        self.rerun_buttons.clear()
+        for row in rows:
+            self._add_row(row)
+        self.empty_label.setVisible(not rows)
+        self._rows_container.setVisible(bool(rows))
+        self._fit()
+
+    def _add_row(self, row: dict[str, str]) -> QWidget:
+        card = QFrame(self._rows_container)
+        card.setObjectName("historyCard")
+        card.setStyleSheet(
+            "QFrame#historyCard { background-color: #f7f5f2; "
+            "border: 1px solid rgba(27, 28, 32, 0.08); border-radius: 12px; }"
+            "QFrame#historyCard QLabel { background: transparent; border: none; }"
+        )
+        card.setAccessibleName(f"History entry: {row['title']}")
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(12, 9, 10, 9)
+        lay.setSpacing(10)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        title = _label(row["title"], 12.0, QFont.Weight.DemiBold, INK,
+                       wrap=True, parent=card)
+        title.setAccessibleName(f"Task: {row['title']}")
+        title.setMinimumWidth(0)
+        top.addWidget(title, 1)
+        if row["status"]:
+            status = _label(row["status"], 10.5, QFont.Weight.DemiBold, MUTED, parent=card)
+            status.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            top.addWidget(status, 0, Qt.AlignmentFlag.AlignTop)
+        text_col.addLayout(top)
+        meta_parts = [part for part in (row["time"], row["summary"]) if part]
+        if meta_parts:
+            meta = _label(" · ".join(meta_parts), 10.5, QFont.Weight.Normal, MUTED,
+                          wrap=True, parent=card)
+            meta.setMinimumWidth(0)
+            text_col.addWidget(meta)
+        lay.addLayout(text_col, 1)
+
+        task_id = row["id"]
+        rerun = _make_button(
+            "Rerun", "ghost", height=30, font_px=11.0, parent=card,
+            min_width=72, icon="play", icon_color=INK_SOFT,
+        )
+        rerun.setAccessibleName(f"Rerun {row['title']}")
+        rerun.setToolTip("Run this task again")
+        rerun.setEnabled(bool(task_id))
+        rerun.clicked.connect(lambda _=False, tid=task_id: self._on_rerun(tid))
+        lay.addWidget(rerun, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.rerun_buttons.append(rerun)
+        self.row_widgets.append(card)
+        self._rows_layout.addWidget(card)
+        card.setVisible(True)
+        return card
+
+    def _on_rerun(self, task_id: str) -> None:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return
+        self.rerun_requested.emit(tid)
+        self.hide()
+
+    def _on_resume(self) -> None:
+        self.resume_requested.emit()
+        self.hide()
+
+    def _fit(self) -> None:
+        self.ensurePolished()
+        try:
+            head_h = int(self._head.sizeHint().height())
+            foot_h = int(self._foot.sizeHint().height())
+        except Exception:
+            head_h, foot_h = 96, 64
+        if self.row_widgets:
+            try:
+                rows_h = sum(max(48, int(w.sizeHint().height())) for w in self.row_widgets)
+                rows_h += max(0, len(self.row_widgets) - 1) * 8
+            except Exception:
+                rows_h = 0
+        else:
+            try:
+                rows_h = max(40, int(self.empty_label.sizeHint().height()))
+            except Exception:
+                rows_h = 48
+        needed = int(math.ceil(head_h + foot_h + rows_h + 16 + 2 * DIALOG_SHADOW))
+        max_h = 760
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry().height()
+            if avail > 200:
+                max_h = max(320, avail - 32)
+        self.setFixedHeight(max(260, min(needed, max_h)))
 
     # -- window behaviour -------------------------------------------------
     def showEvent(self, event) -> None:  # noqa: N802
@@ -2078,6 +2437,9 @@ class AskPanel(QWidget):
     settings_requested = Signal()
     quit_requested = Signal()
     hidden = Signal()
+    pause_clicked = Signal()
+    undo_requested = Signal()
+    history_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2103,6 +2465,8 @@ class AskPanel(QWidget):
         self._voice_mode = "voice"
         self._talk_mode = "auto"
         self._mode = "drive"
+        self._paused = False
+        self._pause_icon = "pause"
         self._settings: dict[str, Any] = {}
         self._orb_rect: QRect | None = None
 
@@ -2180,14 +2544,18 @@ class AskPanel(QWidget):
         sub_wrap.setFixedHeight(18)
         sub_wrap.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
+        self.history_btn = IconButton("history", 32, 32, self, style="ghost",
+                                      tooltip="Task history")
         self.settings_btn = IconButton("gear", 32, 32, self, style="ghost", tooltip="Settings")
         self.quit_btn = IconButton("power", 32, 32, self, style="ghost", tooltip="Quit AirDrive")
+        self.history_btn.setAccessibleName("Task history")
         self.settings_btn.setAccessibleName("Settings")
         self.quit_btn.setAccessibleName("Quit AirDrive")
         header.addWidget(self.logo, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.brand_name, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(sub_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addStretch(1)
+        header.addWidget(self.history_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.quit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(header)
@@ -2329,6 +2697,16 @@ class AskPanel(QWidget):
         self.stop_btn.setToolTip("Stop the current task")
         self.stop_btn.setAccessibleName("Stop task")
         self.stop_btn.setEnabled(False)
+        self.pause_btn = _make_button("Pause", "quiet", height=32, font_px=11.0,
+                                      parent=self, icon="pause", icon_color="#5b5d65")
+        self.pause_btn.setToolTip("Pause AirDrive — hold new actions (Ctrl + Alt + P)")
+        self.pause_btn.setAccessibleName("Pause AirDrive")
+        self.undo_btn = _make_button("Undo", "quiet", height=32, font_px=11.0,
+                                     parent=self, icon="undo", icon_color="#5b5d65")
+        self.undo_btn.setToolTip(
+            "Undo the last reversible action (volume, scroll, window switch or annotations)"
+        )
+        self.undo_btn.setAccessibleName("Undo last reversible action")
         self.status_dot = StatusDot(self)
         self.status_label = _label("Ready", 10.5, QFont.Weight.DemiBold, "#6a6c74", parent=self)
         self.elapsed_label = QLabel("00:00", self)
@@ -2338,6 +2716,8 @@ class AskPanel(QWidget):
         self.footer_note = _label("Esc to stop · Enter to send", 10.3, QFont.Weight.Normal,
                                   SUBTLE, parent=self)
         footer.addWidget(self.stop_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        footer.addWidget(self.pause_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        footer.addWidget(self.undo_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         footer.addSpacing(2)
         footer.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         footer.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -2348,7 +2728,10 @@ class AskPanel(QWidget):
 
         self.settings_btn.clicked.connect(lambda: self.settings_requested.emit())
         self.quit_btn.clicked.connect(lambda: self.quit_requested.emit())
+        self.history_btn.clicked.connect(lambda: self.history_requested.emit())
         self.stop_btn.clicked.connect(lambda: self.stop_clicked.emit())
+        self.pause_btn.clicked.connect(lambda: self.pause_clicked.emit())
+        self.undo_btn.clicked.connect(lambda: self.undo_requested.emit())
         self.segmented.mode_changed.connect(self._on_mode_changed)
         self.set_muted(False)
         self.set_voice_mode("voice")
@@ -2589,6 +2972,32 @@ class AskPanel(QWidget):
     def muted(self) -> bool:
         return self._muted
 
+    def set_paused(self, paused: bool) -> None:
+        """Reflect engine pause state in the footer button and status hint."""
+        paused = bool(paused)
+        changed = paused != self._paused
+        self._paused = paused
+        if paused:
+            self._pause_icon = "play"
+            self.pause_btn.setText("Resume")
+            self.pause_btn.setIcon(_icon("play", "#5b5d65", 14.0))
+            self.pause_btn.setToolTip("Resume AirDrive (Ctrl + Alt + P)")
+            self.pause_btn.setAccessibleName("Resume AirDrive")
+            self.footer_note.setText("Paused · Ctrl + Alt + P to resume")
+        else:
+            self._pause_icon = "pause"
+            self.pause_btn.setText("Pause")
+            self.pause_btn.setIcon(_icon("pause", "#5b5d65", 14.0))
+            self.pause_btn.setToolTip("Pause AirDrive — hold new actions (Ctrl + Alt + P)")
+            self.pause_btn.setAccessibleName("Pause AirDrive")
+            self.footer_note.setText("Esc to stop · Enter to send")
+        self._apply_header()
+        if changed and self.isVisible():
+            self._relayout()
+
+    def paused(self) -> bool:
+        return self._paused
+
     def set_voice_mode(self, mode: str) -> None:
         mode = _norm_voice_mode(mode)
         self._voice_mode = mode
@@ -2750,7 +3159,7 @@ class AskPanel(QWidget):
         if hasattr(self, "copy_diagnostics_btn"):
             self._reset_copy_diagnostics_button()
 
-    def _copy_diagnostics(self) -> None:
+    def _copy_diagnostics(self) -> bool:
         ok = False
         try:
             from .doctor import format_report
@@ -2774,6 +3183,7 @@ class AskPanel(QWidget):
             "Diagnostics copied to clipboard" if ok else "Could not copy diagnostics"
         )
         self._copy_reset_timer.start()
+        return bool(ok)
 
     def _reset_copy_diagnostics_button(self) -> None:
         if not hasattr(self, "copy_diagnostics_btn"):
@@ -3054,6 +3464,7 @@ class AskPanel(QWidget):
     def _update_pulse_timer(self) -> None:
         active = (
             not self._reduced_motion
+            and not self._paused
             and (
                 self._error_notice_active
                 or self._state in ("listening", "thinking", "processing", "working")
@@ -3077,6 +3488,11 @@ class AskPanel(QWidget):
             stop_enabled = False
             tooltip = self.notice.text()
             task_state = "error"
+        elif self._paused:
+            text, color, pulse = "Paused", "#96600a", False
+            stop_enabled = self._state in ("thinking", "working")
+            tooltip = "AirDrive is paused — no new actions will run"
+            task_state = self._state
         else:
             text, color, pulse = _STATE_UI.get(self._state, _STATE_UI["idle"])
             stop_enabled = self._state in ("thinking", "working")
@@ -3886,6 +4302,11 @@ class AirDriveUi(QObject):
     quit_requested = Signal()
     orb_moved = Signal(int, int)
     clear_clicked = Signal()
+    pause_clicked = Signal()
+    undo_requested = Signal()
+    history_requested = Signal()
+    rerun_requested = Signal(str)
+    resume_requested = Signal()
 
     def __init__(self, settings: dict[str, Any] | None = None,
                  parent: QObject | None = None) -> None:
@@ -3895,6 +4316,9 @@ class AirDriveUi(QObject):
         self.subtitles = ControlCapsule()
         self.capsule = self.subtitles
         self._dialog: SettingsDialog | None = None
+        self._history_dialog: HistoryDialog | None = None
+        self._history: list[dict[str, Any]] = []
+        self._paused = False
         self._onboarding_shown = False
         self._settings: dict[str, Any] = {
             "custom_instructions": "",
@@ -3905,6 +4329,7 @@ class AirDriveUi(QObject):
             "confirm_mode": "yolo",
             "stt_model": "parakeet",
             "reduced_motion": False,
+            "adaptive_routing": True,
             "onboarded_v1": False,
             "planner_model": DEFAULT_PLANNER_MODEL,
             "reasoning_effort": DEFAULT_EFFORT,
@@ -3931,6 +4356,9 @@ class AirDriveUi(QObject):
         self.panel.confirm_reply.connect(self.confirm_reply)
         self.panel.settings_requested.connect(self.open_settings)
         self.panel.quit_requested.connect(self.quit_requested)
+        self.panel.pause_clicked.connect(self.pause_clicked)
+        self.panel.undo_requested.connect(self.undo_requested)
+        self.panel.history_requested.connect(self._on_panel_history)
         self.panel.hidden.connect(lambda: self.subtitles.set_panel_open(False))
 
         self.subtitles.mute_toggled.connect(self._on_capsule_mute)
@@ -4049,6 +4477,18 @@ class AirDriveUi(QObject):
         self.orb_moved.emit(int(x), int(y))
 
     # -- settings dialog --------------------------------------------------
+    def _place_dialog(self, dlg: QDialog) -> None:
+        screen = QGuiApplication.screenAt(self.orb.geometry().center())
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            g = screen.availableGeometry()
+            x = g.center().x() - dlg.width() // 2
+            y = g.center().y() - dlg.height() // 2
+            x = max(g.left(), min(x, g.right() - dlg.width() + 1))
+            y = max(g.top(), min(y, g.bottom() - dlg.height() + 1))
+            dlg.move(int(x), int(y))
+
     def open_settings(self) -> None:
         dlg = self._dialog
         if dlg is None:
@@ -4059,19 +4499,63 @@ class AirDriveUi(QObject):
         if not dlg.isVisible():
             dlg.set_settings(self._settings)
             dlg._fit()
-            screen = QGuiApplication.screenAt(self.orb.geometry().center())
-            if screen is None:
-                screen = QGuiApplication.primaryScreen()
-            if screen is not None:
-                g = screen.availableGeometry()
-                x = g.center().x() - dlg.width() // 2
-                y = g.center().y() - dlg.height() // 2
-                x = max(g.left(), min(x, g.right() - dlg.width() + 1))
-                y = max(g.top(), min(y, g.bottom() - dlg.height() + 1))
-                dlg.move(int(x), int(y))
+            self._place_dialog(dlg)
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    # -- history dialog / checkpoint --------------------------------------
+    def _ensure_history_dialog(self) -> HistoryDialog:
+        dlg = self._history_dialog
+        if dlg is None:
+            dlg = HistoryDialog()
+            dlg.rerun_requested.connect(self.rerun_requested)
+            dlg.resume_requested.connect(self.resume_requested)
+            dlg.set_history(self._history)
+            self._history_dialog = dlg
+        return dlg
+
+    def set_history(self, items: Any) -> None:
+        rows = (
+            [dict(item) for item in items if isinstance(item, dict)]
+            if isinstance(items, (list, tuple))
+            else []
+        )
+        self._history = rows
+        if self._history_dialog is not None:
+            self._history_dialog.set_history(self._history)
+
+    def show_history(self) -> None:
+        dlg = self._ensure_history_dialog()
+        dlg._fit()
+        if not dlg.isVisible():
+            self._place_dialog(dlg)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_panel_history(self) -> None:
+        self.show_history()
+        self.history_requested.emit()
+
+    # -- pause / undo / diagnostics ---------------------------------------
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        fn = getattr(self.panel, "set_paused", None)
+        if callable(fn):
+            fn(self._paused)
+
+    def paused(self) -> bool:
+        return self._paused
+
+    def copy_diagnostics_to_clipboard(self) -> bool:
+        fn = getattr(self.panel, "_copy_diagnostics", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
 
     def _on_dialog_settings(self, data: dict[str, Any]) -> None:
         self._apply_settings(data)
@@ -4095,6 +4579,8 @@ class AirDriveUi(QObject):
             self._settings["stt_model"] = _norm_stt_model(s.get("stt_model"))
         if "reduced_motion" in s:
             self._settings["reduced_motion"] = _norm_bool(s.get("reduced_motion"))
+        if "adaptive_routing" in s:
+            self._settings["adaptive_routing"] = _norm_bool(s.get("adaptive_routing"), True)
         if "onboarded_v1" in s:
             self._settings["onboarded_v1"] = _norm_bool(s.get("onboarded_v1"))
         if "planner_model" in s:
@@ -4255,6 +4741,7 @@ __all__ = [
     "SubtitleWindow",
     "AskPanel",
     "SettingsDialog",
+    "HistoryDialog",
     "AirDriveUi",
     "draw_icon",
     "PANEL_CARD_W",

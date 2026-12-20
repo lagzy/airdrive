@@ -3,10 +3,16 @@
 Uses mss for monitor geometry and python-xlib for the pointer. AirDrive's
 Linux target is an X11/Xorg session: native Wayland does not expose global
 screen capture or absolute pointer injection to ordinary applications.
+
+Coordinates are X11 root-window pixels (physical pixels, ``scale == 1``). With
+multiple X11 outputs, monitors left of or above the primary have negative
+origins. ``mss.monitors[0]`` is the virtual bounding box and is skipped;
+degenerate outputs (non-positive size or non-finite values) are filtered out.
 """
 
 from __future__ import annotations
 
+import math
 import os
 
 from ..types import DisplayGeometry
@@ -65,13 +71,24 @@ def list_displays() -> list[DisplayGeometry]:
     out: list[DisplayGeometry] = []
     # mss.monitors[0] is the virtual bounding box; 1.. are physical outputs.
     for index, mon in enumerate(monitors[1:], start=1):
+        try:
+            x = float(mon["left"])
+            y = float(mon["top"])
+            width = float(mon["width"])
+            height = float(mon["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (x, y, width, height)):
+            continue
+        if width <= 0 or height <= 0:
+            continue
         out.append(
             DisplayGeometry(
                 display_id=index,
-                x=float(mon["left"]),
-                y=float(mon["top"]),
-                width_pt=float(mon["width"]),
-                height_pt=float(mon["height"]),
+                x=x,
+                y=y,
+                width_pt=width,
+                height_pt=height,
                 scale=1.0,
                 is_main=index == 1,
             )

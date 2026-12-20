@@ -4,6 +4,12 @@ Coordinates are physical virtual-screen pixels with the origin at the primary
 display's top-left, Y growing down. Secondary monitors to the left or above can
 therefore have negative origins, matching Mapping's assumptions and mss's
 capture rectangles.
+
+``ensure_dpi_aware()`` is called before enumerating so Windows does not
+virtualize monitor rects under 125/150/200% scaling. Because the rects are
+already physical pixels, ``DisplayGeometry.scale`` is always ``1.0`` here and
+consumers must not multiply by ``scale`` a second time. Degenerate monitors
+(non-positive width/height) are skipped.
 """
 
 from __future__ import annotations
@@ -61,13 +67,17 @@ def list_displays() -> list[DisplayGeometry]:
         if not user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
             return True
         rect = info.rcMonitor
+        width = int(rect.right) - int(rect.left)
+        height = int(rect.bottom) - int(rect.top)
+        if width <= 0 or height <= 0:
+            return True
         found.append(
             DisplayGeometry(
                 display_id=_display_number(info.szDevice, len(found) + 1),
                 x=float(rect.left),
                 y=float(rect.top),
-                width_pt=float(rect.right - rect.left),
-                height_pt=float(rect.bottom - rect.top),
+                width_pt=float(width),
+                height_pt=float(height),
                 scale=1.0,
                 is_main=bool(info.dwFlags & MONITORINFOF_PRIMARY),
             )

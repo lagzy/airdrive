@@ -44,6 +44,7 @@ DEFAULTS = {
     "planner_model": DEFAULT_PLANNER_MODEL,
     "reasoning_effort": DEFAULT_EFFORT,
     "reduced_motion": False,
+    "adaptive_routing": True,
     "onboarded_v1": False,
 }
 SINGLE_NAME = f"airdrive-{local_platform()}-single"
@@ -161,6 +162,8 @@ def load_settings() -> dict:
         data["stt_model"] = DEFAULTS["stt_model"]
     if not isinstance(data.get("reduced_motion"), bool):
         data["reduced_motion"] = DEFAULTS["reduced_motion"]
+    if not isinstance(data.get("adaptive_routing"), bool):
+        data["adaptive_routing"] = DEFAULTS["adaptive_routing"]
     if not isinstance(data.get("onboarded_v1"), bool):
         data["onboarded_v1"] = DEFAULTS["onboarded_v1"]
     data["planner_model"] = normalize_planner_model(data.get("planner_model"))
@@ -197,6 +200,34 @@ def _apply_confirmed_stt_model(settings: dict, model: str) -> bool:
         return False
     settings["stt_model"] = model
     return True
+
+
+def _coerce_bool_setting(value, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value if value is not None else "").strip().lower()
+    if text in ("1", "true", "yes", "on", "adaptive", "enabled"):
+        return True
+    if text in ("0", "false", "no", "off", "disabled"):
+        return False
+    return bool(default)
+
+
+def _apply_adaptive_routing(settings: dict, value, engine) -> bool:
+    """Persist adaptive routing and push it to the engine when supported."""
+    new_value = _coerce_bool_setting(
+        value, bool(settings.get("adaptive_routing", True))
+    )
+    settings["adaptive_routing"] = new_value
+    setter = getattr(engine, "set_adaptive_routing", None)
+    if callable(setter):
+        try:
+            setter(new_value)
+        except Exception:
+            log_error("set_adaptive_routing failed:\n" + traceback.format_exc())
+    return new_value
 
 
 def _maybe_show_onboarding(settings: dict, ui) -> bool:
@@ -352,6 +383,7 @@ def main(argv=None) -> int:
             "planner_model": settings["planner_model"],
             "reasoning_effort": settings["reasoning_effort"],
             "reduced_motion": bool(settings.get("reduced_motion", False)),
+            "adaptive_routing": bool(settings["adaptive_routing"]),
         })
     except Exception:
         log_error("set_settings failed:\n" + traceback.format_exc())
@@ -388,7 +420,23 @@ def main(argv=None) -> int:
         planner_model=settings["planner_model"],
         reasoning_effort=settings["reasoning_effort"],
         confirm_mode=settings["confirm_mode"],
+        adaptive_routing=bool(settings["adaptive_routing"]),
     )
+
+    # Initial task history (if the engine exposes it).
+    get_history = getattr(engine, "get_history", None)
+    if callable(get_history):
+        try:
+            initial_history = get_history()
+        except Exception:
+            initial_history = None
+            log_error("initial history load failed:\n" + traceback.format_exc())
+        if initial_history is not None:
+            set_history_ui = getattr(ui, "set_history", None)
+            if callable(set_history_ui):
+                _safe(set_history_ui, initial_history)
+
+    tray = None
 
     # engine -> UI
     bridge.state_changed.connect(lambda s, d: _safe(ui.set_state, s, d))
@@ -400,6 +448,26 @@ def main(argv=None) -> int:
     bridge.confirm_closed.connect(lambda: _safe(ui.close_confirm))
     bridge.error.connect(lambda msg: _safe(ui.show_error, msg))
     bridge.log.connect(lambda msg: log_error(f"engine: {msg}"))
+
+    def on_paused_changed(paused: bool) -> None:
+        value = bool(paused)
+        setter = getattr(ui, "set_paused", None)
+        if callable(setter):
+            _safe(setter, value)
+        if tray is not None:
+            _safe(tray.set_paused, value)
+
+    def on_history_changed(items) -> None:
+        setter = getattr(ui, "set_history", None)
+        if callable(setter):
+            _safe(setter, items)
+
+    if hasattr(bridge, "paused_changed"):
+        paused_sig = getattr(bridge, "paused_changed")
+        paused_sig.connect(on_paused_changed, Qt.ConnectionType.QueuedConnection)
+    if hasattr(bridge, "history_changed"):
+        history_sig = getattr(bridge, "history_changed")
+        history_sig.connect(on_history_changed, Qt.ConnectionType.QueuedConnection)
 
     def on_stt_model_changed(model_name: str):
         if not _apply_confirmed_stt_model(settings, model_name):
@@ -448,6 +516,57 @@ def main(argv=None) -> int:
     ui.submitted.connect(engine.submit_text)
     ui.stop_clicked.connect(engine.stop_task)
     ui.confirm_reply.connect(engine.answer_confirm)
+
+    def on_toggle_pause() -> None:
+        fn = getattr(engine, "toggle_pause", None)
+        if callable(fn):
+            _safe(fn)
+
+    def on_undo() -> None:
+        fn = getattr(engine, "undo_last", None)
+        if callable(fn):
+            _safe(fn)
+
+    def on_rerun(task_id) -> None:
+        fn = getattr(engine, "rerun_task", None)
+        if callable(fn):
+            result = _safe(fn, str(task_id))
+            if result is False:
+                _safe(ui.show_error, "That task could not be rerun.")
+
+    def on_resume_checkpoint() -> None:
+        fn = getattr(engine, "resume_checkpoint", None)
+        if callable(fn):
+            result = _safe(fn)
+            if result is False:
+                _safe(ui.show_error, "No checkpoint to resume.")
+
+    def on_history_requested() -> None:
+        getter = getattr(engine, "get_history", None)
+        if callable(getter):
+            try:
+                items = getter()
+            except Exception:
+                items = None
+                log_error("get_history failed:\n" + traceback.format_exc())
+            if items is not None:
+                setter = getattr(ui, "set_history", None)
+                if callable(setter):
+                    _safe(setter, items)
+        shower = getattr(ui, "show_history", None)
+        if callable(shower):
+            _safe(shower)
+
+    for _sig_name, _slot in (
+        ("pause_clicked", on_toggle_pause),
+        ("undo_requested", on_undo),
+        ("history_requested", on_history_requested),
+        ("rerun_requested", on_rerun),
+        ("resume_requested", on_resume_checkpoint),
+    ):
+        _sig = getattr(ui, _sig_name, None)
+        if _sig is not None and hasattr(_sig, "connect"):
+            _sig.connect(_slot)
 
     def on_clear_drawings():
         try:
@@ -527,6 +646,8 @@ def main(argv=None) -> int:
             _apply_stt_selection(settings, data["stt_model"], engine)
         if "reduced_motion" in data:
             settings["reduced_motion"] = bool(data["reduced_motion"])
+        if "adaptive_routing" in data:
+            _apply_adaptive_routing(settings, data.get("adaptive_routing"), engine)
         if "planner_model" in data or "reasoning_effort" in data:
             new_model = normalize_planner_model(
                 data.get("planner_model", settings["planner_model"])
@@ -559,6 +680,9 @@ def main(argv=None) -> int:
     try:
         hotkeys = GlobalHotkeys()
         hotkeys.toggle_panel.connect(lambda: _safe(ui.toggle_panel))
+        pause_sig = getattr(hotkeys, "toggle_pause", None)
+        if pause_sig is not None and hasattr(pause_sig, "connect"):
+            pause_sig.connect(on_toggle_pause)
         # In push-to-talk mode claim Ctrl+Alt+Space as a real system hotkey
         # so Windows swallows the Space key (no stray space in focused inputs).
         hotkeys.set_ptt_enabled(settings.get("talk_mode") == "ptt")
@@ -601,6 +725,11 @@ def main(argv=None) -> int:
             log_error("quit_app hotkeys.stop failed:\n" + traceback.format_exc())
         log_error("quit_app: hotkeys stopped")
         try:
+            if tray is not None:
+                tray.hide()
+        except Exception:
+            log_error("quit_app tray.hide failed:\n" + traceback.format_exc())
+        try:
             engine.shutdown()
         except Exception:
             log_error("quit_app engine.shutdown failed:\n" + traceback.format_exc())
@@ -623,6 +752,45 @@ def main(argv=None) -> int:
             app.quit()
 
     ui.quit_requested.connect(quit_app)
+
+    # ---- tray (optional; no-op without a system tray) ----
+    try:
+        from .tray import AirDriveTray
+
+        candidate_tray = AirDriveTray()
+        if getattr(candidate_tray, "available", False):
+            tray = candidate_tray
+
+            def on_tray_open() -> None:
+                shower = getattr(ui, "show", None)
+                if callable(shower):
+                    _safe(shower)
+                opener = getattr(ui, "show_panel", None) or getattr(ui, "recall", None)
+                if callable(opener):
+                    _safe(opener)
+
+            def on_tray_settings() -> None:
+                opener = getattr(ui, "open_settings", None)
+                if callable(opener):
+                    _safe(opener)
+
+            def on_tray_diagnostics() -> None:
+                copier = getattr(ui, "copy_diagnostics_to_clipboard", None)
+                if callable(copier):
+                    _safe(copier)
+
+            tray.show_panel.connect(on_tray_open)
+            tray.toggle_pause.connect(on_toggle_pause)
+            tray.undo_requested.connect(on_undo)
+            tray.history_requested.connect(on_history_requested)
+            tray.settings_requested.connect(on_tray_settings)
+            tray.copy_diagnostics.connect(on_tray_diagnostics)
+            tray.quit_requested.connect(quit_app)
+        else:
+            candidate_tray.hide()
+    except Exception:
+        tray = None
+        log_error("tray init failed:\n" + traceback.format_exc())
 
     if server is not None:
         def on_new_connection():
@@ -648,6 +816,11 @@ def main(argv=None) -> int:
     try:
         if hotkeys is not None:
             hotkeys.stop()
+    except Exception:
+        pass
+    try:
+        if tray is not None:
+            tray.hide()
     except Exception:
         pass
     try:

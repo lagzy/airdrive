@@ -261,11 +261,49 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        language: str = "",
+        timeout_s: float = 60.0,
+        context_provider=None,
+    ):
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
         self.timeout_s = timeout_s
+        self.context_provider = context_provider
         self._client_obj: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def set_context_provider(self, provider) -> None:
+        """Install/remove a callable returning compact session context."""
+        self.context_provider = provider
+
+    def _context_value(self) -> str:
+        """Optional per-session context for cloud STT (MiMo), sanitized/bounded.
+
+        Local endpoints ignore it; the loopback service decides whether the
+        active engine can use it and strips it before logging.
+        """
+        fn = self.context_provider
+        if not callable(fn):
+            return ""
+        try:
+            raw = fn()
+        except Exception:
+            return ""
+        text = str(raw or "")
+        text = "".join(ch if (ch >= " " or ch == " ") else " " for ch in text)
+        text = " ".join(text.split()).strip()
+        return text[:600]
+
+    def form(self) -> dict[str, str]:
+        """Base form plus optional dynamic session context (refreshed per call)."""
+        data = super().form()
+        context = self._context_value()
+        if context:
+            data["context"] = context
+        return data
 
     @property
     def key_missing(self) -> bool:
@@ -604,7 +642,7 @@ def voice_stays_local(config: Config) -> bool:
     return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
 
 
-def make_stt(spec: str, config: Config) -> STT:
+def make_stt(spec: str, config: Config, context_provider=None) -> STT:
     vendor, model = split_spec(spec)
     language = getattr(config, "stt_language", "")
     if vendor == "fake":
@@ -612,7 +650,10 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "off":
         return OffSTT()
     if vendor == LOCAL_VENDOR:
-        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
+        client = LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
+        if context_provider is not None:
+            client.context_provider = context_provider
+        return client
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":

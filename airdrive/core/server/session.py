@@ -17,7 +17,7 @@ from PIL import Image
 
 from .. import draw, instant
 from ..app_notes import AppNotes
-from ..audio import local_speech
+from ..audio import local_speech, session_context as stt_session_context
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
@@ -609,12 +609,19 @@ class Session:
             self.early.cancel()
             self.early = None
 
+    @staticmethod
+    def _make_stt_with_context(spec, cfg):
+        try:
+            return make_stt(spec, cfg, context_provider=stt_session_context.current_text)
+        except TypeError:
+            return make_stt(spec, cfg)
+
     def feed_early(self, payload):
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
                     return
-                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                self.early = EarlyTranscriber(self._make_stt_with_context(self.cfg.stt, self.cfg), 24000)
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
@@ -626,7 +633,7 @@ class Session:
         error tells the app (`speech_fallback`), which can use Apple's
         on-device speech. Nothing is sent anywhere on the fallback path."""
         try:
-            return await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            return await self._make_stt_with_context(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
         except AudioTooLong:
             raise
         except Exception as exc:
@@ -637,7 +644,7 @@ class Session:
                 f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
             )
             try:
-                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
+                return await self._make_stt_with_context(spec, self.cfg).transcribe(pcm, 24000)
             except Exception:
                 raise exc from None
 

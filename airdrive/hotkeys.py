@@ -2,10 +2,10 @@
 
 Ctrl+Space toggles the ask panel (falls back to Ctrl+Shift+Space when
 Ctrl+Space is already taken by another app); Ctrl+D toggles the voice/typing
-mode; holding Ctrl+Alt+Space is the push-to-talk key (polled with
-GetAsyncKeyState, since RegisterHotKey has no key-up notification).
-Registration happens on daemon threads; the resulting Qt signals are emitted
-thread-safely.
+mode; Ctrl+Alt+P pauses/resumes automation; holding Ctrl+Alt+Space is the
+push-to-talk key (polled with GetAsyncKeyState, since RegisterHotKey has no
+key-up notification). Registration happens on daemon threads; the resulting
+Qt signals are emitted thread-safely.
 """
 from __future__ import annotations
 
@@ -29,11 +29,14 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_SPACE = 0x20
 VK_D = 0x44
+VK_P = 0x50
 PTT_MODS_LABEL = "Ctrl+Alt+Space"
+PAUSE_MODS_LABEL = "Ctrl+Alt+P"
 
 HOTKEY_PANEL_ID = 9501
 HOTKEY_VOICE_ID = 9502
 HOTKEY_PTT_ID = 9503
+HOTKEY_PAUSE_ID = 9504
 
 
 if sys.platform == "win32":
@@ -52,7 +55,7 @@ if sys.platform == "win32":
 
 
 class GlobalHotkeys(QObject):
-    """Registers Ctrl+Space (panel) and Ctrl+D (voice/typing) on Windows.
+    """Registers Ctrl+Space (panel), Ctrl+D (voice/typing) and Ctrl+Alt+P (pause).
 
     Signals are emitted from the hotkey thread; Qt queues them onto the
     receiving object's thread automatically (AutoConnection).
@@ -60,17 +63,23 @@ class GlobalHotkeys(QObject):
 
     toggle_panel = Signal()
     toggle_voice_mode = Signal()
+    toggle_pause = Signal()
     ptt_changed = Signal(bool)  # True while Ctrl+Alt+Space is held
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    # Stable values exposed for tests / callers without starting hotkeys.
+    PAUSE_HOTKEY_ID = HOTKEY_PAUSE_ID
+    PAUSE_MODS_LABEL = PAUSE_MODS_LABEL
+
+    def __init__(self, parent: QObject | None = None, *, autostart: bool = True) -> None:
         super().__init__(parent)
         # Human-readable list of the shortcuts that actually registered,
-        # e.g. ["Ctrl+Space", "Ctrl+D"] or ["Ctrl+Shift+Space", "Ctrl+D"].
+        # e.g. ["Ctrl+Space", "Ctrl+D", "Ctrl+Alt+P"].
         self.available: list[str] = []
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
         self._ptt_thread: threading.Thread | None = None
         self._ptt_hotkey_ok = False
+        self._pause_hotkey_ok = False
         self._ptt_enabled = False
         self._ptt_active = False
         self._linux_wake_w: int | None = None
@@ -79,7 +88,8 @@ class GlobalHotkeys(QObject):
         self._ready = threading.Event()
         self._lock = threading.Lock()
         self._user32 = None
-        self.start()
+        if autostart:
+            self.start()
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -129,6 +139,7 @@ class GlobalHotkeys(QObject):
         except Exception:
             pass
         self._ptt_hotkey_ok = False
+        self._pause_hotkey_ok = False
         with self._lock:
             thread = self._thread
             tid = self._thread_id
@@ -156,6 +167,10 @@ class GlobalHotkeys(QObject):
     @property
     def ptt_hotkey_registered(self) -> bool:
         return bool(self._ptt_hotkey_ok)
+
+    @property
+    def pause_hotkey_registered(self) -> bool:
+        return bool(self._pause_hotkey_ok)
 
     def set_ptt_enabled(self, enabled: bool) -> None:
         """Register/unregister Ctrl+Alt+Space as a real Win32 hotkey.
@@ -273,8 +288,9 @@ class GlobalHotkeys(QObject):
         try:
             space_code = int(disp.keysym_to_keycode(XK.string_to_keysym("space")) or 0)
             d_code = int(disp.keysym_to_keycode(XK.string_to_keysym("d")) or 0)
+            p_code = int(disp.keysym_to_keycode(XK.string_to_keysym("p")) or 0)
         except Exception:
-            space_code = d_code = 0
+            space_code = d_code = p_code = 0
         if not space_code or not d_code:
             try:
                 disp.close()
@@ -336,6 +352,8 @@ class GlobalHotkeys(QObject):
             panel_ok = grab("toggle_panel", space_code, X.ControlMask | X.ShiftMask)
             panel_label = "Ctrl+Shift+Space"
         voice_ok = grab("toggle_voice", d_code, X.ControlMask)
+        pause_ok = grab("toggle_pause", p_code, X.ControlMask | X.Mod1Mask) if p_code else False
+        self._pause_hotkey_ok = bool(pause_ok)
         if not panel_ok and not voice_ok:
             try:
                 disp.close()
@@ -368,7 +386,15 @@ class GlobalHotkeys(QObject):
         except Exception:
             wake_r = wake_w = None
         self._linux_wake_w = wake_w
-        self.available = [n for ok, n in ((panel_ok, panel_label), (voice_ok, "Ctrl+D")) if ok]
+        self.available = [
+            n
+            for ok, n in (
+                (panel_ok, panel_label),
+                (voice_ok, "Ctrl+D"),
+                (pause_ok, PAUSE_MODS_LABEL),
+            )
+            if ok
+        ]
         self.error = None
         self._ready.set()
 
@@ -456,6 +482,8 @@ class GlobalHotkeys(QObject):
                             self._emit_linux(self.toggle_panel)
                         elif action == "toggle_voice":
                             self._emit_linux(self.toggle_voice_mode)
+                        elif action == "toggle_pause":
+                            self._emit_linux(self.toggle_pause)
                         elif action == "ptt" and self._ptt_enabled:
                             self._ptt_active = True
                             self._emit_linux(self.ptt_changed, True)
@@ -467,6 +495,7 @@ class GlobalHotkeys(QObject):
             self._ready.set()
         finally:
             self._ptt_hotkey_ok = False
+            self._pause_hotkey_ok = False
             if self._ptt_active:
                 self._ptt_active = False
                 self._emit_linux(self.ptt_changed, False)
@@ -555,6 +584,13 @@ class GlobalHotkeys(QObject):
             if register(HOTKEY_VOICE_ID, MOD_CONTROL | MOD_NOREPEAT, VK_D):
                 registered.append((HOTKEY_VOICE_ID, "Ctrl+D"))
 
+            # Pause/resume automation: Ctrl+Alt+P.
+            if register(
+                HOTKEY_PAUSE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P
+            ):
+                registered.append((HOTKEY_PAUSE_ID, PAUSE_MODS_LABEL))
+                self._pause_hotkey_ok = True
+
             self.available = [name for _, name in registered]
             self._ready.set()
 
@@ -579,6 +615,8 @@ class GlobalHotkeys(QObject):
                         self.toggle_panel.emit()
                 elif hotkey_id == HOTKEY_VOICE_ID:
                     self.toggle_voice_mode.emit()
+                elif hotkey_id == HOTKEY_PAUSE_ID:
+                    self.toggle_pause.emit()
                 if self._stop_event.is_set():
                     break
         except Exception:
@@ -586,6 +624,7 @@ class GlobalHotkeys(QObject):
             # or the message pump fails.
             self._ready.set()
         finally:
+            self._pause_hotkey_ok = False
             if user32 is not None:
                 for hotkey_id, _name in registered:
                     try:
@@ -627,4 +666,12 @@ class GlobalHotkeys(QObject):
             return
 
 
-__all__ = ["GlobalHotkeys", "HOTKEY_PANEL_ID", "HOTKEY_VOICE_ID", "HOTKEY_PTT_ID", "PTT_MODS_LABEL"]
+__all__ = [
+    "GlobalHotkeys",
+    "HOTKEY_PANEL_ID",
+    "HOTKEY_VOICE_ID",
+    "HOTKEY_PTT_ID",
+    "HOTKEY_PAUSE_ID",
+    "PTT_MODS_LABEL",
+    "PAUSE_MODS_LABEL",
+]

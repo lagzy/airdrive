@@ -1329,13 +1329,28 @@ class PiHarness:
                     commands=self._command_count(),
                     elapsed=time.monotonic() - started,
                 )
+            tool_handler = self.host.call
+            waiter = getattr(self.engine, "_wait_if_paused", None)
+            if callable(waiter):
+                inner_handler = tool_handler
+
+                async def paused_tool_handler(name, args, tool_call_id=""):
+                    try:
+                        outcome = waiter(self.killswitch)
+                    except TypeError:
+                        outcome = waiter()
+                    if hasattr(outcome, "__await__"):
+                        await outcome
+                    return await inner_handler(name, args, tool_call_id)
+
+                tool_handler = paused_tool_handler
             future = await self.service.start_prompt(
                 text=prompt_text,
                 images=images,
                 model=self.model,
                 effort=self.effort,
                 event_callback=self._on_event,
-                tool_handler=self.host.call,
+                tool_handler=tool_handler,
             )
             self._run_future = future
             if self._stopped_event.is_set():

@@ -217,7 +217,7 @@ Pi owns the model loop: native tool calls, a persistent session per app launch, 
 
 ### A coding-agent harness, not a command streamer
 
-Pi's `createAgentSession` drives AirDrive with **15 native desktop tools** executed sequentially:
+Pi's `createAgentSession` drives AirDrive with **16 native desktop tools** executed sequentially:
 
 | Tool | What it does |
 | --- | --- |
@@ -234,6 +234,7 @@ Pi's `createAgentSession` drives AirDrive with **15 native desktop tools** execu
 | `desktop_draw` | Draw arrows, lines, boxes, highlights, circles, ellipses, underlines, labels, cards, answers, and steps; add pen/marker/stroke ink, erase annotations, or clear them |
 | `desktop_answer` | Show a written markdown answer card over the screen; a successful answer in Drive/Dry-run asks the harness to end the turn without a redundant summary pass |
 | `desktop_wait` | Wait briefly for an app or screen to settle |
+| `desktop_verify` | Read-only check of expected OCR text/absence, foreground app, or window title after an action, returning matches, missing expectations, and freshness |
 | `desktop_screenshot` | Copy the current screen to the clipboard as a PNG |
 | `desktop_sequence` | Run up to 20 desktop tool steps in order in one call; every step still passes the safety gate, Guide rules, and stale-control checks |
 
@@ -241,17 +242,21 @@ Because the session persists across tasks, follow-ups such as *“now at the edg
 
 While you are still speaking, Pi can start speculatively on the provisional partial: observation, find, point, wait and answer tools are allowed, but every mutating tool (`click`, `type`, `keys`, `scroll`, `drag`, `open`, `hover`) is gated until the final transcript; if the final differs, it is steered to Pi before the host is unblocked, and if the speculative run ends before the final arrives, the final starts a normal task instead of being dropped. Pi sessions rotate after 12 tasks, 45 minutes, or 24 MB, keep the six most recent session files, and prune older embedded screenshots when a session grows past 4 MB. Per-run turn/repeat limits trip synchronously before a repeated or over-budget tool can dispatch, and a crashed Pi process is retried at most once for a mutating task only when no mutation was posted. An empty reasoning-effort setting maps to each model's own catalog default instead of disabling thinking.
 
+Every live mutating Pi tool takes its verification baseline immediately before execution (after the safety gate, pause check and focus re-grounding), then compares the fresh post-action frame, foreground app/title and OCR (typed text must be *new*, not already on screen). The result includes `details.verification`; unverified actions append a recovery hint instead of pretending success, a live `desktop_sequence` stops before the next step when a mutation is unverified, and the prompt directs Pi to call `desktop_verify` or `desktop_observe` before retrying. Dry-run performs no verification waits or extra captures.
+
 ### Grounded targets, not guesses
 
 On Windows, `desktop_find_control` ranks UI Automation controls first and falls back to WinRT OCR text; on Linux it queries AT-SPI2 when available (`pyatspi`, showing top-level accessibility controls) and falls back to Tesseract OCR. Candidates carry boxes and `control_id`s; action tools revalidate a chosen ID right before acting and **fail closed** if the screen changed or two matches are equally likely. Duplicate matches are refused rather than guessed.
 
-Search is broader than the active app: Windows walks taskbar/tray popups and showing top-level windows, and Linux walks showing top-level AT-SPI windows round-robin with the focused app first. In live mode, `desktop_type` and `desktop_keys` accept an optional `control_id`, label, or `x,y` coordinate point; AirDrive focuses the unique containing control, verifies that the focused control still matches (re-checking on a fresh frame after the safety gate), and refuses to type or press keys if focus cannot be confirmed. With no target argument they act on the current keyboard focus.
+Search is broader than the active app: Windows walks taskbar/tray popups and showing top-level windows, and Linux walks showing top-level AT-SPI windows round-robin with the focused app first. In live mode, `desktop_type` and `desktop_keys` accept an optional `control_id`, label, or `x,y` coordinate point; AirDrive focuses the unique containing control, verifies that the focused control still matches (re-checking on a fresh frame after the safety gate), and refuses to type or press keys if focus cannot be confirmed. With no target argument they act on the current keyboard focus. Frame-to-screen conversions share one validated mapping for negative-origin secondary monitors and downscaled frames; Windows UIA runs per-monitor DPI-aware so mixed display scales share physical screen coordinates without double scaling.
 
 `show numbers` badges up to 48 readable on-screen controls for 20 seconds; `click 3` revalidates the target before clicking. Pointing and drawing tools never post mouse or keyboard input.
 
 ### A quiet panel that keeps up
 
 Speak or type a request, pick a mode, and follow every step in a timed task card. The panel keeps the current task, steps, elapsed time, transcript, and Stop button in one calm place; when a task starts it tucks away so AirDrive can work on your desktop. When a `desktop_sequence` triggers a safety confirmation, the panel shows one scrollable consolidated card listing the whole plan with dynamic `$from_step` references already resolved; one Allow covers the sequence and Cancel denies every step.
+
+The panel footer adds **Pause/Resume** (also `Ctrl + Alt + P` and the tray menu) and **Undo** for the last reversible action (volume, scroll, window switch, or overlay annotations; typing/clicks/keys/open report a manual hint instead of guessing). A header **History** button opens a scrollable task history with **Rerun** buttons and **Resume last checkpoint**; the header and resume footer stay pinned while rows scroll. The system tray menu mirrors Open AirDrive, Pause/Resume, Undo, History, Settings, Copy diagnostics, and Quit; it degrades to a no-op when no tray is available.
 
 Directly under the orb, a persistent porcelain **Control Capsule** shows the current status or live speech caption alongside the real-time five-bar microphone waveform and four controls: **Mic** (mute/unmute), **Stop** (enabled while a task is active), **Clear** (enabled while annotations exist; its tooltip reports the live drawing count and clicking it clears every overlay drawing), and a chevron that opens or closes the panel. The capsule is clickable but never takes keyboard focus, stays out of screen capture on Windows like the orb, and moves with the orb; the panel stacks below it. Its width/position changes ease over ~180 ms with caption debounce/hysteresis, and the panel opens with a gentle fade/rise. AI replies appear only in the Control Capsule bubble (the old overlay speech bubble is preview-only).
 
@@ -327,6 +332,10 @@ Steps are local commands, `wait [ms]`, `click LABEL`, `wait for LABEL`, `expect 
 ### Latency and capture plumbing
 
 - **Zero-AI first:** exact local commands and workflows are checked before Pi is consulted; the Pi sidecar warms in the background once capture starts; a final transcript does not re-run a partial-started local task.
+- **Outcome verification:** every live mutation captures a post-gate baseline, compares the fresh post-action frame/foreground/OCR, reports `details.verification`, and adds a recovery hint when the change is unverified; `desktop_verify` checks explicit OCR/app/title expectations and a live sequence stops before continuing after an unverified mutation. Dry-run adds no waits or captures.
+- **Adaptive routing:** Settings → LLM model gains **Adaptive model routing** (on by default). Short single-intent Pi tasks route to a fast model at low effort (`deepseek-v4.1-flash-fast`, or the current model when it is already flash/Haiku; Kimi maps to `glm-5.3-flash`); complex, multi-step, corrective, Guide and destructive verbs (delete/send/pay/install/format/etc.) stay on the user's primary model and effort. The selected model is never changed, and config.toml's `adaptive_routing` is the fallback when no explicit app setting is supplied.
+- **Checkpoints, pause and history:** the engine persists task checkpoints and recent task history locally; **Pause/Resume** (`Ctrl + Alt + P`, footer button, tray) holds new tool/command actions while keeping Stop responsive; **History** reruns tasks and resumes the last checkpoint with completed steps preserved; **Undo** reverses only exact safe inverses (volume steps, scroll delta at the same point, window switch, overlay annotations) and gives a manual hint for typing/clicks/keys/open. Checkpoints are sanitized so typed secrets never land in step labels.
+- **Multi-monitor and DPI:** frame ↔ screen mapping is centralized and validated for negative-origin multi-monitor layouts, downscaled frames, mixed DPI physical pixels, and clipped rects; Windows UIA is per-monitor DPI-aware. `airdrive bench-suite` runs a 59-scenario offline regression catalog across 11 desktop categories with pass/latency-budget JSON or Markdown reports (no network, model calls, or live input; live manual prompts are listed with `--list-live`).
 - **Fewer round-trips:** prompt-cache keys are enabled for the proxy provider while SDK cache warming is off; `desktop_answer` returns Pi's `terminate` hint after a successful answer in Drive/Dry-run (Guide keeps the turn open for annotations); `desktop_sequence` batches up to 20 tool steps in one call and can reference earlier step outputs with `{"$from_step": N, "path": "details.candidates.0.id"}`. Pi tool-calling requests are left byte-for-byte untouched by the legacy command-only FORMAT LAW.
 - **Capture:** Windows prefers DXGI Desktop Duplication through `dxcam==0.3.0` (Windows-only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and falls back to `mss` when DXGI is unavailable or fails; Linux uses `mss` + X11. `mss` instances are reused per thread, OCR is cached per frame sequence, a tile-based change gate detects small local screen changes without diluting them across the whole display, and capture timing uses rolling averages, exponential retry backoff, and a single capture-lost report per failure streak. Frames older than twice the heartbeat are rejected fail-closed, and an OCR miss retries on a native-resolution PNG whose word boxes are scaled back to the frame. On DXGI, unchanged screens use the new-frame-only fast path without pixel conversion and heartbeat frames reuse the previous JPEG bytes; rotation metadata (0/90/180/270) is applied to captured pixels and bounds; any grab, mask, gate, or encode failure forces the next capture to request a fresh frame instead of stamping a stale ring frame as verified.
 - **Fresh grounding:** a short Windows UIA snapshot cache is shared by find/candidates lookups and cleared before/after post-gate revalidation; every mutating Pi call fetches a fresh frame after the safety gate, revalidates both drag endpoints and click/scroll targets, and fails closed if a target moved or disappeared. Targeted typing and key presses verify accessibility focus before posting input and re-verify it on a fresh frame after the safety gate; coordinate references resolve the unique smallest containing control and fail closed if focus cannot be confirmed.
@@ -347,7 +356,7 @@ Steps are local commands, `wait [ms]`, `click LABEL`, `wait for LABEL`, `expect 
 | --- | --- | --- |
 | Local loopback only | Microphone audio → local speech-to-text on `127.0.0.1:8178`; planner calls → proxy on `127.0.0.1:8179`; both require the per-install Bearer token | While AirDrive runs |
 | OpenCode Go (via local proxy) | Task text, screenshots (configured sensitive windows masked black first), and control/OCR context for the selected planner model | During model-backed tasks |
-| OpenCode Go (direct, MiMo STT only) | Utterance audio | Only if you select MiMo speech-to-text |
+| OpenCode Go (direct, MiMo STT only) | Utterance audio plus compact redacted session context (recent user requests/current task; MiMo only; no fixed vocabulary) | Only if you select MiMo speech-to-text |
 | TypeSafe / Jev (via OpenCode Go, if configured) | Action and context for the risk score | Only in Ask-when-risky checks |
 | Nowhere else by design | Real API keys never enter the Node sidecar; it gets only the loopback service token in a mode-600 `models.json` and key variables are scrubbed. The services child gets a minimal env and only an explicitly set `OPENCODE_GO_API_KEY`. The services token never leaves loopback. | Always |
 
@@ -364,7 +373,7 @@ Choose the engine in **Settings → Speech-to-text model**. Both the installer a
 | **Parakeet** | `parakeet-tdt-0.6b-v2-int8` | ~631 MB | NVIDIA Parakeet TDT 0.6B v2 int8 via sherpa-onnx; fast and light (installer default) |
 | **Cohere** | `cohere-transcribe-2.0-int8` | ~2.1 GB | Cohere Transcribe 2.0 full int8; most accurate, slower to load |
 | **GigaAM** | `gigaam-v4-rnnt-int8` | ~244 MB | GigaAM-v4 RNN-T int8 via onnxruntime; Russian + English |
-| **MiMo** | `mimo-v2.6-pro` | cloud | MiMo v2.6 Pro audio model via OpenCode Go; no local weights (the one cloud STT option); token deltas stream over SSE into live captions. Uses a verbatim desktop/technical-vocabulary prompt and appends the `stt_language` hint from `config.toml` when set (`en` by default; `ru` for Russian; empty = auto). Reasoning is kept off: on Go, thinking-enabled streams were slower and sometimes empty/runaway, and effort-based thinking added seconds without improving accuracy. |
+| **MiMo** | `mimo-v2.6-pro` | cloud | MiMo v2.6 Pro audio model via OpenCode Go; no local weights (the one cloud STT option); token deltas stream over SSE into live captions. Uses a neutral verbatim prompt with **no static vocabulary list**, appends the `stt_language` hint (`en` by default; `ru` for Russian; empty = auto), and optionally adds compact, bounded, redacted session context (recent user requests/current task) as untrusted reference data so names from this session are understood without biasing unrelated speech. Reasoning is kept off: on Go, thinking-enabled streams were slower and sometimes empty/runaway, and effort-based thinking added seconds without improving accuracy. |
 
 Download a local model later with:
 
@@ -394,7 +403,7 @@ Choose a planner and reasoning effort in **Settings → LLM model** and **Reason
 | `gemini-4-argon` | `low` — multimodal |
 | `kimi-k3.1-pro` | `high` — deep reasoning |
 
-Pi switches model and thinking level per task; the planner connects through an OpenAI-compatible chat-completions endpoint that supports images and tool calls. The template at `config/airdrive.toml` documents the loopback URLs and decider.
+Pi switches model and thinking level per task; the planner connects through an OpenAI-compatible chat-completions endpoint that supports images and tool calls. With **Adaptive model routing** enabled, AirDrive picks the fast tier for short single-intent tasks while keeping the user's primary model for complex, corrective, Guide, or destructive requests; the Settings model remains the primary. The template at `config/airdrive.toml` documents the loopback URLs, decider, and `adaptive_routing` default.
 
 ### Files and logs
 
@@ -406,6 +415,9 @@ Pi switches model and thinking level per task; the planner connects through an O
 | `~/.config/airdrive/pi-agent/` | Pi `models.json` (mode `600`; contains only the loopback service token, no vendor keys) |
 | `~/.airdrive/service_token` | Per-install loopback service Bearer token (mode `600`) |
 | `~/.airdrive/pi-sessions/` | Persistent Pi task sessions (rotated after 12 tasks / 45 min / 24 MB; 6 recent kept; old embedded screenshots pruned after 4 MB) |
+| `~/.airdrive/checkpoints.json` | Resumable task checkpoints and completed-step summaries (typed-text step labels sanitized) |
+| `~/.airdrive/history.json` | Local task history for the History dialog and Rerun (last 50 tasks) |
+| `~/.airdrive/undo_journal.json` | Safe-undo journal for reversible actions and manual undo hints |
 | `~/.airdrive/airdrive.log` | App log (redacted, rotated at 2 MiB, mode `600` on POSIX) |
 | `~/.airdrive/launch.log` | Linux launcher stdout/stderr when started in the background |
 | `~/airdrive-services/` | Loopback service source, `.venv`, models, `server.pid`, and `services.log` / `services.log.err` |
@@ -419,7 +431,9 @@ Pi switches model and thinking level per task; the planner connects through an O
 | `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for an X11 `XGrabKey` error and confirm you are in an Xorg session. |
 | Model switch seems ignored mid-task, or fails after choosing another model | Pending switch/download is queued behind the task, or weights failed to download | It downloads missing weights first and applies after the current task finishes (Cohere takes longer to reload). A failed switch keeps the old model running, resyncs Settings, and reports why in the persistent error card. |
 | MiMo returns stray text or no transcript; PTT never finishes while held | Dead microphone endpoint delivering digital silence, or a stale build with silence auto-end | Settings → Microphone should be **Auto** (or pick a working input). AirDrive logs `voice mic: #…` to `~/.airdrive/airdrive.log`; PTT now holds until key release and silent audio is skipped before any cloud STT call. |
-| MiMo misheard a technical word, or transcribes Russian as English | Wrong MiMo tier or missing language hint | AirDrive uses **MiMo v2.6 Pro** with the domain prompt and `config.toml`'s `stt_language` hint. Ensure `stt_language` matches the language you speak (`en`, `ru`, or empty for auto-detect). Thinking/reasoning modes are intentionally off — they were slower and less accurate in testing. |
+| MiMo misheard a technical word, or transcribes Russian as English | Wrong language hint, or a model-specific term never used earlier in the session | AirDrive uses **MiMo v2.6 Pro** with a neutral verbatim prompt, `config.toml`'s `stt_language` hint, and compact session context (recent requests/current task) — there is **no static vocabulary list**. Ensure `stt_language` matches the language you speak (`en`, `ru`, or empty for auto-detect); say the term once in a request or type it so the session knows it. Thinking/reasoning modes are intentionally off — they were slower and less accurate in testing. |
+| MiMo transcribed “open chrome” as “OpenCode” | A stale service from before the static vocabulary was removed | Restart AirDrive (the launcher replaces an older service by build id) or run `server.py --stop` then relaunch. The current neutral prompt contains no vocabulary list and only adds context actually used in this session. |
+| Pause/Undo/History controls seem missing or do nothing | No active task, no reversible action recorded, or no checkpoint yet | Use the footer **Pause/Resume** or `Ctrl + Alt + P`; **Undo** only reverses volume/scroll/window-switch/annotations and reports a manual hint for other actions; **History** is in the header and tray menu. Disabling adaptive routing or resuming a checkpoint is available in Settings/History. |
 | Auto-talk finalizes while thinking mid-sentence | Thinking pause exceeded the endpoint window, or a stale build with the old 0.5 s cutoff | Current builds wait 2.2 s normally and 4.5 s after an unfinished partial (e.g. “draw a…”), merging resumed speech into one utterance. |
 | Agent refuses a click or says it could not locate a control | Duplicate or changed screen targets fail closed by design | Use `show numbers` and `click N`, or restate the exact visible label. |
 | Targeted typing or keys is refused with a focus warning | Live targeted input requires verified accessibility focus on the target field; focus moved or could not be confirmed | Click the field or target app first, retry with a fresh `control_id`/label/`x,y`, or omit the target arguments to type or press keys into the current focus. |
@@ -486,9 +500,22 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 Dependencies are pinned in `requirements.txt`. `dxcam==0.3.0` is a Windows-only dependency used for optional DXGI capture: if it is missing or fails, AirDrive automatically falls back to `mss`. `mss` remains the capture backend on Linux X11, and Linux-only dependencies (`python-xlib`) are marked for `linux`. `comtypes` 1.5.0 is installed on Windows as a transitive dependency of `uiautomation`/`dxcam`.
 
-Test suite: the `tests/test_airdrive_*.py`, Wave 0 `tests/test_w0_*.py`, and Wave 1 `tests/test_w1_*.py` files cover local parsing and system commands, natural label clicks, workflows, adaptive voice endpointing/streaming/PTT pre-roll and mute epochs, OCR/UIA/AT-SPI matching and focus verification, sensitive-window masking, speculative Pi runs with mutation gating, session rotation and repeat/turn limits, consolidated sequence confirmation, settings, safety-gate behavior, engine parity, Pi bridge/harness parity, capsule/orb/overlay rendering, capture efficiency, service build-id/PID/TTL behavior, STT speed, Linux/X11 support, and installer/CI scripts. Both Linux and Windows GitHub Actions workflows run the suite.
+Test suite: the `tests/test_airdrive_*.py`, Wave 0 `tests/test_w0_*.py`, Wave 1 `tests/test_w1_*.py`, and Wave 2 `tests/test_w2_*.py` files cover local parsing and system commands, natural label clicks, workflows, adaptive voice endpointing/streaming/PTT pre-roll and mute epochs, OCR/UIA/AT-SPI matching and focus verification, sensitive-window masking, speculative Pi runs with mutation gating, session rotation and repeat/turn limits, consolidated sequence confirmation, outcome verification and sequence recovery, checkpoints/pause/undo/history, adaptive routing, multi-monitor/DPI coordinate mapping, STT session context and neutral MiMo prompting, settings, safety-gate behavior, engine parity, Pi bridge/harness parity, capsule/orb/overlay rendering, capture efficiency, service build-id/PID/TTL behavior, STT speed, Linux/X11 support, and installer/CI scripts. Both Linux and Windows GitHub Actions workflows run the suite.
 
-On Windows, the current local suite reports **513 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
+### Benchmark suite
+
+```powershell
+# Offline deterministic regression (59 scenarios, 11 categories; no network/model calls/live input)
+.\.venv\Scripts\python.exe -m airdrive.benchmarks
+.\.venv\Scripts\python.exe -m airdrive.benchmarks --markdown --out bench-report.md
+.\.venv\Scripts\python.exe -m airdrive.benchmarks --fail-under 0.95
+# Real desktop prompts for manual/live evaluation
+.\.venv\Scripts\python.exe -m airdrive.benchmarks --list-live
+```
+
+`airdrive bench-suite` (alias `benchmark`) runs the same catalog: each case executes real local parsers, routing, verification, checkpoint/undo, safety and coordinate helpers; latency budgets are enforced per case. The suite is an **offline regression signal** — it does not measure live model quality, real desktop input, token cost, or cloud latency; the separate `--list-live` prompts are for that manual evaluation.
+
+On Windows, the current local suite reports **606 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
 
 ## Credits and license
 

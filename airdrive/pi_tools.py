@@ -23,6 +23,7 @@ from typing import Any
 from airdrive.core.commands import Command, parse_line, quote
 
 from . import ocr, open_targets
+from .verification import verify_action, verify_expectations
 
 
 class ToolError(RuntimeError):
@@ -30,6 +31,8 @@ class ToolError(RuntimeError):
 
 
 HOVER_DWELL_S = 0.7
+VERIFY_SETTLE_S = 0.12
+VERIFY_RETRY_SETTLE_S = 0.18
 _SPECULATIVE_ALLOWED = frozenset(
     {
         "desktop_observe",
@@ -37,6 +40,7 @@ _SPECULATIVE_ALLOWED = frozenset(
         "desktop_point",
         "desktop_wait",
         "desktop_answer",
+        "desktop_verify",
     }
 )
 
@@ -321,6 +325,7 @@ class PiToolHost:
         self.dry_run = mode == "dry-run"
         self.live = mode == "drive" and not self.guide
         self.display = getattr(engine, "display", None)
+        self._last_frame: Any = None
         self.bridge = engine.bridge
         self._refs: dict[str, ControlRef] = {}
         self._ref_order: list[str] = []
@@ -345,6 +350,7 @@ class PiToolHost:
             "desktop_wait": self.desktop_wait,
             "desktop_hover": self.desktop_hover,
             "desktop_screenshot": self.desktop_screenshot,
+            "desktop_verify": self.desktop_verify,
             "desktop_sequence": self.desktop_sequence,
         }
 
@@ -412,10 +418,19 @@ class PiToolHost:
         )
 
     # ---------------- dispatch ----------------
+    async def _wait_if_paused(self) -> None:
+        fn = getattr(self.engine, "_wait_if_paused", None)
+        if not callable(fn):
+            return
+        outcome = fn()
+        if hasattr(outcome, "__await__"):
+            await outcome
+
     async def call(self, name: str, args: Any, tool_call_id: str = "") -> dict[str, Any]:
         self.tool_calls += 1
         args = args if isinstance(args, dict) else {}
         try:
+            await self._wait_if_paused()
             self._check_alive()
             self._check_speculative(str(name), args)
             fn = self._dispatch.get(str(name))
@@ -457,6 +472,7 @@ class PiToolHost:
         frame = await self.engine._fresh_frame(1.0)
         if frame is None:
             raise ToolError("No screen frame is available yet. Wait briefly and call desktop_observe again.")
+        self._last_frame = frame
         return frame
 
     def _freshness(self, frame) -> dict[str, Any]:
@@ -495,11 +511,30 @@ class PiToolHost:
                 pass
         return out
 
-    def _display_tuple(self) -> tuple[float, float, float, float]:
-        disp = self.display
+    def _display_tuple(
+        self, frame: Any = None
+    ) -> tuple[float, float, float, float]:
+        try:
+            disp = getattr(self.engine, "display", None)
+        except Exception:
+            disp = None
+        if disp is None:
+            source = frame if frame is not None else getattr(self, "_last_frame", None)
+            if source is not None:
+                disp = getattr(source, "display", None)
+        if disp is None:
+            disp = self.display
         if disp is None:
             return (0.0, 0.0, 0.0, 0.0)
-        return (float(disp.x), float(disp.y), float(disp.width_pt), float(disp.height_pt))
+        try:
+            return (
+                float(disp.x),
+                float(disp.y),
+                float(disp.width_pt),
+                float(disp.height_pt),
+            )
+        except Exception:
+            return (0.0, 0.0, 0.0, 0.0)
 
     def _register(self, ref: ControlRef) -> ControlRef:
         self._ref_seq += 1
@@ -679,7 +714,7 @@ class PiToolHost:
         # Ambiguity/fuzzy fallback: collect candidates and only take a clear winner.
         uia_cands = await self._uia_candidates(
             query,
-            display=self._display_tuple(),
+            display=self._display_tuple(frame),
             frame_w=frame.width,
             frame_h=frame.height,
         )
@@ -900,6 +935,7 @@ class PiToolHost:
         self._check_alive()
         self._ensure_mutating()
         await self._gate(cmd, frame, ref)
+        await self._wait_if_paused()
         self._check_alive()
         # A confirmation/risk check can take seconds; re-ground the target on
         # a frame captured after it and fail closed if the control moved.
@@ -948,16 +984,222 @@ class PiToolHost:
                     f"Keyboard focus was lost for {_short(focus_ref.text, 30)!r}; "
                     f"click the field first. Nothing was {action}."
                 )
+        # Pause can be pressed while re-grounding/focus verification runs;
+        # check again immediately before taking the baseline and executing.
+        await self._wait_if_paused()
         self._check_alive()
+        pre_state = None
+        if self.live:
+            # Baseline must be captured now (post gate/pause), not from the
+            # grounding frame captured before a potentially long confirmation.
+            pre_state = await self._capture_verify_state(
+                fresh, with_ocr=(cmd.verb == "type")
+            )
         self.mutated = True
         try:
-            return await self._execute(cmd, fresh)
+            executed = await self._execute(cmd, fresh)
+            return executed, pre_state
         finally:
             if used_uia:
                 await self._invalidate_uia_cache()
 
     def _dry_text(self, text: str) -> str:
         return f"Dry-run (simulated, nothing posted): {text}" if self.dry_run else text
+
+    @staticmethod
+    def _foreground_info_safe() -> dict[str, Any]:
+        try:
+            info = foreground_window_info()
+            return dict(info) if isinstance(info, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _lines_text(lines: Any) -> str:
+        out: list[str] = []
+        for line in lines or ():
+            text = line if isinstance(line, str) else getattr(line, "text", "")
+            if callable(text):
+                try:
+                    text = text()
+                except Exception:
+                    text = ""
+            normalized = " ".join(str(text or "").split())
+            if normalized:
+                out.append(normalized)
+        return "\n".join(out)
+
+    async def _capture_verify_state(self, frame, *, with_ocr: bool = False) -> dict[str, Any]:
+        info = self._foreground_info_safe()
+        ocr_lines: list[Any] = []
+        if with_ocr:
+            try:
+                ocr_lines = list(await self._ocr_lines_for_frame(frame))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ocr_lines = []
+        return {
+            "frame": frame,
+            "info": info,
+            "ocr_lines": ocr_lines,
+            "ocr_text": self._lines_text(ocr_lines) if ocr_lines else "",
+        }
+
+    @staticmethod
+    def _verify_state(
+        frame,
+        info: dict[str, Any] | None = None,
+        ocr_lines: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        lines = list(ocr_lines or [])
+        return {
+            "frame": frame,
+            "info": dict(info or {}),
+            "ocr_lines": lines,
+            "ocr_text": PiToolHost._lines_text(lines) if lines else "",
+        }
+
+    async def _safe_fresh_frame(self):
+        fn = getattr(self.engine, "_fresh_frame", None)
+        if not callable(fn):
+            return None
+        try:
+            frame = fn(1.0)
+            if hasattr(frame, "__await__"):
+                frame = await frame
+            return frame
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+
+    def _run_verify(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        *,
+        extra: dict[str, Any] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = dict(extra or {})
+        if before is not None:
+            if before.get("ocr_text") and "pre_ocr_text" not in merged:
+                merged["pre_ocr_text"] = before.get("ocr_text") or ""
+            if before.get("ocr_lines") and "pre_ocr_lines" not in merged:
+                merged["pre_ocr_lines"] = before.get("ocr_lines") or []
+        if after is not None:
+            if after.get("ocr_text") and "post_ocr_text" not in merged:
+                merged["post_ocr_text"] = after.get("ocr_text") or ""
+            if after.get("ocr_lines") and "post_ocr_lines" not in merged:
+                merged["post_ocr_lines"] = after.get("ocr_lines") or []
+        return verify_action(
+            tool_name,
+            args,
+            (before or {}).get("frame"),
+            (after or {}).get("frame"),
+            (before or {}).get("info") or {},
+            (after or {}).get("info") or {},
+            dry_run=dry_run,
+            extra=merged,
+        )
+
+    async def _record_action_hook(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        details: dict[str, Any],
+        verification: dict[str, Any],
+    ) -> None:
+        fn = getattr(self.engine, "_record_action", None)
+        if not callable(fn):
+            return
+        try:
+            outcome = fn(
+                tool_name,
+                copy.deepcopy(args),
+                copy.deepcopy(details),
+                copy.deepcopy(verification),
+            )
+            if hasattr(outcome, "__await__"):
+                await outcome
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _finish_mutation(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        result: dict[str, Any],
+        before: dict[str, Any] | None = None,
+        *,
+        after: dict[str, Any] | None = None,
+        ocr: bool = False,
+        extra: dict[str, Any] | None = None,
+        settled: bool = False,
+    ) -> dict[str, Any]:
+        verification: dict[str, Any]
+        try:
+            if self.dry_run or not self.live:
+                verification = self._run_verify(tool_name, args, None, None, dry_run=True)
+            else:
+                if after is None:
+                    if not settled:
+                        await asyncio.sleep(VERIFY_SETTLE_S)
+                    after = await self._capture_verify_state(
+                        await self._safe_fresh_frame(), with_ocr=ocr
+                    )
+                verification = self._run_verify(tool_name, args, before, after, extra=extra)
+                if (
+                    not settled
+                    and verification.get("status") != "verified"
+                    and not verification.get("changed")
+                ):
+                    await asyncio.sleep(VERIFY_RETRY_SETTLE_S)
+                    retry_after = await self._capture_verify_state(
+                        await self._safe_fresh_frame(), with_ocr=ocr
+                    )
+                    verification = self._run_verify(
+                        tool_name, args, before, retry_after, extra=extra
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            verification = {
+                "status": "unverified",
+                "method": "unavailable",
+                "changed": False,
+                "diff": 0.0,
+                "hint": "verification unavailable — call desktop_verify or desktop_observe before retrying.",
+            }
+        try:
+            if not isinstance(result.get("details"), dict):
+                result["details"] = {}
+            result["details"]["verification"] = verification
+            if verification.get("status") != "verified":
+                hint = str(
+                    verification.get("hint")
+                    or "no visible change detected — call desktop_verify or desktop_observe before retrying."
+                )
+                text = str(result.get("text") or "")
+                suffix = " Verification: " + hint
+                if not text.endswith(suffix):
+                    result["text"] = text + suffix
+        except Exception:
+            pass
+        try:
+            await self._record_action_hook(
+                tool_name, args, result.get("details") or {}, verification
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        return result
 
     # ---------------- tools ----------------
     async def desktop_observe(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1009,6 +1251,74 @@ class PiToolHost:
             result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
         return result
 
+    async def desktop_verify(self, args: dict[str, Any]) -> dict[str, Any]:
+        expectations: dict[str, str] = {}
+        for key in ("expect_text", "expect_absent_text", "expect_app", "expect_title"):
+            if key not in args or args.get(key) is None:
+                continue
+            value = args.get(key)
+            if not isinstance(value, str):
+                raise ToolError(f"{key} must be a string.")
+            if not value.strip():
+                raise ToolError(f"{key} must be a non-empty string.")
+            expectations[key] = value
+        if not expectations:
+            raise ToolError(
+                "Provide at least one expectation: expect_text, expect_absent_text, expect_app or expect_title."
+            )
+        include_image = args.get("include_image", False)
+        if include_image is None:
+            include_image = False
+        if not isinstance(include_image, bool):
+            raise ToolError("include_image must be a boolean.")
+        frame = await self._fresh_frame()
+        lines = await self._ocr_lines_for_frame(frame)
+        win = self._foreground_info_safe()
+        outcome = verify_expectations(
+            ocr_lines=lines,
+            ocr_text=self._lines_text(lines),
+            active_app=win.get("app"),
+            window_title=win.get("title"),
+            ocr_count=len(lines),
+            **expectations,
+        )
+        verified = bool(outcome.get("verified"))
+        matches = list(outcome.get("matches") or [])
+        missing = list(outcome.get("missing") or [])
+        total = len(matches) + len(missing)
+        app = win.get("app")
+        title = win.get("title")
+        if verified:
+            text = (
+                f"Verification passed ({len(matches)}/{total}): {', '.join(matches) or 'all expectations matched'}. "
+                f"Active app: {app or 'unknown'}; window: {title or 'unknown'}; OCR lines: {len(lines)}."
+            )
+        else:
+            missing_text = ", ".join(missing) if missing else "expectations"
+            text = (
+                f"Verification failed ({len(matches)}/{total}); missing: {missing_text}. "
+                f"Active app: {app or 'unknown'}; window: {title or 'unknown'}; OCR lines: {len(lines)}. "
+                "Call desktop_observe to inspect the screen before retrying."
+            )
+        result: dict[str, Any] = {
+            "text": text,
+            "details": {
+                "verified": verified,
+                "status": outcome.get("status"),
+                "matches": matches,
+                "missing": missing,
+                "active_app": app,
+                "window_title": title,
+                "ocr_lines": len(lines),
+                "freshness": self._freshness(frame),
+            },
+            "isError": False,
+        }
+        if include_image:
+            data = base64.b64encode(bytes(frame.jpeg)).decode("ascii")
+            result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
+        return result
+
     async def desktop_find_control(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query") or "").strip()
         if not query:
@@ -1023,7 +1333,7 @@ class PiToolHost:
         role_norm = role.lower().replace("control", "")
         uia_cands = await self._uia_candidates(
             query,
-            display=self._display_tuple(),
+            display=self._display_tuple(frame),
             frame_w=int(frame.width),
             frame_h=int(frame.height),
         )
@@ -1186,16 +1496,17 @@ class PiToolHost:
         if count > 1:
             line += f" x{count}"
         cmd = self._parse(line, frame)
-        await self._mutate(cmd, frame, ref)
+        _, pre = await self._mutate(cmd, frame, ref)
         noun = "Right-clicked" if button == "right" else ("Double-clicked" if count == 2 else "Clicked")
         target_text = ref.text if ref.source != "coords" else f"({ix},{iy})"
         summary = f"{noun} {_short(target_text, 30)}"
         self.last_summary = summary
-        return {
+        result = {
             "text": self._dry_text(f"{summary} at ({ix},{iy})."),
             "details": {"target": self._as_details(ref), "button": button, "count": count, "live": self.live},
             "isError": False,
         }
+        return await self._finish_mutation("desktop_click", args, result, pre)
 
     async def desktop_drag(self, args: dict[str, Any]) -> dict[str, Any]:
         frame = await self._fresh_frame()
@@ -1217,14 +1528,15 @@ class PiToolHost:
             f"{int(round(x2))} {int(round(y2))}"
         )
         cmd = self._parse(line, frame)
-        await self._mutate(cmd, frame, start, end_ref=end)
+        _, pre = await self._mutate(cmd, frame, start, end_ref=end)
         summary = f"Dragged from {_short(start.text, 20)} to {_short(end.text, 20)}"
         self.last_summary = summary
-        return {
+        result = {
             "text": self._dry_text(summary + "."),
             "details": {"from": self._as_details(start), "to": self._as_details(end), "live": self.live},
             "isError": False,
         }
+        return await self._finish_mutation("desktop_drag", args, result, pre)
 
     async def desktop_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
         self._ensure_mutating()
@@ -1274,15 +1586,16 @@ class PiToolHost:
         ax, ay = anchor.center
         ix, iy = int(round(ax)), int(round(ay))
         cmd = self._parse(f"scroll {ix} {iy} {dx} {dy}", frame)
-        await self._mutate(cmd, frame, None if not has_anchor else anchor)
+        _, pre = await self._mutate(cmd, frame, None if not has_anchor else anchor)
         what = direction or f"dx={dx},dy={dy}"
         summary = f"Scrolled {what}"
         self.last_summary = summary
-        return {
+        result = {
             "text": self._dry_text(f"{summary} at ({ix},{iy})."),
             "details": {"anchor": self._as_details(anchor), "dx": dx, "dy": dy, "live": self.live},
             "isError": False,
         }
+        return await self._finish_mutation("desktop_scroll", args, result, pre)
 
     # ---------------- focus / hover ----------------
     @staticmethod
@@ -1316,7 +1629,7 @@ class PiToolHost:
         try:
             result = focus_target(
                 payload,
-                display=self._display_tuple(),
+                display=self._display_tuple(frame),
                 frame_w=int(frame.width),
                 frame_h=int(frame.height),
             )
@@ -1362,17 +1675,18 @@ class PiToolHost:
         frame = await self._fresh_frame()
         ref = await self._focus_before_input(args, frame, noun="typed")
         cmd = self._parse(f"type {quote(text)}", frame)
-        await self._mutate(cmd, frame, None, focus_ref=ref)
+        _, pre = await self._mutate(cmd, frame, None, focus_ref=ref)
         summary = f"Typed {len(text)} character{'s' if len(text) != 1 else ''}"
         self.last_summary = summary
         details: dict[str, Any] = {"length": len(text), "live": self.live}
         if ref is not None:
             details["focus_target"] = self._as_details(ref)
-        return {
+        result = {
             "text": self._dry_text(summary + "."),
             "details": details,
             "isError": False,
         }
+        return await self._finish_mutation("desktop_type", args, result, pre, ocr=True)
 
     async def desktop_keys(self, args: dict[str, Any]) -> dict[str, Any]:
         raw = str(args.get("keys") or "").strip()
@@ -1388,17 +1702,18 @@ class PiToolHost:
         if not isinstance(parsed, Command):
             reason = getattr(parsed, "reason", None) or f"unknown key in {raw!r}"
             raise ToolError(str(reason))
-        await self._mutate(parsed, frame, None, focus_ref=ref)
+        _, pre = await self._mutate(parsed, frame, None, focus_ref=ref)
         summary = f"Pressed {keys}"
         self.last_summary = summary
         details: dict[str, Any] = {"keys": keys, "live": self.live}
         if ref is not None:
             details["focus_target"] = self._as_details(ref)
-        return {
+        result = {
             "text": self._dry_text(summary + "."),
             "details": details,
             "isError": False,
         }
+        return await self._finish_mutation("desktop_keys", args, result, pre)
 
     async def _ocr_lines_for_frame(self, frame) -> list[Any]:
         res = await self.engine._read_ocr(frame)
@@ -1440,12 +1755,28 @@ class PiToolHost:
             raise ToolError(
                 f"Target {_short(ref.text, 30)!r} is outside the screenshot; call desktop_observe again."
             )
-        pre_lines = await self._ocr_lines_for_frame(frame)
-        pre_near = {text.casefold() for _, text in self._lines_near_point(pre_lines, ix, iy)}
         cmd = self._parse(f"move {ix} {iy}", frame)
         await self._gate(cmd, frame, ref)
+        await self._wait_if_paused()
         self._check_alive()
-        res = await self.executor.execute(cmd, frame)
+        # Gate/confirmation can take seconds; take the baseline after it on a
+        # fresh frame, and re-ground the hover target before moving.
+        fresh = await self._fresh_frame()
+        ref = await self._reground_ref(ref, fresh)
+        cx, cy = ref.center
+        ix, iy = int(round(cx)), int(round(cy))
+        if not (0 <= ix < int(fresh.width) and 0 <= iy < int(fresh.height)):
+            raise ToolError(
+                f"Target {_short(ref.text, 30)!r} is outside the fresh screenshot; call desktop_observe again."
+            )
+        pre_lines = await self._ocr_lines_for_frame(fresh)
+        pre_info = self._foreground_info_safe()
+        pre_near = {text.casefold() for _, text in self._lines_near_point(pre_lines, ix, iy)}
+        pre = self._verify_state(fresh, pre_info, pre_lines)
+        await self._wait_if_paused()
+        self._check_alive()
+        cmd = self._parse(f"move {ix} {iy}", fresh)
+        res = await self.executor.execute(cmd, fresh)
         if res.error:
             raise ToolError(str(res.error))
         self.mutated = True
@@ -1458,6 +1789,7 @@ class PiToolHost:
             await asyncio.sleep(min(0.05, remaining))
         post_frame = await self._fresh_frame()
         post_lines = await self._ocr_lines_for_frame(post_frame)
+        post_info = self._foreground_info_safe()
         new_texts: list[str] = []
         seen: set[str] = set()
         for _dist, text in self._lines_near_point(post_lines, ix, iy):
@@ -1476,7 +1808,7 @@ class PiToolHost:
             text = f"{summary} for {int(HOVER_DWELL_S * 1000)} ms; tooltip: {tooltip}"
         else:
             text = f"{summary} for {int(HOVER_DWELL_S * 1000)} ms; no new tooltip appeared."
-        return {
+        result = {
             "text": text,
             "details": {
                 "target": self._as_details(ref),
@@ -1487,6 +1819,16 @@ class PiToolHost:
             },
             "isError": False,
         }
+        post = self._verify_state(post_frame, post_info, post_lines)
+        return await self._finish_mutation(
+            "desktop_hover",
+            args,
+            result,
+            pre,
+            after=post,
+            extra={"tooltip": tooltip},
+            settled=True,
+        )
 
     async def desktop_open(self, args: dict[str, Any]) -> dict[str, Any]:
         target = str(args.get("target") or "").strip()
@@ -1496,7 +1838,7 @@ class PiToolHost:
             raise ToolError("target is too long (200 characters max).")
         frame = await self._fresh_frame()
         cmd = self._parse(f"open {quote(target)}", frame)
-        await self._mutate(cmd, frame, None)
+        _, pre = await self._mutate(cmd, frame, None)
         if self.live:
             # Let the shell/app register its window before reporting state.
             deadline = time.monotonic() + 0.45
@@ -1509,11 +1851,12 @@ class PiToolHost:
             extra = ""
         summary = f"Opened {_short(target, 30)}"
         self.last_summary = summary
-        return {
+        result = {
             "text": self._dry_text(summary + "." + extra),
             "details": {"target": target, "live": self.live},
             "isError": False,
         }
+        return await self._finish_mutation("desktop_open", args, result, pre)
 
     async def desktop_draw(self, args: dict[str, Any]) -> dict[str, Any]:
         frame = await self._fresh_frame()
@@ -1949,11 +2292,38 @@ class PiToolHost:
                 retained[i] = {key: val for key, val in res.items() if key != "images"}
                 step_ok = not bool(res.get("isError"))
                 text = str(res.get("text") or "")
+                step_details = res.get("details")
+                verification = (
+                    copy.deepcopy(step_details["verification"])
+                    if isinstance(step_details, dict)
+                    and isinstance(step_details.get("verification"), dict)
+                    else None
+                )
                 rec: dict[str, Any] = {"index": i, "tool": tool, "ok": step_ok, "text": text}
+                unverified_stop = bool(
+                    step_ok
+                    and stop_on_error
+                    and self.live
+                    and not self.dry_run
+                    and isinstance(verification, dict)
+                    and verification.get("status") == "unverified"
+                    and verification.get("method") != "dry-run"
+                )
+                if verification is not None:
+                    rec["verification"] = verification
                 if not step_ok:
                     err = (res.get("details") or {}).get("error")
                     if err:
                         rec["error"] = str(err)
+                elif unverified_stop:
+                    # Never continue a sequence into the next mutating step when
+                    # the previous action's outcome could not be confirmed.
+                    step_ok = False
+                    rec["ok"] = False
+                    rec["unverified"] = True
+                    rec["error"] = str(
+                        verification.get("hint") or "action outcome unverified; remaining steps stopped."
+                    )
                 if res.get("images"):
                     rec["images_omitted"] = len(res.get("images") or [])
                 records.append(rec)
@@ -1983,7 +2353,12 @@ class PiToolHost:
                 "confirmation declined; remaining steps aborted."
             )
         elif stopped:
-            head = f"Sequence stopped at step {records[-1]['index']} of {len(plan)}: {records[-1]['tool']} failed."
+            last_rec = records[-1] if records else {}
+            why = "outcome unverified" if last_rec.get("unverified") else "failed"
+            head = (
+                f"Sequence stopped at step {last_rec.get('index', 0)} of {len(plan)}: "
+                f"{last_rec.get('tool', 'step')} {why}."
+            )
         else:
             failed = sum(1 for r in records if not r["ok"])
             head = f"Sequence finished with {failed} failed step(s) out of {len(plan)}."

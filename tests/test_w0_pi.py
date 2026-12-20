@@ -381,7 +381,9 @@ def test_mutate_revalidates_on_fresh_frame_and_executes_fresh_coords():
         assert (cmd.args["x"], cmd.args["y"]) == (160, 226)
         assert cmd.raw == "click 160 226"
         # Executed against the frame fetched after the gate, not the build-time frame.
-        assert frame.seq == engine.frame_calls == 3
+        # (Outcome verification fetches additional post-action frames.)
+        assert frame.seq == 3
+        assert engine.frame_calls >= 3
         # UIA cache is cleared before and after post-gate revalidation so a
         # fast-path snapshot cannot replay pre-gate target coordinates.
         assert engine._uia_svc.invalidate_calls == 2
@@ -421,7 +423,8 @@ def test_mutate_regrounds_both_drag_endpoints_after_gate():
         assert (cmd.args["x1"], cmd.args["y1"]) == (170, 136)
         assert (cmd.args["x2"], cmd.args["y2"]) == (580, 466)
         assert cmd.raw == "drag 170 136 580 466"
-        assert frame.seq == engine.frame_calls == 2
+        assert frame.seq == 2
+        assert engine.frame_calls >= 2
 
     asyncio.run(go())
 

@@ -17,10 +17,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
 from collections import deque
+
+try:
+    from airdrive.core.act.mapping import frame_to_screen, frame_to_screen_rect
+except ImportError:  # standalone script under /usr/bin/python3: add package root
+    _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _PACKAGE_ROOT not in sys.path:
+        sys.path.insert(0, _PACKAGE_ROOT)
+    from airdrive.core.act.mapping import frame_to_screen, frame_to_screen_rect
 
 _EXCLUDED_ROLES = {"application", "frame", "window", "unknown"}
 _SUPPORTED_ROLES = {
@@ -395,14 +404,8 @@ def _point_candidates(data: dict, display, frame_w: int, frame_h: int):
     if not data.get("has_rect"):
         return []
     px, py = float(data["x"]), float(data["y"])
-    try:
-        dx, dy, dw, dh = (float(v) for v in display)
-    except Exception:
-        dx = dy = dw = dh = 0.0
-    fw, fh = float(frame_w), float(frame_h)
-    if dw > 0 and dh > 0 and fw > 0 and fh > 0:
-        return [(dx + px * dw / fw, dy + py * dh / fh)]
-    return [(px, py)]
+    point = frame_to_screen(px, py, display, frame_w, frame_h)
+    return [point if point is not None else (px, py)]
 
 
 def _row_contains_point(row: dict, point) -> bool:
@@ -422,14 +425,8 @@ def _ref_to_screen(data: dict, display, frame_w: int, frame_h: int):
     x, y = float(data["x"]), float(data["y"])
     w = float(data["w"]) if data.get("w") is not None else 0.0
     h = float(data["h"]) if data.get("h") is not None else 0.0
-    try:
-        dx, dy, dw, dh = (float(v) for v in display)
-    except Exception:
-        dx = dy = dw = dh = 0.0
-    fw, fh = float(frame_w), float(frame_h)
-    if dw > 0 and dh > 0 and fw > 0 and fh > 0:
-        return (dx + x * dw / fw, dy + y * dh / fh, w * dw / fw, h * dh / fh)
-    return (x, y, w, h)
+    rect = frame_to_screen_rect((x, y, w, h), display, frame_w, frame_h)
+    return rect if rect is not None else (x, y, w, h)
 
 
 def _rect_candidates(data: dict, display, frame_w: int, frame_h: int):

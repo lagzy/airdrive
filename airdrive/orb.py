@@ -313,6 +313,51 @@ def draw_icon(painter: QPainter, kind: str, rect: QRectF, color: Any, stroke: fl
             QRectF(ox + 0.27 * s, oy + 0.27 * s, 0.46 * s, 0.46 * s), 0.10 * s, 0.10 * s
         )
         painter.restore()
+    elif kind == "pause":
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        for ux in (0.365, 0.635):
+            painter.drawRoundedRect(
+                QRectF(ox + (ux - 0.065) * s, oy + 0.22 * s, 0.13 * s, 0.56 * s),
+                0.055 * s,
+                0.055 * s,
+            )
+        painter.restore()
+    elif kind == "play":
+        path = QPainterPath()
+        path.moveTo(P(0.35, 0.20))
+        path.lineTo(P(0.80, 0.50))
+        path.lineTo(P(0.35, 0.80))
+        path.closeSubpath()
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawPath(path)
+        painter.restore()
+    elif kind == "history":
+        box = QRectF(ox + 0.17 * s, oy + 0.17 * s, 0.66 * s, 0.66 * s)
+        arc = QPainterPath()
+        arc.arcMoveTo(box, 135)
+        arc.arcTo(box, 135, -290)
+        painter.drawPath(arc)
+        head = QPainterPath()
+        head.moveTo(P(0.19, 0.36))
+        head.lineTo(P(0.27, 0.22))
+        head.lineTo(P(0.41, 0.28))
+        painter.drawPath(head)
+        painter.drawLine(P(0.5, 0.5), P(0.5, 0.33))
+        painter.drawLine(P(0.5, 0.5), P(0.62, 0.57))
+    elif kind == "undo":
+        path = QPainterPath()
+        path.moveTo(P(0.78, 0.72))
+        path.cubicTo(P(0.78, 0.48), P(0.62, 0.34), P(0.34, 0.34))
+        painter.drawPath(path)
+        head = QPainterPath()
+        head.moveTo(P(0.48, 0.20))
+        head.lineTo(P(0.32, 0.34))
+        head.lineTo(P(0.48, 0.48))
+        painter.drawPath(head)
     elif kind in ("chevron_down", "chevron"):
         path = QPainterPath()
         path.moveTo(P(0.24, 0.38))

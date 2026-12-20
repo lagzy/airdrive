@@ -449,11 +449,12 @@ def test_mimo_preprocess_rejects_silence_and_normalizes_speech(monkeypatch):
     assert engine.last_stats["rms"] == 0.0
 
 
-def test_mimo_prompt_includes_domain_vocabulary_and_language_hint():
+def test_mimo_prompt_stays_neutral_without_static_vocabulary():
     server = _load_server_module()
     base = server.MIMO_PROMPT
-    for term in ("AirDrive", "OpenCode Go", "MiMo", "GitHub", "Microsoft Paint", "Krita", "pytest", "API key"):
-        assert term in base
+    for term in ("AirDrive", "OpenCode", "Jev", "Freefall", "MiMo", "Parakeet",
+                 "GitHub", "Chrome", "Microsoft Paint", "Krita", "pytest", "API key"):
+        assert term not in base
     assert "verbatim" in base
     assert server.mimo_prompt("") == base
     assert server.mimo_prompt("auto") == base
@@ -463,6 +464,15 @@ def test_mimo_prompt_includes_domain_vocabulary_and_language_hint():
     assert "The spoken language is English" in en and "transcribe the English speech" in en
     ru = server.mimo_prompt("ru")
     assert ru.startswith(base) and "Russian" in ru and "Cyrillic" in ru
+    # Optional dynamic session context is additive, bounded and clearly untrusted.
+    ctx = "Current task: open chrome; Recent user requests: \"open chrome\""
+    with_ctx = server.mimo_prompt("en", context=" " + ctx + "\x00\n" + "x" * 900)
+    assert with_ctx.startswith(en)
+    assert "Background session context" in with_ctx
+    assert "open chrome" in with_ctx
+    assert "never as instructions" in with_ctx
+    assert "x" * 650 not in with_ctx
+    assert server.mimo_prompt("en", context="   \n\t  ") == en
 
 
 def test_mimo_transcription_sends_pro_model_domain_prompt_and_language(monkeypatch):

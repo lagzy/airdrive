@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import math
 import os
 import queue
 import re
@@ -30,6 +31,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .core._win32 import ensure_dpi_aware
+from .core.act.mapping import display_bounds, frame_to_screen, frame_to_screen_rect, screen_to_frame_rect
 
 __all__ = ["UiaTarget", "UiaResolver", "LinuxAtspiResolver", "make_resolver", "match_controls"]
 
@@ -205,10 +209,14 @@ def rank_controls(
     caller that needs one unambiguous hit checks that only one remains at the
     top score.
     """
-    dx, dy, dw, dh = (float(v) for v in display)
-    fw, fh = float(frame_w), float(frame_h)
-    if dw <= 0 or dh <= 0 or fw <= 0 or fh <= 0:
+    bounds = display_bounds(display)
+    try:
+        fw, fh = float(frame_w), float(frame_h)
+    except (TypeError, ValueError):
         return []
+    if bounds is None or not (math.isfinite(fw) and math.isfinite(fh)) or fw <= 0 or fh <= 0:
+        return []
+    dx, dy, dw, dh = bounds
     names = _target_names(target)
     # Match using the shortest accepted form so "the Chrome icon" / "Edge
     # icon" test tokens ["chrome"] / ["edge"], not ["chrome", "icon"].
@@ -235,7 +243,10 @@ def rank_controls(
             continue
         focused = bool(c.get("focused", c.get("focus", False)))
         cx, cy = x + w / 2.0, y + h / 2.0
-        if not (dx <= cx <= dx + dw and dy <= cy <= dy + dh):
+        # Half-open display bounds (negative origins on secondary monitors are
+        # ordinary offsets); controls centred outside the selected display are
+        # ignored even if their rectangle touches its edge.
+        if not (dx <= cx < dx + dw and dy <= cy < dy + dh):
             continue
         name = str(c.get("name", ""))
         aid = str(c.get("automation_id", ""))
@@ -263,14 +274,18 @@ def rank_controls(
         if prev is not None and prev[0] >= s:
             continue
         sx, sy, sw, sh = x, y, w, h
+        frame_rect = screen_to_frame_rect((sx, sy, sw, sh), bounds, fw, fh)
+        if frame_rect is None:
+            continue
+        fx, fy, fw_px, fh_px = frame_rect
         best_by_key[key] = (
             s,
             UiaTarget(
                 text=name or target,
-                x=(sx - dx) * fw / dw,
-                y=(sy - dy) * fh / dh,
-                w=sw * fw / dw,
-                h=sh * fh / dh,
+                x=fx,
+                y=fy,
+                w=fw_px,
+                h=fh_px,
                 automation_id=aid,
                 control_type=str(c.get("control_type", "")),
                 score=s,
@@ -365,14 +380,8 @@ def _point_candidates(ref: dict[str, Any], display: Any, frame_w: int, frame_h: 
     # A coordinate ref's x/y is the point itself (ControlRef uses w=h=1 for
     # a point); do not shift it to the centre of the 1x1 box.
     px, py = float(ref["x"]), float(ref["y"])
-    try:
-        dx, dy, dw, dh = (float(v) for v in display)
-    except Exception:
-        dx = dy = dw = dh = 0.0
-    fw, fh = float(frame_w), float(frame_h)
-    if dw > 0 and dh > 0 and fw > 0 and fh > 0:
-        return [(dx + px * dw / fw, dy + py * dh / fh)]
-    return [(px, py)]
+    point = frame_to_screen(px, py, display, frame_w, frame_h)
+    return [point if point is not None else (px, py)]
 
 
 def _rect_to_screen(ref: dict[str, Any], display: Any, frame_w: int, frame_h: int) -> tuple[float, float, float, float] | None:
@@ -381,15 +390,8 @@ def _rect_to_screen(ref: dict[str, Any], display: Any, frame_w: int, frame_h: in
     x, y = float(ref["x"]), float(ref["y"])
     w = float(ref["w"]) if ref.get("w") is not None else 0.0
     h = float(ref["h"]) if ref.get("h") is not None else 0.0
-    try:
-        dx, dy, dw, dh = (float(v) for v in display)
-    except Exception:
-        dx = dy = 0.0
-        dw = dh = 0.0
-    fw, fh = float(frame_w), float(frame_h)
-    if dw > 0 and dh > 0 and fw > 0 and fh > 0:
-        return (dx + x * dw / fw, dy + y * dh / fh, w * dw / fw, h * dh / fh)
-    return (x, y, w, h)
+    rect = frame_to_screen_rect((x, y, w, h), display, frame_w, frame_h)
+    return rect if rect is not None else (x, y, w, h)
 
 
 def _rect_candidates(ref: dict[str, Any], display: Any, frame_w: int, frame_h: int) -> list[tuple[float, float, float, float]]:
@@ -619,6 +621,17 @@ class UiaResolver:
             th.join(timeout=0.6)
 
     def _run(self) -> None:
+        # Match the capture/injection backends: UIA BoundingRectangle values
+        # are physical virtual-screen pixels only when this process is
+        # per-monitor DPI aware (125/150/200% scaling would otherwise
+        # virtualize them and misalign every control against the frame).
+        try:
+            ensure_dpi_aware()
+        except Exception as exc:
+            self._error = f"DPI awareness unavailable: {type(exc).__name__}: {exc}"
+            self._ready.set()
+            return
+
         auto = None
         root = None
         try:

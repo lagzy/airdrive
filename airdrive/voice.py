@@ -12,6 +12,7 @@ import threading
 import time
 from typing import AsyncIterator, Callable
 
+from airdrive.core.audio import session_context as stt_session_context
 from airdrive.core.audio.early import early_enabled
 from airdrive.core.audio.sources import (
     input_device_label,
@@ -75,6 +76,7 @@ class VoiceController:
         stt=None,
         fast_intent=None,
         fast_stop=None,
+        context_provider=None,
     ):
         self.cfg = cfg
         self.decider = decider
@@ -91,6 +93,13 @@ class VoiceController:
         self._stt = stt
         self.fast_intent = fast_intent
         self.fast_stop = fast_stop
+        # Dynamic session context (recent finalized user requests + active
+        # task) for cloud STT such as MiMo. No static vocabulary list; only
+        # what actually happened in this session is attached per request.
+        self.context_provider = context_provider
+        self._memory_context = (
+            stt_session_context.SESSION_CONTEXT if context_provider is None else None
+        )
         # Push-to-talk pre-roll ring and release tail (see set_ptt_held).
         self._ptt_tracking = False
         self._ptt_held = False
@@ -418,6 +427,15 @@ class VoiceController:
                 except (asyncio.CancelledError, Exception):
                     pass
 
+    async def _on_final_with_context(self, text: str) -> None:
+        """Remember this finalized utterance for the next STT request, then emit."""
+        if self._memory_context is not None:
+            try:
+                self._memory_context.remember_user_text(text)
+            except Exception:
+                pass
+        await self._emit(self.on_final, text)
+
     def _make_pipeline(self, stt) -> VoicePipeline:
         return VoicePipeline(
             stt,
@@ -437,7 +455,7 @@ class VoiceController:
             # to the energy VAD when sherpa_onnx or silero_vad.onnx is missing.
             vad_kind="silero",
             on_intent=self.on_intent,
-            on_final=self.on_final,
+            on_final=self._on_final_with_context,
             on_partial=self.on_partial,
             on_processing=self.on_processing,
             late_partials=self.late_partials,
@@ -468,7 +486,14 @@ class VoiceController:
         stt = self._stt
         if stt is None:
             try:
-                stt = make_stt(self.cfg.stt, self.cfg)
+                provider = self.context_provider or stt_session_context.current_text
+                try:
+                    stt = make_stt(self.cfg.stt, self.cfg, context_provider=provider)
+                except TypeError:
+                    stt = make_stt(self.cfg.stt, self.cfg)
+                    setter = getattr(stt, "set_context_provider", None)
+                    if callable(setter):
+                        setter(provider)
             except Exception as exc:
                 await self._error(f"stt: {exc}")
                 return
