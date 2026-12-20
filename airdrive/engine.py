@@ -22,6 +22,7 @@ import threading
 import time
 import traceback
 from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 from io import BytesIO
@@ -51,7 +52,7 @@ from airdrive.core.safety import KillSwitch, SafetyGate
 from airdrive.core.tasks import TaskStore
 from airdrive.core.telemetry import Telemetry
 
-from . import fastpath, ocr, open_targets, services, uia, workflows
+from . import fastpath, ocr, open_targets, services, uia, verification, workflows
 from .checkpoints import CheckpointStore, RESUMABLE_STATUSES, UndoEntry, UndoJournal
 from .history import TaskHistory
 from .llm import (
@@ -85,6 +86,96 @@ _VOICE_STOP_RE = re.compile(
     r"cancel(?:\s+(?:that|it|this))?|abort|halt|never\s*mind|forget\s+it)[.!?, ]*$",
     re.IGNORECASE,
 )
+# Whole-utterance spoken answers to a pending GUI confirmation. Only explicit
+# bare answers count; anything else is ambiguity and must leave the prompt
+# untouched.
+_VOICE_CONFIRM_AFFIRMATIVE = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "sure",
+        "ok",
+        "okay",
+        "approve",
+        "go ahead",
+        "confirm",
+        "yes please",
+        "go ahead please",
+        "yes go ahead",
+        "okay go ahead",
+        "ok go ahead",
+        "да",
+        "подтверждаю",
+        "да подтверждаю",
+        "да пожалуйста",
+    }
+)
+_VOICE_CONFIRM_NEGATIVE = frozenset(
+    {
+        "no",
+        "nope",
+        "cancel",
+        "stop",
+        "deny",
+        "нет",
+        "no thanks",
+        "no thank you",
+        "нет спасибо",
+    }
+)
+_VOICE_CONFIRM_CORRECTION_RE = re.compile(
+    r"^\s*(?:no|nope|нет)\s*[,;:\-–—]\s*(.+?)\s*$",
+    re.IGNORECASE | re.UNICODE,
+)
+_CONFIRM_HIGH_RISK_KEYS = (
+    "requires_physical",
+    "high",
+    "high_risk",
+    "is_high_risk",
+    "risk",
+    "risk_high",
+    "physical",
+)
+
+
+def _norm_confirm_utterance(text: str) -> str:
+    s = str(text or "").strip().casefold().replace("ё", "е")
+    s = re.sub(r"[.!?…,;:]+$", "", s).strip()
+    s = re.sub(r"[,;:]+", " ", s)
+    return " ".join(s.split())
+
+
+def _classify_voice_confirmation(text: str) -> tuple[str, str]:
+    """Classify a whole utterance as a confirmation answer or ambiguity.
+
+    Returns ``("approve", "")``, ``("deny", "")``, ``("deny_correct", text)``
+    for ``"no, <correction>"``, or ``("ambiguous", "")``. Only whole-utterance
+    explicit answers match; extra words are ambiguous unless they are a
+    leading negative followed by a correction.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return "ambiguous", ""
+    m = _VOICE_CONFIRM_CORRECTION_RE.match(raw)
+    if m is not None:
+        correction = m.group(1).strip().strip(" .,!?;:")
+        if correction:
+            return "deny_correct", correction
+    norm = _norm_confirm_utterance(raw)
+    if not norm:
+        return "ambiguous", ""
+    base = norm
+    for tail in (" пожалуйста", " please"):
+        if base.endswith(tail):
+            base = base[: -len(tail)].strip()
+            break
+    if norm in _VOICE_CONFIRM_AFFIRMATIVE or base in _VOICE_CONFIRM_AFFIRMATIVE:
+        return "approve", ""
+    if norm in _VOICE_CONFIRM_NEGATIVE or base in _VOICE_CONFIRM_NEGATIVE:
+        return "deny", ""
+    return "ambiguous", ""
 # Local on-device speech models installed under airdrive-services/models.
 STT_MODELS = {
     "cohere": {
@@ -275,6 +366,24 @@ class _PendingInput:
 
     def __init__(self, text: str) -> None:
         self.text = text
+
+
+@dataclass
+class _PendingConfirm:
+    """One live GUI confirmation invocation, bound by a monotonic id."""
+
+    id: int
+    future: asyncio.Future
+    shown_at: float
+    text: str = ""
+    reason: str = ""
+    kind: str = "command"
+    risk_flags: tuple[str, ...] = ()
+    shown_voice_gen: int = 0
+
+    @property
+    def high_risk(self) -> bool:
+        return bool(self.risk_flags)
 
 
 def humanize_cmd(cmd) -> str:
@@ -704,9 +813,14 @@ class AirDriveEngine:
         self._active_monitor: UserInputMonitor | None = None
         self._active_executor: AirDriveExecutor | None = None
         self._confirm_fut: asyncio.Future | None = None
+        self._pending_confirm: _PendingConfirm | None = None
+        self._confirm_seq = 0
         self._pending_inputs: list[_PendingInput] = []
         self._last_voice_steer: tuple[str, float] | None = None
         self._voice_processing_on = False
+        self._voice_utterance_started_at: float | None = None
+        self._voice_processing_started_at: float | None = None
+        self._voice_utterance_gen = 0
         self._steps: list[dict] = []
         self._last_step: dict | None = None
         self._voice: VoiceController | None = None
@@ -2706,7 +2820,23 @@ class AirDriveEngine:
     def _voice_processing(self, active: bool) -> None:
         """After speech ends, show orb/panel "Processing…" while the final
         STT + intent decision run (before a task starts or it is ignored)."""
-        self._voice_processing_on = bool(active)
+        active = bool(active)
+        if active:
+            now = time.monotonic()
+            if (
+                self._voice_utterance_started_at is None
+                and self._voice_processing_started_at is None
+            ):
+                self._voice_utterance_gen += 1
+            if self._voice_processing_started_at is None:
+                self._voice_processing_started_at = now
+            if self._voice_utterance_started_at is None:
+                self._voice_utterance_started_at = now
+        else:
+            # The final consumed this utterance; clear any leftover stamp.
+            self._voice_processing_started_at = None
+            self._voice_utterance_started_at = None
+        self._voice_processing_on = active
         if active:
             self._voice_ok = True
         if self._shutdown_requested or self._task_active:
@@ -2727,6 +2857,13 @@ class AirDriveEngine:
         text = " ".join((text or "").split())
         if text and not self._shutdown_requested:
             self._voice_ok = True
+            if (
+                self._voice_utterance_started_at is None
+                and self._voice_processing_started_at is None
+            ):
+                self._voice_utterance_gen += 1
+            if self._voice_utterance_started_at is None:
+                self._voice_utterance_started_at = time.monotonic()
             self.bridge.transcript.emit("partial", text)
 
     @staticmethod
@@ -3037,6 +3174,11 @@ class AirDriveEngine:
         if getattr(self, "_shutdown_requested", False):
             self._reset_fast_intent_state()
             return False
+        # A pending confirmation owns the next utterance; never act on a
+        # partial while it is open.
+        if self._current_pending_confirm() is not None:
+            self._reset_fast_intent_state()
+            return False
         text = (text or "").strip()
         if not text:
             self._reset_fast_intent_state()
@@ -3115,12 +3257,15 @@ class AirDriveEngine:
         """Spoken stop from a partial/final transcript bypasses the decider."""
         if getattr(self, "_shutdown_requested", False):
             return False
-        if not self._task_active:
+        pending = self._current_pending_confirm()
+        if not self._task_active and pending is None:
             return False
         if not self._is_voice_stop(text):
             return False
         self._reset_fast_intent_state()
         self._clear_coalesced_steer()
+        if pending is not None:
+            self._resolve_confirm(pending, False)
         self._note_voice_partial_handled(text)
         self._log(f"voice stop: {self._utterance_tag(text)}")
         try:
@@ -3136,6 +3281,19 @@ class AirDriveEngine:
         self._reset_fast_intent_state()
         self.bridge.transcript.emit("you", text)
         self._log(f"voice intent: {self._utterance_tag(text)}")
+        pending = self._current_pending_confirm()
+        if pending is not None:
+            if self._is_voice_stop(text):
+                self._clear_coalesced_steer()
+                self._resolve_confirm(pending, False)
+                self._note_voice_partial_handled(text)
+                self._log(f"voice stop intent: {self._utterance_tag(text)}")
+                if self._task_active:
+                    self.stop_task()
+                return
+            # Wait for the final transcript: it alone decides approve/deny for
+            # the pending confirmation; a partial never steers the task.
+            return
         if self._task_active:
             if self._is_voice_stop(text):
                 self._clear_coalesced_steer()
@@ -3182,6 +3340,24 @@ class AirDriveEngine:
         text = (text or "").strip()
         if not text or self._shutdown_requested:
             return
+        # Snapshot how this utterance was captured before consuming the
+        # tracking stamps: a final whose speech started (or whose STT began)
+        # before a confirmation was shown is stale and can never answer it.
+        pending = self._current_pending_confirm()
+        utterance_started_at = self._voice_utterance_started_at
+        processing_started_at = self._voice_processing_started_at
+        utterance_gen = self._voice_utterance_gen
+        self._voice_utterance_started_at = None
+        self._voice_processing_started_at = None
+        is_stop = self._is_voice_stop(text)
+        if pending is not None and not is_stop and self._voice_final_is_stale(
+            pending, utterance_started_at, processing_started_at, utterance_gen
+        ):
+            _debug(
+                f"voice final ignored (captured before confirmation): "
+                f"{self._utterance_tag(text)}"
+            )
+            return
         try:
             stt_session_context.remember_user_text(text)
         except Exception:
@@ -3193,8 +3369,10 @@ class AirDriveEngine:
 
         # A final-only stop (no earlier partial stop intent, common with MiMo)
         # must stop the active task directly instead of becoming steering text.
-        if self._task_active and self._is_voice_stop(text):
+        if self._task_active and is_stop:
             last = getattr(self, "_last_voice_steer", None)
+            if pending is not None:
+                self._resolve_confirm(pending, False)
             if (
                 last is not None
                 and time.monotonic() - last[1] <= 6.0
@@ -3206,6 +3384,23 @@ class AirDriveEngine:
             self._note_voice_partial_handled(text)
             self._log(f"voice stop final: {self._utterance_tag(text)}")
             self.stop_task()
+            return
+
+        # Stop must win even when the task is no longer active: a pending
+        # confirmation is denied and the stop is honoured, never treated as
+        # steering or a correction.
+        if pending is not None:
+            self._clear_coalesced_steer()
+            if is_stop:
+                self._resolve_confirm(pending, False)
+                self._note_voice_partial_handled(text)
+                self._log(f"voice stop final: {self._utterance_tag(text)}")
+                try:
+                    self.stop_task()
+                except Exception:
+                    pass
+                return
+            self._route_voice_confirmation(text, pending)
             return
 
         # S4: a partial-started Pi task ran speculatively until this final.
@@ -3354,21 +3549,521 @@ class AirDriveEngine:
             pass
 
     # ---------------- confirmation ----------------
-    async def _gui_confirm(self, cmd, verdict) -> bool:
+    @staticmethod
+    def _flag_truthy(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            try:
+                return float(value) > 0.0
+            except Exception:
+                return False
+        if isinstance(value, str):
+            return value.strip().lower() not in (
+                "", "0", "false", "no", "none", "null", "off", "low",
+            )
+        return bool(value)
+
+    @classmethod
+    def _confirmation_risk_flags(cls, *sources: Any) -> tuple[str, ...]:
+        """Collect high-risk flags carried by a command, verdict or plan."""
+        found: set[str] = set()
+
+        def inspect(obj: Any, depth: int = 0) -> None:
+            if obj is None or depth > 3:
+                return
+            if isinstance(obj, str):
+                token = obj.strip().lower().replace("-", "_").replace(" ", "_")
+                if token in _CONFIRM_HIGH_RISK_KEYS or token in {
+                    "requires_physical",
+                    "physical",
+                    "high",
+                    "high_risk",
+                    "risk",
+                }:
+                    found.add(token)
+                return
+            if isinstance(obj, (list, tuple, set)):
+                for item in obj:
+                    inspect(item, depth + 1)
+                return
+            if isinstance(obj, dict):
+                for key in _CONFIRM_HIGH_RISK_KEYS:
+                    if key in obj and cls._flag_truthy(obj.get(key)):
+                        found.add(key)
+                for nested in ("flags", "meta", "risk_flags", "args", "steps"):
+                    if nested in obj:
+                        inspect(obj.get(nested), depth + 1)
+                return
+            for key in _CONFIRM_HIGH_RISK_KEYS:
+                try:
+                    value = getattr(obj, key, None)
+                except Exception:
+                    value = None
+                if cls._flag_truthy(value):
+                    found.add(key)
+            for nested in ("flags", "meta", "risk_flags"):
+                try:
+                    value = getattr(obj, nested, None)
+                except Exception:
+                    value = None
+                if isinstance(value, (dict, list, tuple)) or (
+                    value is not None
+                    and not isinstance(value, (str, bytes, int, float, bool))
+                ):
+                    inspect(value, depth + 1)
+
+        for source in sources:
+            inspect(source)
+        return tuple(sorted(found))
+
+    def _begin_confirm(
+        self,
+        *,
+        text: str,
+        reason: str,
+        kind: str,
+        cmd: Any = None,
+        verdict: Any = None,
+        extra_flags: Any = None,
+    ) -> _PendingConfirm:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
+        # A newer confirmation supersedes an older one; the older invocation
+        # fails closed rather than staying open with a stale prompt.
+        old = self._pending_confirm
+        if old is not None and old.future is not None and not old.future.done():
+            try:
+                old.future.set_result(False)
+            except Exception:
+                pass
+        self._confirm_seq += 1
+        flags = self._confirmation_risk_flags(verdict, cmd, extra_flags)
+        entry = _PendingConfirm(
+            id=self._confirm_seq,
+            future=fut,
+            shown_at=time.monotonic(),
+            text=str(text or ""),
+            reason=str(reason or ""),
+            kind=str(kind or "command"),
+            risk_flags=flags,
+            shown_voice_gen=self._voice_utterance_gen,
+        )
+        self._pending_confirm = entry
         self._confirm_fut = fut
+        return entry
+
+    def _current_pending_confirm(self) -> _PendingConfirm | None:
+        entry = self._pending_confirm
+        if entry is not None:
+            fut = entry.future
+            if fut is not None and not fut.done():
+                return entry
+            if self._pending_confirm is entry:
+                self._pending_confirm = None
+        fut = self._confirm_fut
+        if fut is not None and not fut.done():
+            # Compatibility fallback for a future set directly by a harness.
+            return _PendingConfirm(id=0, future=fut, shown_at=0.0)
+        return None
+
+    def _resolve_confirm(self, entry_or_id: Any, ok: bool) -> bool:
+        entry = self._pending_confirm
+        if entry is not None and entry.future is not None and not entry.future.done():
+            if isinstance(entry_or_id, _PendingConfirm):
+                if entry_or_id.id == 0:
+                    if entry_or_id.future is not entry.future:
+                        return False
+                elif entry.id != entry_or_id.id:
+                    return False
+            else:
+                try:
+                    if int(entry_or_id) != entry.id:
+                        return False
+                except Exception:
+                    return False
+            try:
+                entry.future.set_result(bool(ok))
+                return True
+            except Exception:
+                return False
+        fut = self._confirm_fut
+        if fut is not None and not fut.done():
+            if isinstance(entry_or_id, _PendingConfirm):
+                if entry_or_id.future is not fut:
+                    return False
+            elif entry_or_id not in (0, None):
+                return False
+            try:
+                fut.set_result(bool(ok))
+                return True
+            except Exception:
+                return False
+        return False
+
+    @staticmethod
+    def _voice_final_is_stale(
+        pending: _PendingConfirm,
+        started_at: float | None,
+        processing_started_at: float | None,
+        utterance_gen: int | None = None,
+    ) -> bool:
+        # A direct callback with no tracked utterance stamps (unit harnesses)
+        # is not considered stale; real pipeline finals always carry stamps.
+        if started_at is None and processing_started_at is None:
+            return False
+        shown_gen = getattr(pending, "shown_voice_gen", None)
+        if utterance_gen is not None and shown_gen is not None:
+            try:
+                current = int(utterance_gen)
+                shown_g = int(shown_gen)
+                # An utterance that began before another confirmation was
+                # shown is strictly older; a strictly newer one is fresh.
+                if current < shown_g:
+                    return True
+                if current > shown_g:
+                    return False
+            except Exception:
+                pass
+        # Same utterance generation (or manual timestamps): compare stamps.
+        shown = getattr(pending, "shown_at", None)
+        if shown is None:
+            return False
+        try:
+            shown_f = float(shown)
+        except Exception:
+            return False
+        for stamp in (started_at, processing_started_at):
+            if stamp is None:
+                continue
+            try:
+                if float(stamp) <= shown_f:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _route_voice_confirmation(self, text: str, pending: _PendingConfirm) -> str:
+        live = self._pending_confirm
+        if live is None:
+            if pending.id != 0:
+                return "stale"
+        elif live is not pending and live.id != pending.id:
+            return "stale"
+        else:
+            pending = live
+        if pending.future is None or pending.future.done():
+            return "stale"
+        kind, correction = _classify_voice_confirmation(text)
+        if kind == "ambiguous":
+            _debug(
+                f"voice confirmation answer ignored (ambiguous): "
+                f"{self._utterance_tag(text)}"
+            )
+            return "ambiguous"
+        if kind == "approve":
+            if pending.high_risk:
+                self._log(
+                    "voice approval ignored: high-risk confirmation requires an explicit click"
+                )
+                _debug(
+                    "voice approval blocked for high-risk flags: "
+                    + ",".join(pending.risk_flags)
+                )
+                return "blocked_high_risk"
+            return "approved" if self._resolve_confirm(pending, True) else "stale"
+        # Explicit negative or "no, <correction>": deny first, then steer/queue
+        # the correction as the user's next instruction.
+        if not self._resolve_confirm(pending, False):
+            return "stale"
+        if kind == "deny_correct" and correction:
+            if self._is_voice_stop(correction):
+                try:
+                    self.stop_task()
+                except Exception:
+                    pass
+            else:
+                if self._task_active:
+                    self._forward_voice_steer(correction)
+                else:
+                    self._queue_pending_input(correction)
+            _debug(
+                f"voice confirmation denied with correction: "
+                f"{self._utterance_tag(correction)}"
+            )
+            return "denied_correct"
+        return "denied"
+
+    @staticmethod
+    def _foreground_snapshot() -> dict[str, str]:
+        app = ""
+        title = ""
+        try:
+            from . import pi_tools as _pi_tools
+
+            fn = getattr(_pi_tools, "foreground_window_info", None)
+            if callable(fn):
+                info = fn()
+                if isinstance(info, dict):
+                    app = str(info.get("app") or "")
+                    title = str(info.get("title") or "")
+        except Exception:
+            pass
+        if not app:
+            try:
+                app = str(open_targets.foreground_app_name() or "")
+            except Exception:
+                app = ""
+
+        def _norm(value: Any) -> str:
+            return " ".join(str(value or "").split()).casefold()
+
+        own = False
+        try:
+            own = _foreground_pid() == os.getpid()
+        except Exception:
+            own = False
+        return {"app": _norm(app), "title": _norm(title), "own": bool(own)}
+
+    @staticmethod
+    def _foreground_changed(before: dict[str, Any], after: dict[str, Any]) -> bool:
+        before = before or {}
+        after = after or {}
+        if not before and not after:
+            return False
+        if before == after:
+            return False
+        b_vals = {k: v for k, v in before.items() if k != "own"}
+        a_vals = {k: v for k, v in after.items() if k != "own"}
+        if b_vals == a_vals:
+            return False
+        if not any(b_vals.values()) and not any(a_vals.values()):
+            return False
+        return True
+
+    async def _await_foreground_restored(
+        self, before: dict[str, Any], timeout: float = 0.6
+    ) -> dict[str, Any]:
+        """Wait briefly for our own confirm panel to hand focus back.
+
+        A spoken approval resolves the prompt while the panel may still be
+        foreground until the UI thread processes ``confirm_closed``; without
+        this wait every voice-approved local action would falsely look like a
+        window switch. Any other foreground change fails closed immediately.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout))
+        after = self._foreground_snapshot()
+        while self._foreground_changed(before, after):
+            if not after.get("own") or loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.04)
+            after = self._foreground_snapshot()
+        return after
+
+    @staticmethod
+    def _target_points_from_args(args: Any) -> list[tuple[float, float]]:
+        if not isinstance(args, dict):
+            return []
+        out: list[tuple[float, float]] = []
+
+        def add(x: Any, y: Any) -> None:
+            if x is None or y is None:
+                return
+            try:
+                xf, yf = float(x), float(y)
+            except (TypeError, ValueError):
+                return
+            if xf == xf and yf == yf:
+                out.append((xf, yf))
+
+        if "x" in args and "y" in args:
+            add(args.get("x"), args.get("y"))
+        if "x1" in args and "y1" in args:
+            add(args.get("x1"), args.get("y1"))
+        if "x2" in args and "y2" in args:
+            add(args.get("x2"), args.get("y2"))
+        return out
+
+    @classmethod
+    def _cmd_target_points(cls, cmd: Any) -> list[tuple[float, float]]:
+        return cls._target_points_from_args(getattr(cmd, "args", None))
+
+    @classmethod
+    def _plan_target_points(cls, plan: Any) -> list[tuple[float, float]]:
+        points: list[tuple[float, float]] = []
+        try:
+            steps = list(plan or [])
+        except Exception:
+            steps = []
+        for step in steps:
+            args: Any = None
+            if isinstance(step, dict):
+                args = step.get("args")
+            elif isinstance(step, (tuple, list)) and len(step) >= 2:
+                args = step[1]
+            points.extend(cls._target_points_from_args(args))
+        return points
+
+    @staticmethod
+    def _frame_image(frame: Any):
+        if frame is None:
+            return None
+        try:
+            from PIL import Image
+
+            data = getattr(frame, "jpeg", None)
+            if data is None and isinstance(frame, (bytes, bytearray, memoryview)):
+                data = bytes(frame)
+            if not data:
+                return None
+            image = Image.open(BytesIO(bytes(data)))
+            image.load()
+            return image.convert("RGB")
+        except Exception:
+            return None
+
+    @classmethod
+    def _frame_bytes(cls, frame: Any) -> bytes:
+        if frame is None:
+            return b""
+        data = getattr(frame, "jpeg", None)
+        if data is None and isinstance(frame, (bytes, bytearray, memoryview)):
+            data = frame
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return bytes(data)
+        return b""
+
+    @classmethod
+    def _target_patch_changed(
+        cls,
+        before: Any,
+        after: Any,
+        x: float,
+        y: float,
+        radius: float = 48.0,
+    ) -> bool:
+        if before is None or after is None:
+            return True
+        bw, bh = getattr(before, "width", None), getattr(before, "height", None)
+        aw, ah = getattr(after, "width", None), getattr(after, "height", None)
+        if bw != aw or bh != ah:
+            return True
+        before_bytes = cls._frame_bytes(before)
+        after_bytes = cls._frame_bytes(after)
+        if before_bytes and before_bytes == after_bytes:
+            return False
+        image_a = cls._frame_image(before)
+        image_b = cls._frame_image(after)
+        if image_a is None or image_b is None:
+            # Undecodable frames: compare bytes; differing bytes fail closed.
+            return before_bytes != after_bytes
+        rect = (float(x) - radius, float(y) - radius, radius * 2.0, radius * 2.0)
+        try:
+            from airdrive.core.safety.secure import target_region_changed
+
+            return bool(target_region_changed(image_a, image_b, rect).get("changed"))
+        except Exception:
+            pass
+        try:
+            from PIL import ImageChops, ImageStat
+
+            fw, fh = image_a.size
+            if fw <= 0 or fh <= 0 or image_a.size != image_b.size:
+                return True
+            x0 = max(0, min(fw, int(x - radius)))
+            y0 = max(0, min(fh, int(y - radius)))
+            x1 = max(0, min(fw, int(x + radius)))
+            y1 = max(0, min(fh, int(y + radius)))
+            if x1 <= x0 or y1 <= y0:
+                return True
+            a = image_a.crop((x0, y0, x1, y1)).convert("L")
+            b = image_b.crop((x0, y0, x1, y1)).convert("L")
+            diff = ImageChops.difference(a, b)
+            mean = float(ImageStat.Stat(diff).mean[0])
+            peak = float(diff.getextrema()[1])
+            return mean >= 2.0 or peak >= 8.0
+        except Exception:
+            return True
+
+    async def _revalidate_local_after_confirm(
+        self, cmd: Any, frame: Any, before_foreground: dict[str, str]
+    ) -> Any:
+        fresh = await self._fresh_frame(1.0)
+        if fresh is None:
+            raise _LocalTerminalFailure(
+                "The screen changed while waiting for confirmation; nothing was sent. Please try again."
+            )
+        if (
+            getattr(fresh, "width", None) != getattr(frame, "width", None)
+            or getattr(fresh, "height", None) != getattr(frame, "height", None)
+        ):
+            raise _LocalTerminalFailure(
+                "The screen size changed while waiting for confirmation; nothing was sent. Please try again."
+            )
+        after_foreground = await self._await_foreground_restored(before_foreground)
+        if self._foreground_changed(before_foreground, after_foreground):
+            raise _LocalTerminalFailure(
+                "The active window changed while waiting for confirmation; nothing was sent. Please try again."
+            )
+        comparison = verification.compare_frames(frame, fresh)
+        if comparison.get("changed") or comparison.get("method") == "unavailable":
+            raise _LocalTerminalFailure(
+                "The screen changed while waiting for confirmation; nothing was sent. Please try again."
+            )
+        for x, y in self._cmd_target_points(cmd):
+            if self._target_patch_changed(frame, fresh, x, y):
+                raise _LocalTerminalFailure(
+                    "The target moved or changed while waiting for confirmation; nothing was sent. Please try again."
+                )
+        return fresh
+
+    async def _revalidate_sequence_after_confirm(
+        self, plan: Any, before_frame: Any, before_foreground: dict[str, str]
+    ) -> bool:
+        fresh = await self._fresh_frame(1.0)
+        if fresh is None:
+            self._log("sequence confirmation invalidated: no fresh frame after consent")
+            return False
+        if (
+            getattr(fresh, "width", None) != getattr(before_frame, "width", None)
+            or getattr(fresh, "height", None) != getattr(before_frame, "height", None)
+        ):
+            self._log("sequence confirmation invalidated: screen size changed while waiting")
+            return False
+        after_foreground = await self._await_foreground_restored(before_foreground)
+        if self._foreground_changed(before_foreground, after_foreground):
+            self._log("sequence confirmation invalidated: active window changed while waiting")
+            return False
+        comparison = verification.compare_frames(before_frame, fresh)
+        if comparison.get("changed") or comparison.get("method") == "unavailable":
+            self._log("sequence confirmation invalidated: screen changed while waiting")
+            return False
+        for x, y in self._plan_target_points(plan):
+            if self._target_patch_changed(before_frame, fresh, x, y):
+                self._log("sequence confirmation invalidated: target changed while waiting")
+                return False
+        return True
+
+    async def _gui_confirm(self, cmd, verdict) -> bool:
         reason = getattr(verdict, "reason", "") or ""
         text = getattr(cmd, "raw", None) or str(cmd)
+        entry = self._begin_confirm(
+            text=text, reason=reason, kind="command", cmd=cmd, verdict=verdict
+        )
+        entry.shown_at = time.monotonic()
         self.bridge.confirm_request.emit(text, reason, CONFIRM_TIMEOUT_S)
         try:
-            return bool(await asyncio.wait_for(fut, timeout=CONFIRM_TIMEOUT_S))
+            return bool(await asyncio.wait_for(entry.future, timeout=CONFIRM_TIMEOUT_S))
         except (asyncio.TimeoutError, asyncio.CancelledError):
             return False
         finally:
-            if self._confirm_fut is fut:
+            if self._pending_confirm is entry:
+                self._pending_confirm = None
+            if self._confirm_fut is entry.future:
                 self._confirm_fut = None
-            self.bridge.confirm_closed.emit()
+            if self._pending_confirm is None:
+                self.bridge.confirm_closed.emit()
 
     @classmethod
     def _format_sequence_value(cls, value: Any) -> str:
@@ -3433,24 +4128,42 @@ class AirDriveEngine:
 
     async def _confirm_sequence(self, plan, cmd, reason) -> bool:
         """F8: confirm a whole Pi desktop_sequence through one GUI prompt."""
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        self._confirm_fut = fut
         reason_text = str(reason or "").strip()
         if not reason_text and cmd is not None:
             reason_text = str(getattr(cmd, "raw", None) or cmd)
         text = self._format_sequence_plan(plan)
         if reason_text:
             text = f"{text}\nReason: {reason_text}"
+        before_foreground = self._foreground_snapshot()
+        baseline_frame = await self._fresh_frame(0.5)
+        entry = self._begin_confirm(
+            text=text,
+            reason=reason_text,
+            kind="sequence",
+            cmd=cmd,
+            extra_flags=plan,
+        )
+        entry.shown_at = time.monotonic()
         self.bridge.confirm_request.emit(text, reason_text, CONFIRM_TIMEOUT_S)
         try:
-            return bool(await asyncio.wait_for(fut, timeout=CONFIRM_TIMEOUT_S))
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            return False
+            try:
+                granted = bool(
+                    await asyncio.wait_for(entry.future, timeout=CONFIRM_TIMEOUT_S)
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                granted = False
+            if granted and baseline_frame is not None:
+                granted = await self._revalidate_sequence_after_confirm(
+                    plan, baseline_frame, before_foreground
+                )
+            return granted
         finally:
-            if self._confirm_fut is fut:
+            if self._pending_confirm is entry:
+                self._pending_confirm = None
+            if self._confirm_fut is entry.future:
                 self._confirm_fut = None
-            self.bridge.confirm_closed.emit()
+            if self._pending_confirm is None:
+                self.bridge.confirm_closed.emit()
 
     def _unblock_speculative_host(self, host) -> None:
         if host is not None:
@@ -3462,10 +4175,20 @@ class AirDriveEngine:
                     pass
         self._pi_speculative = False
 
-    def _answer_confirm(self, ok: bool) -> None:
-        fut = self._confirm_fut
-        if fut is not None and not fut.done():
-            fut.set_result(bool(ok))
+    def _answer_confirm(self, ok: bool, confirm_id: int | None = None) -> None:
+        if confirm_id is None:
+            entry = self._pending_confirm
+            if entry is not None and entry.future is not None and not entry.future.done():
+                try:
+                    entry.future.set_result(bool(ok))
+                    return
+                except Exception:
+                    pass
+            fut = self._confirm_fut
+            if fut is not None and not fut.done():
+                fut.set_result(bool(ok))
+            return
+        self._resolve_confirm(int(confirm_id), bool(ok))
 
     # ---------------- tasks ----------------
     def _submit_text(self, text: str) -> None:
@@ -3980,20 +4703,31 @@ class AirDriveEngine:
             raise _LocalFailure(f'Unknown workflow step: "{text[:80]}".')
         return self._plan_intent(intent, frame)
 
-    async def _maybe_confirm_local(self, cmd: Command) -> None:
-        """In 'Ask when risky' mode, review mutating local commands too."""
+    async def _maybe_confirm_local(self, cmd: Command, frame=None):
+        """In 'Ask when risky' mode, review mutating local commands too.
+
+        Returns the frame to act on: the original when nothing was confirmed,
+        or a fresh revalidated frame after the user allowed a confirmation.
+        Never returns stale pre-consent coordinates for a changed screen.
+        """
         if self.mode != "drive" or self.confirm_mode != "risky":
-            return
+            return frame
         if cmd.verb not in {"type", "press", "click", "double", "drag", "hold", "release", "open", "copy"}:
-            return
+            return frame
         try:
             from airdrive.core.safety.gate import Verdict
         except Exception:
-            return
+            return frame
         reason = f"local {cmd.verb} command"
+        before_foreground = self._foreground_snapshot()
         ok = await self._gui_confirm(cmd, Verdict("confirm", reason))
         if not ok:
             raise _LocalStopped()
+        if frame is None:
+            return frame
+        return await self._revalidate_local_after_confirm(
+            cmd, frame, before_foreground
+        )
 
     async def _run_command_list(
         self,
@@ -4011,7 +4745,9 @@ class AirDriveEngine:
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
             if not pre_confirmed:
-                await self._maybe_confirm_local(cmd)
+                frame = await self._maybe_confirm_local(cmd, frame)
+                if frame is None:
+                    raise _LocalTerminalFailure("No screen frame is available yet.")
             await self._wait_if_paused(ks)
             if ks.stopped or self._shutdown_requested:
                 raise _LocalStopped()
@@ -4477,16 +5213,39 @@ class AirDriveEngine:
             cmd = self._clicklabel_command(action, cx, cy, found_frame)
             if cmd is None:
                 raise _LocalFailure("Could not click that control.")
+            before_foreground = self._foreground_snapshot()
+            confirm_before = self._confirm_seq
             await self._gate_local_click(
                 cmd, found_frame, label=label, live=(mode == "drive")
             )
+            confirmed = self._confirm_seq > confirm_before
             # Gate/confirmation can take seconds: click on a fresh frame after
             # re-grounding the same unique target; never use stale coordinates.
             fresh = await self._fresh_frame(1.0)
             if fresh is None:
                 raise _LocalTerminalFailure("No screen frame is available yet.")
+            if confirmed:
+                after_foreground = await self._await_foreground_restored(
+                    before_foreground
+                )
+                if self._foreground_changed(before_foreground, after_foreground):
+                    raise _LocalTerminalFailure(
+                        "The active window changed while waiting for confirmation; nothing was clicked."
+                    )
+                comparison = verification.compare_frames(found_frame, fresh)
+                if (
+                    comparison.get("changed")
+                    or comparison.get("method") == "unavailable"
+                ):
+                    raise _LocalTerminalFailure(
+                        "The screen changed while waiting for confirmation; nothing was clicked."
+                    )
             fresh_target, _ = await self._locate_click_target(label, fresh)
             if fresh_target is None:
+                if confirmed:
+                    raise _LocalTerminalFailure(
+                        "The target changed while waiting for confirmation; nothing was clicked."
+                    )
                 return LocalOutcome.MISS
             fcx, fcy = fresh_target.center
             fresh_cmd = self._clicklabel_command(action, fcx, fcy, fresh)
@@ -5670,6 +6429,12 @@ class AirDriveEngine:
         self._pi_speculative = False
         brain = self._active_brain
         ks = self._active_killswitch
+        pending = self._pending_confirm
+        if pending is not None and pending.future is not None and not pending.future.done():
+            try:
+                pending.future.set_result(False)
+            except Exception:
+                pass
         fut = self._confirm_fut
         if fut is not None and not fut.done():
             fut.set_result(False)

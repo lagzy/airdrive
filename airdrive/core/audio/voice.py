@@ -28,8 +28,15 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from .early import EarlyTranscriber
 from .stt import STT
-from .utterance import clean_transcript, heard_speech
-from .vad import EnergyVAD, HoldVAD, make_vad
+from .utterance import (
+    SILENCE_DBFS,
+    clean_transcript,
+    ends_with_repair_cue,
+    heard_speech,
+    repair_cue_only,
+    transcript_looks_incomplete,
+)
+from .vad import EnergyVAD, HoldVAD, make_vad, rms_dbfs
 
 INTENT_COMPLETE = dq.Question(
     name="intent_complete",
@@ -43,26 +50,26 @@ INTENT_COMPLETE = dq.Question(
 
 _JUDGE_GRACE_S = 1.2  # wait for an in-flight partial verdict before finalizing
 
-# Common function words / fillers that leave a spoken request unfinished when
-# they are the last word ("draw a", "go to", "open the", "and"). Used to keep
-# the listening window open through a thinking pause even before an LLM
-# completeness judgment arrives (or when no decider is configured).
-_INCOMPLETE_TAILS = frozenset({
-    "a", "an", "the", "and", "or", "but", "so", "then", "to", "of", "for",
-    "with", "from", "about", "into", "on", "in", "at", "by", "as", "like",
-    "um", "uh", "uhh", "hmm", "er", "erm", "maybe",
-})
-_WORD_RE = re.compile(r"[a-z0-9']+")
 # Monotonic across pipelines too: the long-lived loopback server orders
 # stale partials per utterance_id by partial_seq, and a reopened microphone
 # creates a fresh VoicePipeline in the same process.
 _PARTIAL_SEQ = itertools.count(1)
 
 
-def transcript_looks_incomplete(text: str) -> bool:
-    """Heuristic: does the transcript end on a word that expects more?"""
-    words = _WORD_RE.findall(str(text or "").casefold())
-    return bool(words) and words[-1] in _INCOMPLETE_TAILS
+def _join_repair_text(before: str, after: str) -> str:
+    """Combine a deferred auto-talk fragment with its continuation.
+
+    A pending fragment that is only a repair cue ("wait", "actually", "I mean")
+    is dropped rather than spoken into the combined command.
+    """
+    a, b = (before or "").strip(), (after or "").strip()
+    if not a:
+        return b
+    if not b:
+        return a
+    if repair_cue_only(a):
+        return b
+    return f"{a} {b}"
 
 
 def endpoint_hangover_ms(
@@ -77,7 +84,11 @@ def endpoint_hangover_ms(
 
     A clearly complete request closes quickly; a clearly unfinished one gets
     an extended thinking pause; unknown/in-between cases use the base pause.
+    A trailing repair cue always gets the extended pause so "actually" or
+    "wait" cannot finalize quickly even if the decider thinks it is complete.
     """
+    if ends_with_repair_cue(text):
+        return thinking_ms
     if complete_prob is None:
         return thinking_ms if transcript_looks_incomplete(text) else auto_ms
     if complete_prob >= 0.6:
@@ -95,6 +106,15 @@ class VoiceEvent:
     probability: float | None = None
     stt_ms: float = 0.0
     decide_ms: float = 0.0
+
+
+@dataclass
+class _FinalText:
+    """Result of final transcription, before dispatch/deferral."""
+
+    text: str
+    stt_ms: float = 0.0
+    handled: bool = False  # stop word already emitted; do not dispatch text
 
 
 class TranscriptionFailed(RuntimeError):
@@ -187,6 +207,11 @@ class VoicePipeline:
     auto_silence_ms: int = 2200
     quick_silence_ms: int = 650
     thinking_silence_ms: int = 4500
+    # Auto-talk repair deferral: a finalized transcript ending on a repair cue
+    # or dangling open word waits this much extra quiet for the speaker to
+    # continue, at most `repair_max_extensions` times. PTT release never waits.
+    repair_silence_ms: int = 1500
+    repair_max_extensions: int = 2
     events: list[VoiceEvent] = field(default_factory=list)
     # Reasons of the final transcriptions that failed (stt_failure_reason).
     stt_failures: list[str] = field(default_factory=list)
@@ -386,14 +411,20 @@ class VoicePipeline:
         vad_epoch = self._epoch_now()
         utterance_epoch = vad_epoch
         suppress_final = False  # fast_stop handled this utterance: no intent/final
+        # Deferred auto-talk final: {"text", "extensions", "silent", "stt_ms",
+        # "epoch", "seq", "fired"} while waiting a bounded extra pause.
+        repair: dict | None = None
+        utterance_open = False
 
         async def discard_buffered() -> None:
             """Drop pending work and buffered audio for an invalidated epoch."""
             nonlocal pending, pending_fired, pending_stage, accept_partials
             nonlocal early, partial_seen, utterance_seq, vad, vad_manual
-            nonlocal suppress_final
+            nonlocal suppress_final, repair, utterance_open
             accept_partials = False
             suppress_final = False
+            repair = None
+            utterance_open = False
             utterance_seq += 1  # stale partials can no longer match
             pending_fired = False
             pending_stage = ""
@@ -455,6 +486,10 @@ class VoicePipeline:
                 if pcm_seq == utterance_seq and accept_partials:
                     pending_stage = ""
                 return
+            if repair is not None and text:
+                # A continuation of a deferred fragment is judged as the full
+                # command, never dispatched as a standalone half-command.
+                text = _join_repair_text(repair["text"], text)
             if self._epoch_now() > pcm_epoch:
                 # Muted (or invalidated) while the partial was decoding:
                 # never surface it as a caption, intent or verdict.
@@ -558,15 +593,16 @@ class VoicePipeline:
             if self._epoch_now() > pcm_epoch:
                 return
             if accept_partials and pcm_seq == utterance_seq and vad is not None and not vad_manual:
-                vad.set_hangover_ms(
-                    endpoint_hangover_ms(
-                        p_complete,
-                        text,
-                        auto_ms=self.auto_silence_ms,
-                        quick_ms=self.quick_silence_ms,
-                        thinking_ms=self.thinking_silence_ms,
-                    )
+                ms = endpoint_hangover_ms(
+                    p_complete,
+                    text,
+                    auto_ms=self.auto_silence_ms,
+                    quick_ms=self.quick_silence_ms,
+                    thinking_ms=self.thinking_silence_ms,
                 )
+                if transcript_looks_incomplete(text):
+                    ms = max(ms, self.thinking_silence_ms)
+                vad.set_hangover_ms(ms)
             probs = [x for x in (p_addressed, p_complete) if x is not None]
             p = min(probs) if probs else None
             if (
@@ -584,9 +620,11 @@ class VoicePipeline:
                 self.events.append(VoiceEvent("intent", text, time.monotonic() - start, p, stt_ms, dms))
                 await self._emit(self.on_intent, text)
 
-        async def finish_utterance(pcm: bytes, rate: int, pcm_seq: int, pcm_epoch: int) -> None:
+        async def finish_utterance(
+            pcm: bytes, rate: int, pcm_seq: int, pcm_epoch: int, *, allow_defer: bool = False
+        ) -> None:
             nonlocal pending, pending_fired, accept_partials, early, pending_stage, finalized_seq
-            nonlocal suppress_final
+            nonlocal suppress_final, repair
             # A recognizer or decider may still return a result when cancelled.
             accept_partials = False
             if self._epoch_now() > pcm_epoch:
@@ -606,6 +644,7 @@ class VoicePipeline:
             # final transcription and emit no intent/final.
             if suppress_final:
                 suppress_final = False
+                repair = None
                 task, pending = pending, None
                 pending_stage = ""
                 if task is not None:
@@ -674,14 +713,70 @@ class VoicePipeline:
             await self._emit(self.on_processing, True)
             try:
                 current, early = early, None
-                await self._final(
+                result = await self._final(
                     pcm, rate, start, current, pcm_epoch, utterance_key(utterance_seq)
                 )
+                if result is not None and result.handled:
+                    repair = None
+                    if self._epoch_now() <= pcm_epoch:
+                        finalized_seq = pcm_seq
+                        self._fired = False
+                    return
+                if result is not None and result.text:
+                    if repair is not None:
+                        text = _join_repair_text(repair["text"], result.text)
+                        extensions = repair["extensions"]
+                        stt_ms = repair["stt_ms"] + result.stt_ms
+                    else:
+                        text = result.text
+                        extensions = 0
+                        stt_ms = result.stt_ms
+                    if (
+                        allow_defer
+                        and transcript_looks_incomplete(text)
+                        and extensions < self.repair_max_extensions
+                        and self._epoch_now() <= pcm_epoch
+                    ):
+                        # Do not dispatch a half-command: wait for a bounded
+                        # extra pause for the correction/continuation.
+                        repair = {
+                            "text": text,
+                            "extensions": extensions + 1,
+                            "silent": 0,
+                            "stt_ms": stt_ms,
+                            "epoch": pcm_epoch,
+                            "seq": pcm_seq,
+                            "fired": self._fired,
+                        }
+                        return
+                    repair = None
+                    if self._epoch_now() <= pcm_epoch:
+                        await self._dispatch_final(text, start, pcm_epoch, stt_ms)
+                        if self._epoch_now() <= pcm_epoch:
+                            finalized_seq = pcm_seq
+                            self._fired = False
+                    return
+                # Empty/failed continuation of a deferred fragment: keep the
+                # pending fragment and let the bounded quiet wait resume.
+                if repair is not None:
+                    repair["silent"] = 0
+                    return
                 if self._epoch_now() <= pcm_epoch:
                     finalized_seq = pcm_seq
                     self._fired = False
             finally:
                 await self._emit(self.on_processing, False)
+
+        async def flush_deferred_repair() -> None:
+            """Dispatch a deferred auto-talk fragment now (timeout/flush/end)."""
+            nonlocal repair, finalized_seq
+            item, repair = repair, None
+            if item is None or self._epoch_now() > item["epoch"]:
+                return
+            await self._dispatch_final(item["text"], start, item["epoch"], item["stt_ms"])
+            if self._epoch_now() <= item["epoch"]:
+                finalized_seq = item["seq"]
+                self._fired = False
 
         try:
             async for pcm, rate in chunks:
@@ -702,12 +797,16 @@ class VoicePipeline:
                             await finish_utterance(ev.pcm, rate, utterance_seq, utterance_epoch)
                         if vad_manual:
                             vad = None
+                    utterance_open = False
+                    await flush_deferred_repair()
                     continue
                 manual_now = bool(self.manual and self.manual())
                 if vad is not None and vad_manual != manual_now:
                     for ev in vad.flush():
                         await finish_utterance(ev.pcm, rate, utterance_seq, utterance_epoch)
                     vad = None
+                    utterance_open = False
+                    repair = None  # never mix an auto-talk fragment into PTT
                     if self._epoch_now() > vad_epoch:
                         await discard_buffered()
                         vad_epoch = self._epoch_now()
@@ -732,11 +831,21 @@ class VoicePipeline:
                     and time.monotonic() - last_partial >= self.partial_every_s
                 )
                 fed = False
+                chunk_started = False
                 for ev in vad.feed(pcm, emit_speech=partial_due):
                     if ev.kind == "start":
                         utterance_seq += 1
                         utterance_epoch = self._epoch_now()
                         suppress_final = False
+                        utterance_open = True
+                        chunk_started = True
+                        if repair is not None:
+                            # Continuation of a deferred fragment: keep the
+                            # original intent-fired state and reuse its text.
+                            repair["silent"] = 0
+                            self._fired = bool(repair.get("fired", False))
+                        else:
+                            self._fired = False
                         if self.early:
                             # Starts from the floor the VAD has learned, so a
                             # fan heard before the request is not taken for voice.
@@ -753,7 +862,6 @@ class VoicePipeline:
                         accept_partials = True
                         last_partial = time.monotonic()
                         partial_seen = 0
-                        self._fired = False
                     elif ev.kind == "speech":
                         if early is not None and not fed:
                             early.feed(pcm, ev.pcm)
@@ -767,18 +875,35 @@ class VoicePipeline:
                         if early is not None and not fed:
                             early.feed(pcm, ev.pcm)
                             fed = True
-                        await finish_utterance(ev.pcm, rate, utterance_seq, utterance_epoch)
+                        utterance_open = False
+                        await finish_utterance(
+                            ev.pcm,
+                            rate,
+                            utterance_seq,
+                            utterance_epoch,
+                            allow_defer=not vad_manual,
+                        )
                 if early is not None and not fed:
                     # No speech snapshot this chunk (none is copied between
                     # partials): the early run copies the utterance only when
                     # it starts.
                     early.feed(pcm, vad.utterance)
+                if repair is not None and not utterance_open and not chunk_started:
+                    # Only quiet audio counts toward the bounded extra pause.
+                    db = rms_dbfs(pcm)
+                    floor = getattr(vad, "noise_db", -60.0) + 6.0
+                    if db <= max(SILENCE_DBFS, floor):
+                        repair["silent"] += len(pcm) // 2
+                        if repair["silent"] * 1000 >= max(1, self.repair_silence_ms) * rate:
+                            await flush_deferred_repair()
             current_epoch = self._epoch_now()
             if current_epoch > vad_epoch:
                 await discard_buffered()
             if vad is not None:
                 for ev in vad.flush():
                     await finish_utterance(ev.pcm, rate, utterance_seq, utterance_epoch)
+                utterance_open = False
+            await flush_deferred_repair()
             if pending is not None:
                 task, pending = pending, None
                 await asyncio.gather(task, return_exceptions=True)
@@ -807,23 +932,23 @@ class VoicePipeline:
         early: EarlyTranscriber | None = None,
         pcm_epoch: int | None = None,
         utterance_id: int | str = "",
-    ) -> None:
+    ) -> _FinalText | None:
         def stale() -> bool:
             return pcm_epoch is not None and self._epoch_now() > pcm_epoch
 
         if not pcm or not heard_speech(pcm, rate):
             if early is not None:
                 early.cancel()
-            return
+            return None
         if stale():
             if early is not None:
                 early.cancel()
-            return
+            return None
         t0 = time.perf_counter()
         try:
             text = await early.take() if early is not None else None
             if stale():
-                return
+                return None
             if text is None:
                 last_holder = [""]
                 text = await self._transcribe(
@@ -837,18 +962,18 @@ class VoicePipeline:
                     start=start,
                 )
                 if stale():
-                    return
+                    return None
             text = clean_transcript(text)
         except Exception as exc:
             if stale():
-                return
+                return None
             reason = stt_failure_reason(exc)
             self.stt_failures.append(reason)
             self.events.append(VoiceEvent("stt_error", reason, time.monotonic() - start))
-            return
+            return None
         stt_ms = (time.perf_counter() - t0) * 1000
         if not text:
-            return
+            return None
         # A final stop word is authoritative even when no partial fired it
         # (MiMo short utterances / late partials) and bypasses the addressed
         # decider just like partial fast_stop.
@@ -862,7 +987,19 @@ class VoicePipeline:
                 self.events.append(
                     VoiceEvent("stop", text, time.monotonic() - start, 1.0, stt_ms, 0.0)
                 )
-                return
+                return _FinalText(text=text, stt_ms=stt_ms, handled=True)
+        return _FinalText(text=text, stt_ms=stt_ms)
+
+    async def _dispatch_final(
+        self,
+        text: str,
+        start: float,
+        pcm_epoch: int | None,
+        stt_ms: float,
+    ) -> None:
+        def stale() -> bool:
+            return pcm_epoch is not None and self._epoch_now() > pcm_epoch
+
         fired = self._fired
         if fired:
             p, dms = 1.0, 0.0

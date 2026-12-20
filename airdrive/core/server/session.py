@@ -1,6 +1,8 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import math
 import struct
@@ -28,6 +30,7 @@ from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
+from ..capture.gate import downscale, encode_jpeg, fit_size
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
@@ -256,6 +259,55 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
+# MCP observation viewports are clamped to a bounded edge so a client cannot
+# ask for an arbitrarily large crop or thumbnail.
+OBSERVE_MIN_EDGE = 1
+OBSERVE_MAX_EDGE = 1280
+
+
+def _observe_int(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    raise ValueError(f"{name} must be an integer")
+
+
+def _observe_edge(value):
+    if value is None:
+        return None
+    edge = _observe_int(value, "max_edge")
+    return max(OBSERVE_MIN_EDGE, min(OBSERVE_MAX_EDGE, edge))
+
+
+def _observe_roi(value, width=None, height=None):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise ValueError("roi must be [x0, y0, x1, y1]")
+    x0, y0, x1, y1 = (_observe_int(v, "roi coordinate") for v in value)
+    if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0:
+        raise ValueError("roi must have non-negative bounds with x0 < x1 and y0 < y1")
+    if width is not None and height is not None and (x1 > width or y1 > height):
+        raise ValueError(f"roi is outside the {width}x{height} frame")
+    return [x0, y0, x1, y1]
+
+
+def _parse_observe_args(args):
+    since_seq = args.get("since_seq")
+    if since_seq is not None:
+        since_seq = _observe_int(since_seq, "since_seq")
+        if since_seq < 0:
+            raise ValueError("since_seq must be non-negative")
+    roi = _observe_roi(args.get("roi"))
+    max_edge = _observe_edge(args.get("max_edge"))
+    include_image = args.get("include_image", True)
+    if not isinstance(include_image, bool):
+        raise ValueError("include_image must be a boolean")
+    return since_seq, roi, max_edge, include_image
+
 
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
@@ -337,6 +389,9 @@ class Session:
         # Accessibility access (client.state frames_held). Turns and Live
         # actions wait: the newest frame may be stale.
         self.frames_held: tuple[str, float] | None = None
+        # Latest MCP observation (seq, viewport token, observation id, whether
+        # its image reached the caller) so repeat polls can skip the JPEG.
+        self._last_observe: dict | None = None
         # A clear report can precede its JPEG. Keep the hold's generation so
         # neither that gap nor a later command can reuse a pre-hold frame.
         self._frame_hold: tuple[str, float] | None = None
@@ -1721,6 +1776,7 @@ class Session:
             await self.stop(False)
 
     async def call(self, op, **args):
+        observe_args = _parse_observe_args(args) if op == "observe" else None
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
@@ -1752,13 +1808,92 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
-                    jpeg=f.b64(),
+                if f is None:
+                    raise ValueError("no screen frame")
+                if self.frame_hold(f) is not None:
+                    raise ValueError(self.held_message())
+                since_seq, roi, max_edge, include_image = observe_args
+                roi = _observe_roi(roi, f.width, f.height) if roi is not None else None
+                token = (tuple(roi) if roi is not None else None, max_edge)
+                if roi is None:
+                    src_w, src_h = f.width, f.height
+                else:
+                    src_w, src_h = roi[2] - roi[0], roi[3] - roi[1]
+                if max_edge is not None:
+                    out_w, out_h = fit_size(src_w, src_h, max_edge)
+                else:
+                    out_w, out_h = src_w, src_h
+                digest = hashlib.sha256()
+                digest.update(f"{f.seq}:{token}:".encode())
+                digest.update(f.jpeg if isinstance(f.jpeg, (bytes, bytearray)) else bytes(f.jpeg or b""))
+                observation_id = "obs_" + digest.hexdigest()[:20]
+                last = getattr(self, "_last_observe", None)
+                unchanged = (
+                    since_seq is not None
+                    and since_seq == f.seq
+                    and last is not None
+                    and last["seq"] == f.seq
+                    and last["token"] == token
+                    and last["observation_id"] == observation_id
+                    and (not include_image or last["image_delivered"])
+                )
+                status = "unchanged" if unchanged else "changed"
+                jpeg = None
+                if include_image and not unchanged:
+                    # Frames in the ring are already privacy-masked by the
+                    # capture path or client; crop/downscale those pixels only.
+                    needs_crop = roi is not None
+                    needs_scale = max_edge is not None and max(src_w, src_h) > max_edge
+                    if not needs_crop and not needs_scale:
+                        jpeg = f.b64()
+                    else:
+                        try:
+                            with Image.open(BytesIO(f.jpeg), formats=["JPEG"]) as im:
+                                im.load()
+                                image = im.convert("RGB")
+                        except Exception as exc:
+                            raise ValueError("invalid frame") from exc
+                        if roi is not None:
+                            image = image.crop(tuple(roi))
+                        if needs_scale:
+                            image = downscale(image, max_edge)
+                        quality = getattr(self.cfg, "jpeg_quality", 70)
+                        jpeg = base64.b64encode(encode_jpeg(image, quality)).decode("ascii")
+                if unchanged:
+                    delivered = bool(last["image_delivered"] or include_image)
+                else:
+                    delivered = bool(include_image and jpeg is not None)
+                self._last_observe = {
+                    "seq": f.seq,
+                    "token": token,
+                    "observation_id": observation_id,
+                    "image_delivered": delivered,
+                }
+                now = self.clock.now()
+                age_ms = round(max(0.0, (now - float(f.t)) * 1000.0), 1)
+                freshness = {
+                    "age_ms": age_ms,
+                    "captured_t": f.t,
+                    "changed": bool(f.changed),
+                    "fresh": True,
+                }
+                payload = dict(
                     seq=f.seq,
+                    frame_seq=f.seq,
+                    observation_id=observation_id,
+                    status=status,
+                    width=out_w,
+                    height=out_h,
+                    viewport={"roi": roi, "max_edge": max_edge, "width": out_w, "height": out_h},
+                    **freshness,
+                    freshness=dict(freshness),
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if jpeg is not None:
+                    payload["jpeg"] = jpeg
+                return payload
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":

@@ -60,7 +60,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Iterable, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
     Command,
@@ -77,6 +77,7 @@ from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
+from .secure import is_secure_control
 from .terminal import ask_line
 
 # Running a script straight from the network, however it is spelled:
@@ -2074,15 +2075,31 @@ class SafetyGate:
     @staticmethod
     def fast_field(el: object) -> bool:
         """An ordinary named text field the fast path may act on."""
-        if not isinstance(el, dict):
+        if not isinstance(el, dict) or is_secure_control(el):
             return False
         role = str(el.get("role") or "")
-        if role not in FAST_INPUT_ROLES or "secure" in f"{role} {el.get('subrole') or ''}".lower():
+        if role not in FAST_INPUT_ROLES:
             return False
         if not element_name(el) or element_dialog(el):
             return False  # unnamed, or in a dialog: the screen decides
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
+
+    def secure_target_verdict(self, target: Any, cmd: Command | None = None) -> Verdict | None:
+        """Deny typing into a secure (password/secret) target row.
+
+        `target` may be a UIA/AT-SPI row or control reference carrying the
+        secure flag, role, subrole or credential label. With `cmd`, only
+        text-entry verbs are refused; without `cmd`, any secure target is
+        refused. The integrator may call this before forwarding a type
+        command to the client; non-text commands return None when `cmd` is
+        given.
+        """
+        if cmd is not None and cmd.verb not in TEXT_VERBS:
+            return None
+        if is_secure_control(target):
+            return Verdict("deny", "target is a secure password field")
+        return None
 
     def fast_allow(self, cmd: Command, held: Iterable[str] = ()) -> str | None:
         """First tier: why this command needs no decider call, or None. Only
@@ -2268,10 +2285,12 @@ class SafetyGate:
         """On a Return, the deny and agent rules on the whole line typed since
         the last one (with this line's own text, if it types the Return).
         Reads `typed_line` only, so calling it twice is the same."""
-        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
+        if not self.enters_line(cmd):
             return None
         typed = cmd.verb in TEXT_VERBS and not self.chords()
         line = self.typed_line + (cmd.args["text"] if typed else "")
+        if not line and not self.typed_overflow:
+            return None
         v = self.text_rules(line)
         if v is not None:
             return Verdict(v.action, v.reason + TYPED_LINE_NOTE)

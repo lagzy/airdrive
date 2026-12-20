@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import pytest
 
@@ -49,6 +50,12 @@ def _pump(app, n: int = 4) -> None:
 def _steps(count: int) -> str:
     actions = ("Click the Save button", "Type the project name", "Press Enter to confirm")
     return "\n".join(f"{i}. {actions[i % len(actions)]}" for i in range(1, count + 1))
+
+
+def _arm_confirm(card) -> None:
+    """Deterministically finish the card's arming guard in unit tests."""
+    card._arm_deadline = time.monotonic() - 0.001
+    card._check_armed()
 
 
 def test_confirm_card_single_and_sequence_content_and_accessibility(qapp):
@@ -108,8 +115,12 @@ def test_confirm_card_single_and_sequence_content_and_accessibility(qapp):
         card.cancel_clicked.connect(lambda: canceled.append(True))
         card.allow_clicked.connect(lambda: allowed.append(True))
         QTest.mouseClick(card.cancel_btn, Qt.MouseButton.LeftButton)
-        QTest.mouseClick(card.allow_btn, Qt.MouseButton.LeftButton)
         assert canceled == [True]
+        # Allow is armed only after the guard delay; Cancel works immediately.
+        QTest.mouseClick(card.allow_btn, Qt.MouseButton.LeftButton)
+        assert allowed == []
+        _arm_confirm(card)
+        QTest.mouseClick(card.allow_btn, Qt.MouseButton.LeftButton)
         assert allowed == [True]
     finally:
         card.close()
@@ -228,6 +239,7 @@ def test_panel_sequence_confirm_relayout_focus_and_offscreen_render(ui, qapp):
     assert card.allow_btn.focusPolicy() != Qt.FocusPolicy.NoFocus
 
     cancel_btn, allow_btn, cmd_label = card.cancel_btn, card.allow_btn, card.cmd
+    _arm_confirm(card)
     QTest.keyClick(card.cancel_btn, Qt.Key.Key_Tab)
     assert card.allow_btn.hasFocus()
 
@@ -252,6 +264,7 @@ def test_panel_sequence_confirm_relayout_focus_and_offscreen_render(ui, qapp):
     assert seq_pix.size() != idle_pix.size()
 
     # Keyboard activation of Allow resolves once and hides the panel/card.
+    _arm_confirm(card)
     card.allow_btn.setFocus()
     QTest.keyClick(card.allow_btn, Qt.Key.Key_Space)
     _pump(qapp)

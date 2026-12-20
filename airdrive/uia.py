@@ -109,6 +109,7 @@ class UiaTarget:
     focused: bool = False
     help: str = ""
     description: str = ""
+    password: bool = False
 
     @property
     def center(self) -> tuple[float, float]:
@@ -297,6 +298,7 @@ def rank_controls(
                 focused=focused,
                 help=str(c.get("help", "") or ""),
                 description=str(c.get("description", "") or ""),
+                password=bool(c.get("password", c.get("is_password", False))),
             ),
         )
     ranked = sorted(best_by_key.values(), key=lambda pair: pair[0], reverse=True)
@@ -781,6 +783,7 @@ class UiaResolver:
             "focused": cls._control_bool(ch, "HasKeyboardFocus", False),
             "help": cls._control_text(ch, "HelpText", "Help"),
             "description": cls._control_text(ch, "FullDescription", "Description"),
+            "password": cls._control_bool(ch, "IsPassword", False),
         }
         return row
 
@@ -1526,7 +1529,7 @@ class LinuxAtspiResolver:
             }
             # Metadata is passed through when the helper supplied it, keeping
             # the legacy row shape for plain {name, role, x, y, w, h} inputs.
-            for key in ("enabled", "focused", "focus", "help", "description"):
+            for key in ("enabled", "focused", "focus", "help", "description", "password"):
                 if key in c:
                     row[key] = c[key]
             rows.append(row)

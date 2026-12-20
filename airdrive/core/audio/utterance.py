@@ -8,6 +8,14 @@
   is_stop(text)             True when the whole utterance is a stop word
                             ("stop", "arrête", "توقف" ...): the session stops
                             the running task instead of starting a new one
+  ends_with_repair_cue(text)
+                            True when a transcript trails off on a correction
+                            cue ("actually", "wait", "I mean", ...)
+  dangling_tail(text)       non-empty when a transcript ends on an open word,
+                            phrase or transitive verb ("open the", "open")
+  transcript_looks_incomplete(text)
+                            ends_with_repair_cue or dangling_tail: auto-talk
+                            should keep listening instead of dispatching it
 
 Stop words are whole utterances only, so "stop the timer" stays a task.
 """
@@ -53,6 +61,133 @@ def _norm(text: str) -> str:
         if unicodedata.category(ch) != "Mn"
     )
     return " ".join(s.split()).strip(" '-")
+
+
+# ---- dangling / repair tails (auto-talk endpointing) -----------------------
+# Deliberately conservative: only a *tail* matters, never a word in the middle
+# ("actually open chrome" and "open the door" are complete commands). Words
+# that are commonly complete commands on their own ("stop", "undo", "pause",
+# "copy", ...) are intentionally absent from the transitive-verb set.
+_DANGLING_WORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "so", "then", "to", "of", "for",
+    "with", "from", "about", "into", "onto", "on", "in", "at", "by", "as",
+    "like", "than", "my", "your", "our", "their", "his", "her", "its",
+    "this", "that", "these", "those", "some", "any", "um", "uh", "uhh",
+    "hmm", "er", "erm", "maybe",
+})
+_DANGLING_PHRASES = (
+    "to the", "in the", "on the", "of the", "for the", "with the", "from the",
+    "at the", "into the", "onto the", "about the", "as the", "and the",
+    "or the", "but the", "go to", "want to", "need to", "have to", "going to",
+    "trying to", "like to", "i want to", "i need to", "i'd like to",
+    "would like to", "can you", "could you", "would you", "will you",
+    "let me", "show me", "tell me about", "help me with", "search for",
+    "look for", "click on", "tap on", "type in", "fill in", "write in",
+    "switch to", "move to", "take me to", "log in to",
+)
+# Transitive verbs/verbs that need an object when they are the whole command
+# (after optional preambles): "open", "please open", "can you draw".
+_DANGLING_VERBS = frozenset({
+    "open", "close", "click", "type", "write", "draw", "paint", "make",
+    "create", "add", "remove", "delete", "search", "find", "show", "set",
+    "turn", "go", "navigate", "switch", "launch", "run", "press", "select",
+    "zoom", "scroll", "save", "download", "upload", "install", "refresh",
+    "reload", "move", "drag", "drop", "take", "focus", "maximize", "minimize",
+    "resize", "send", "call", "text", "email", "schedule", "remind", "record",
+    "read", "translate", "explain", "tell", "ask", "fix", "change", "check",
+    "put", "place", "bring", "get", "use", "say", "speak", "print", "scan",
+    "format", "rename", "replace", "append", "insert", "edit", "update",
+    "configure", "enable", "disable", "toggle", "lock", "unlock", "mute",
+    "unmute", "increase", "decrease", "raise", "lower", "adjust", "rotate",
+    "flip", "crop",
+})
+_PREAMBLES = frozenset({
+    "hey", "hi", "ok", "okay", "now", "just", "please", "airdrive", "can",
+    "could", "would", "will", "you", "i", "want", "need", "to", "like", "let",
+    "let's", "lets", "me", "go", "ahead", "and", "then", "um", "uh", "uhh",
+    "hmm", "maybe", "sorry",
+})
+# A transcript that ends on one of these is a correction/continuation cue.
+_REPAIR_CUES = (
+    "actually", "wait", "hold on", "hold up", "i mean", "i meant", "sorry",
+    "make that", "scratch that", "rather", "i'd rather", "wait a second",
+    "wait a minute", "one second", "one sec", "you know", "kind of",
+    "sort of", "let me think", "let me see", "no wait", "wait no",
+    "actually wait", "wait actually",
+)
+_REPAIR_CUE_WORDS = tuple(tuple(_norm(c).split()) for c in _REPAIR_CUES)
+_DANGLING_PHRASE_WORDS = tuple(tuple(_norm(p).split()) for p in _DANGLING_PHRASES)
+_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
+
+
+def _words(text: str) -> list[str]:
+    s = _norm(clean_transcript(text))
+    return _WORD_RE.findall(s)
+
+
+def _suffix_matches(words: list[str], phrases: tuple[tuple[str, ...], ...]) -> str:
+    joined = words
+    best = ""
+    for phrase in phrases:
+        n = len(phrase)
+        if n and len(joined) >= n and tuple(joined[-n:]) == phrase:
+            if n > len(best.split()):
+                best = " ".join(phrase)
+    return best
+
+
+def ends_with_repair_cue(text: str) -> bool:
+    """True when the transcript stops on a correction cue ("actually", "wait",
+    "I mean", "sorry", ...), not merely contains one mid-sentence."""
+    words = _words(text)
+    return bool(words) and bool(_suffix_matches(words, _REPAIR_CUE_WORDS))
+
+
+def dangling_tail(text: str) -> str:
+    """The open word, phrase or transitive verb a transcript ends on, or "".
+
+    "open the" -> "to the" is matched as "the"; "open the door" -> "";
+    "open" / "please open" -> "open"; "the door is open" -> "" (not a request
+    fragment); "Now draw" -> "draw"; "wait 5 seconds" -> "".
+    """
+    words = _words(text)
+    if not words:
+        return ""
+    phrase = _suffix_matches(words, _DANGLING_PHRASE_WORDS)
+    if phrase:
+        return phrase
+    last = words[-1]
+    if last in _DANGLING_WORDS:
+        return last
+    if last in _DANGLING_VERBS and all(w in _PREAMBLES for w in words[:-1]):
+        return last
+    return ""
+
+
+def transcript_looks_incomplete(text: str) -> bool:
+    """True when a transcript ends on a repair cue or a dangling open tail."""
+    return ends_with_repair_cue(text) or bool(dangling_tail(text))
+
+
+def repair_cue_only(text: str) -> bool:
+    """True when the whole transcript is just repair cue(s), e.g. "wait"."""
+    words = _words(text)
+    if not words:
+        return False
+    # Peel one repair cue from the end repeatedly; true only if nothing else
+    # remains ("wait", "actually wait", "I mean").
+    remaining = list(words)
+    while remaining:
+        matched = None
+        for cue in _REPAIR_CUE_WORDS:
+            n = len(cue)
+            if n and len(remaining) >= n and tuple(remaining[-n:]) == cue:
+                matched = n
+                break
+        if not matched:
+            return False
+        del remaining[-matched:]
+    return True
 
 
 _STOP_WORDS = {

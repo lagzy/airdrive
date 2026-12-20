@@ -107,6 +107,61 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # PEM private key blocks (complete, or cut off after the BEGIN line).
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?"
+            r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)"
+        ),
+        MARK,
+    ),
+    # GitHub, AWS, Stripe, Google OAuth, GitLab, npm, PyPI, Hugging Face and
+    # Supabase token shapes.
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), MARK),
+    (re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b"), MARK),
+    (re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}"), MARK),
+    (re.compile(r"\bya29\.[A-Za-z0-9_\-]{20,}"), MARK),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}"), MARK),
+    (
+        re.compile(
+            r"\b(?:npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_\-]{20,}"
+            r"|hf_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{20,})"
+        ),
+        MARK,
+    ),
+    # Email addresses (typed payloads, OCR text, prompts).
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+"
+            r"(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b"
+        ),
+        MARK,
+    ),
+    # One-time codes: only after a code label, so plain counts and timings are
+    # never scrubbed ("code=200", "ms=123456" stay intact).
+    (
+        re.compile(
+            r"(?i)(\b(?:otp|one[\s_-]?time(?:\s+(?:pass)?code)?|2fa|mfa|passcode|pin"
+            r"|verification\s+code|verify\s+code|security\s+code|confirmation\s+code"
+            r"|auth(?:entication)?\s+code|login\s+code|authenticator\s+code|recovery\s+code)"
+            r"(?:\s+code)?[\"']?(?:\s+(?:is|are)\s+|\s*[:=]\s*|\s+)[\"']?)"
+            r"([A-Za-z0-9][A-Za-z0-9-]{2,11})(?![A-Za-z0-9-])"
+        ),
+        r"\1" + MARK,
+    ),
+    # Credential labels a user might type or dictate ("password hunter2",
+    # "api_key: ...", "secret is ..."). The value must follow a separator or
+    # whitespace, so ordinary prose and "secret-go-key" are not matched here.
+    (
+        re.compile(
+            r"(?i)(\b(?:password|passphrase|passcode|secret|seed\s+phrase"
+            r"|api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|id[\s_-]?token"
+            r"|auth[\s_-]?token|api[\s_-]?token|private[\s_-]?key)\b[\"']?"
+            r"(?:\s+(?:is|are)\s+|\s*[:=]\s*|\s+)[\"']?)"
+            r"([^\s\"',;&}]{4,})"
+        ),
+        r"\1" + MARK,
+    ),
 ]
 
 
@@ -192,6 +247,13 @@ _ID_LABEL = re.compile(
     r"[\"']?\s*(?:[:=]|is)?\s*[\"'`(]?\s*$",
     re.I,
 )
+# The key-ish run can swallow the label too ("trace_id=8f1a..."), since "="
+# belongs to the run; recognize that form when deciding it is a support id.
+_ID_IN_RUN = re.compile(
+    r"^(?:request[\s_-]?id|cf[\s_-]?ray|trace[\s_-]?id|trace|correlation[\s_-]?id)"
+    r"[\"']?\s*[:=]\s*",
+    re.I,
+)
 
 
 def _looks_random(piece: str) -> bool:
@@ -220,7 +282,7 @@ def _looks_base64(run: str) -> bool:
 
 def _is_support_id(match: re.Match[str]) -> bool:
     run = match.group(0)
-    if _SUPPORT_ID.match(run):
+    if _SUPPORT_ID.match(run) or _ID_IN_RUN.match(run):
         return True
     before = match.string[max(0, match.start() - 40) : match.start()]
     return bool(_ID_LABEL.search(before))

@@ -133,14 +133,34 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     )
 
     @m.tool()
-    async def airdrive_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
-        data = await bridge.call("observe")
-        jpeg = data.pop("jpeg")
-        return [
-            TextContent(type="text", text=json.dumps(data)),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-        ]
+    async def airdrive_observe(
+        since_seq: int | None = None,
+        roi: list[int] | None = None,
+        max_edge: int | None = None,
+        include_image: bool = True,
+    ):
+        """Return the latest frame as a JPEG, or only its revision metadata when nothing
+        changed. Pass since_seq from the previous call (and keep the same roi/max_edge
+        viewport) to get status "unchanged" without an image; a changed or differently
+        framed screen returns status "changed" with a fresh JPEG. roi is [x0, y0, x1, y1]
+        in screenshot pixels, max_edge bounds the returned long edge, and include_image
+        false omits the image while still returning seq, observation_id, viewport and
+        freshness."""
+        kwargs = {}
+        if since_seq is not None:
+            kwargs["since_seq"] = since_seq
+        if roi is not None:
+            kwargs["roi"] = roi
+        if max_edge is not None:
+            kwargs["max_edge"] = max_edge
+        if include_image is False:
+            kwargs["include_image"] = False
+        data = dict(await bridge.call("observe", **kwargs))
+        jpeg = data.pop("jpeg", None)
+        content = [TextContent(type="text", text=json.dumps(data))]
+        if include_image and jpeg and data.get("status") != "unchanged":
+            content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+        return content
 
     @m.tool()
     async def airdrive_run_task(

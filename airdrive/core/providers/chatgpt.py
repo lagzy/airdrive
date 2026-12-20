@@ -46,7 +46,7 @@ from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
-from .. import __version__
+from .. import __version__, trust
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "airdrive_commands"
@@ -168,7 +168,7 @@ _TRUSTED_GIDS = {0, 80}  # wheel, admin
 _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 
 
-def _candidate_dirs(home: Path) -> list[str]:
+def _candidate_dirs(home: Path, env: dict[str, str] | None = None) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
     dirs = [
@@ -181,11 +181,40 @@ def _candidate_dirs(home: Path) -> list[str]:
         str(home / ".cargo/bin"),
     ]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
+    if os.name == "nt":
+        env = os.environ if env is None else env
+        appdata = Path(env.get("APPDATA") or home / "AppData" / "Roaming")
+        dirs.insert(
+            0,
+            str(
+                appdata
+                / "npm"
+                / "node_modules"
+                / "@openai"
+                / "codex"
+                / "node_modules"
+                / "@openai"
+                / "codex-win32-x64"
+                / "vendor"
+                / "x86_64-pc-windows-msvc"
+                / "bin"
+            ),
+        )
     return dirs
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """Explain when this platform cannot establish executable ownership."""
+    if os.name == "nt":
+        try:
+            if trust.checks_available():
+                return None
+        except (OSError, AttributeError, TypeError, ValueError):
+            pass
+        return (
+            "AirDrive could not verify Windows file ownership (ACL checks) needed to trust "
+            "the Codex CLI. Choose another provider."
+        )
     if not hasattr(os, "getuid"):
         return (
             "AirDrive could not find a trusted Codex CLI because file ownership checks "
@@ -195,9 +224,12 @@ def ownership_issue() -> str | None:
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root or this user, not writable by others (or by a group that
+    is not wheel/admin); on Windows, owner SID and DACL are checked natively."""
     if ownership_issue():
         return False
+    if os.name == "nt":
+        return trust.safe_owner(path)
     try:
         st = path.stat()
     except OSError:
@@ -214,6 +246,8 @@ def trusted_executable(path: str | Path) -> str | None:
     p = Path(path)
     if not p.is_absolute():
         return None
+    if os.name == "nt" and p.suffix.lower() != ".exe":
+        return None
     try:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
@@ -223,6 +257,11 @@ def trusted_executable(path: str | Path) -> str | None:
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
     return None
+
+
+def _cli_names(name: str) -> tuple[str, ...]:
+    """Names to try for a CLI in a folder: Windows installers add `.exe`."""
+    return (f"{name}.exe", name) if os.name == "nt" else (name,)
 
 
 def _path_dirs(env: dict[str, str]) -> list[str]:
@@ -256,13 +295,14 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
-    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+    for folder in [*_candidate_dirs(home or Path.home(), env), *_path_dirs(env)]:
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        for name in _cli_names("codex"):
+            found = trusted_executable(os.path.join(folder, name))
+            if found:
+                return found
     return None
 
 
@@ -289,6 +329,21 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+# Native Windows process startup, networking and Codex account lookup need
+# these. They contain paths, not credentials; API keys remain excluded.
+_WINDOWS_ENV_KEEP = frozenset(
+    {
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    }
+)
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -296,12 +351,17 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    keep = _ENV_KEEP | _WINDOWS_ENV_KEEP if os.name == "nt" else _ENV_KEEP
+    out = {k: v for k, v in env.items() if k in keep or k.startswith("LC_")}
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
-        *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *_candidate_dirs(home or Path.home(), env),
+        *(
+            [str(Path(env.get("SYSTEMROOT") or env.get("WINDIR")) / "System32")]
+            if os.name == "nt" and (env.get("SYSTEMROOT") or env.get("WINDIR"))
+            else _SYSTEM_PATH
+        ),
     ]
     path: list[str] = []
     for f in folders:

@@ -10,10 +10,15 @@ isolated; the enforcement is the client's per-frame window mask.
 
 from __future__ import annotations
 
+import math
 import time
+from collections.abc import Iterable, Mapping
 from io import BytesIO
+from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw
+
+from .act.mapping import screen_to_frame_rect
 
 LIT = 24  # gray level above which a pixel counts as content
 MAX_LIT_OUTSIDE = 0.02
@@ -143,3 +148,152 @@ def check(jpeg: bytes, box: tuple[int, int, int, int], limit: float = MAX_LIT_OU
     frac = lit_outside(jpeg, box)
     if frac > limit:
         raise RuntimeError(f"frame shows content outside the target app ({frac:.1%} lit); refusing to continue")
+
+
+# ---------------------------------------------------------------- redaction
+def _rect_values(rect: Any) -> tuple[float, float, float, float] | None:
+    """Read an ``(x, y, w, h)`` rect from a tuple/list or a row mapping."""
+    try:
+        if isinstance(rect, Mapping):
+            x = rect.get("x")
+            y = rect.get("y")
+            w = rect.get("w", rect.get("width"))
+            h = rect.get("h", rect.get("height"))
+        else:
+            values = tuple(rect)
+            if len(values) != 4:
+                return None
+            x, y, w, h = values
+        out = (float(x), float(y), float(w), float(h))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in out):
+        return None
+    if out[2] <= 0.0 or out[3] <= 0.0:
+        return None
+    return out
+
+
+def _display_spec(display: Any) -> Any:
+    """Accept a display mapping as well as a DisplayGeometry/4-tuple."""
+    if isinstance(display, Mapping):
+        width = display.get("width_pt", display.get("width", display.get("w")))
+        height = display.get("height_pt", display.get("height", display.get("h")))
+        return (display.get("x"), display.get("y"), width, height)
+    return display
+
+
+def map_rect_to_frame(
+    rect: Any,
+    frame_size: tuple[int, int],
+    display: Any = None,
+) -> tuple[int, int, int, int] | None:
+    """Clip a rect into a captured frame as inclusive-exclusive pixels.
+
+    ``rect`` is ``(x, y, w, h)``. With ``display`` (DisplayGeometry, mapping
+    or ``(x, y, w, h)`` in global screen coordinates) the rect is first mapped
+    into frame pixels; without it the rect is already in frame pixels. The
+    returned ``(x0, y0, x1, y1)`` is clipped to the frame and rounded outward
+    (floor/ceil) so redaction never leaves a fractional sliver unmasked.
+    Returns None when the rect is invalid or lies outside the frame.
+    """
+    try:
+        fw, fh = float(frame_size[0]), float(frame_size[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (math.isfinite(fw) and math.isfinite(fh)) or fw <= 0.0 or fh <= 0.0:
+        return None
+    values = _rect_values(rect)
+    if values is None:
+        return None
+    x, y, w, h = values
+    if display is not None:
+        mapped = screen_to_frame_rect((x, y, w, h), _display_spec(display), fw, fh)
+        if mapped is None:
+            return None
+        x, y, w, h = mapped
+    x0f, y0f, x1f, y1f = x, y, x + w, y + h
+    if not all(math.isfinite(v) for v in (x0f, y0f, x1f, y1f)):
+        return None
+    x0 = max(0, min(int(fw), math.floor(x0f)))
+    y0 = max(0, min(int(fh), math.floor(y0f)))
+    x1 = max(0, min(int(fw), math.ceil(x1f)))
+    y1 = max(0, min(int(fh), math.ceil(y1f)))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def _frame_dims(frame: Any) -> tuple[int, int] | None:
+    if isinstance(frame, Image.Image):
+        return int(frame.width), int(frame.height)
+    try:
+        import numpy as np
+    except Exception:
+        return None
+    if not isinstance(frame, np.ndarray):
+        return None
+    if frame.ndim == 2:
+        h, w = frame.shape
+    elif frame.ndim == 3 and frame.shape[2] > 0:
+        h, w = frame.shape[0], frame.shape[1]
+    else:
+        return None
+    return int(w), int(h)
+
+
+def _pil_black(mode: str) -> Any:
+    if mode == "RGBA":
+        return (0, 0, 0, 255)
+    if mode == "LA":
+        return (0, 255)
+    if mode == "RGB":
+        return (0, 0, 0)
+    if mode == "CMYK":
+        return (0, 0, 0, 255)
+    return 0
+
+
+def redact_frame_regions(
+    frame: Any,
+    rects: Iterable[Any] | None,
+    display: Any = None,
+) -> Any:
+    """Return ``frame`` with ``rects`` painted black.
+
+    Supports a Pillow ``Image`` (returns a copy of the same mode) and a numpy
+    array of any numeric dtype, grayscale or channels-last (returns a copy;
+    black is 0). ``rects`` are ``(x, y, w, h)`` tuples/lists or row mappings.
+    With ``display`` they are global screen/display rectangles mapped into
+    the frame; with ``display=None`` they are already frame pixels. Regions
+    are clipped to the frame and rounded outward. The input frame is never
+    mutated; when no rectangle intersects the frame the same object is
+    returned.
+    """
+    dims = _frame_dims(frame)
+    if dims is None:
+        raise TypeError("frame must be a PIL.Image.Image or numpy.ndarray")
+    boxes: list[tuple[int, int, int, int]] = []
+    for rect in rects or ():
+        box = map_rect_to_frame(rect, dims, display)
+        if box is not None:
+            boxes.append(box)
+    if not boxes:
+        return frame
+    if isinstance(frame, Image.Image):
+        out = frame.copy()
+        draw = ImageDraw.Draw(out)
+        fill = _pil_black(out.mode)
+        for x0, y0, x1, y1 in boxes:
+            draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=fill)
+        return out
+    try:
+        import numpy as np
+    except Exception as exc:  # pragma: no cover - numpy is a runtime dependency
+        raise TypeError("frame must be a PIL.Image.Image or numpy.ndarray") from exc
+    if not isinstance(frame, np.ndarray):
+        raise TypeError("frame must be a PIL.Image.Image or numpy.ndarray")
+    out = frame.copy()
+    for x0, y0, x1, y1 in boxes:
+        out[y0:y1, x0:x1] = 0
+    return out

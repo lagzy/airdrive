@@ -8,13 +8,20 @@ from __future__ import annotations
 
 import hashlib
 import io
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 DIFF_THRESHOLD = 1.5
 TILE_THRESHOLD = 6.0
 TILE_GRID = (12, 10)
 THUMB_SIZE = (96, 60)
+
+PATCH_THRESHOLD = 24.0
+PATCH_GRID = (16, 16)
+# Cap sparse connected-component filtering so a full-page change stays cheap.
+_PATCH_COMPONENT_LIMIT = 6000
+_PATCH_MIN_CELL_DELTA = 2.5
 
 
 def _normalize_ws(value: Any) -> str:
@@ -69,6 +76,361 @@ def compare_frames(before_frame: Any, after_frame: Any) -> dict[str, Any]:
             return {"changed": True, "diff": 1.0, "method": "hash"}
     except Exception:
         return {"changed": False, "diff": 0.0, "method": "unavailable"}
+
+
+def _patch_result(
+    *,
+    changed: bool,
+    changed_pixels: int = 0,
+    changed_fraction: float = 0.0,
+    mean_delta: float = 0.0,
+    bbox: list[int] | None = None,
+    max_delta: float = 0.0,
+    method: str = "pixels",
+    **extra: Any,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "changed": bool(changed),
+        "changed_pixels": int(changed_pixels),
+        "changed_fraction": round(float(changed_fraction or 0.0), 6),
+        "mean_delta": round(float(mean_delta or 0.0), 3),
+        "bbox": bbox,
+        "max_delta": round(float(max_delta or 0.0), 3),
+        "method": method,
+    }
+    out.update(extra)
+    return out
+
+
+def _decode_frame_image(frame: Any) -> Any:
+    """Decode a Frame/bytes/PIL image to RGB PIL image, or None."""
+    try:
+        from PIL import Image
+
+        if isinstance(frame, Image.Image):
+            return frame.convert("RGB")
+    except Exception:
+        pass
+    data = _frame_bytes(frame)
+    if not data:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            return img.convert("RGB")
+    except Exception:
+        return None
+
+
+def _rect_box(rect: Any, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """Resolve a rect to a clipped half-open pixel box (x0, y0, x1, y1).
+
+    AirDrive's rect convention is ``(x, y, w, h)`` (ControlRef/OcrLine) and
+    mappings may use either ``{x, y, w, h}`` or ``{left, top, right, bottom}``.
+    A 4-sequence whose third/fourth values are clearly right/bottom bounds is
+    also accepted. Out-of-bounds coordinates are clipped; an empty result is
+    returned as None.
+    """
+    if rect is None:
+        return (0, 0, width, height)
+    try:
+        if isinstance(rect, Mapping):
+            if all(k in rect for k in ("x", "y", "w", "h")):
+                x, y, w, h = (float(rect[k]) for k in ("x", "y", "w", "h"))
+            elif all(k in rect for k in ("left", "top", "right", "bottom")):
+                left, top, right, bottom = (
+                    float(rect[k]) for k in ("left", "top", "right", "bottom")
+                )
+                x, y, w, h = left, top, right - left, bottom - top
+            elif all(k in rect for k in ("x0", "y0", "x1", "y1")):
+                x0, y0, x1, y1 = (float(rect[k]) for k in ("x0", "y0", "x1", "y1"))
+                x, y, w, h = x0, y0, x1 - x0, y1 - y0
+            else:
+                return None
+        elif isinstance(rect, Sequence) and not isinstance(rect, (str, bytes, bytearray)):
+            if len(rect) < 4:
+                return None
+            a, b, c, d = (float(v) for v in rect[:4])
+            if c <= a or d <= b:
+                # Not a valid (x0, y0, x1, y1); treat as (x, y, w, h).
+                x, y, w, h = a, b, c, d
+            elif (a + c > width or b + d > height) and c <= width and d <= height:
+                # Treat as half-open (x0, y0, x1, y1) when (x, y, w, h)
+                # would run past the frame while the bounds still fit.
+                x, y, w, h = a, b, c - a, d - b
+            else:
+                x, y, w, h = a, b, c, d
+        else:
+            return None
+        x0 = int(round(x))
+        y0 = int(round(y))
+        x1 = int(round(x + w))
+        y1 = int(round(y + h))
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        x0 = max(0, min(width, x0))
+        y0 = max(0, min(height, y0))
+        x1 = max(0, min(width, x1))
+        y1 = max(0, min(height, y1))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return (x0, y0, x1, y1)
+    except Exception:
+        return None
+
+
+def _normalize_grid(grid: Any) -> tuple[int, int]:
+    try:
+        cols, rows = int(grid[0]), int(grid[1])
+    except Exception:
+        return PATCH_GRID
+    if cols < 1 or rows < 1:
+        return PATCH_GRID
+    return cols, rows
+
+
+def _normalize_threshold(threshold: Any) -> float:
+    try:
+        value = float(threshold)
+    except Exception:
+        return PATCH_THRESHOLD
+    return value if value > 0 else PATCH_THRESHOLD
+
+
+def _caret_component(width: int, height: int, area: int) -> bool:
+    # A blinking text caret is a tiny, narrow vertical bar (localdive:
+    # width <= 3 and 8..80 tall). Real controls/toggles/text are wider or
+    # much larger, so this stays shape/texture safe.
+    return area <= 1 or (width <= 3 and 8 <= height <= 80)
+
+
+def _filter_components(mask: Any, limit: int = _PATCH_COMPONENT_LIMIT) -> Any:
+    """Drop isolated single-pixel noise and caret-shaped components."""
+    import numpy as np
+
+    ys, xs = np.nonzero(mask)
+    count = int(xs.size)
+    if count == 0 or count > limit:
+        if count > limit:
+            return mask
+        return np.zeros_like(mask, dtype=bool)
+    points = set(zip(xs.tolist(), ys.tolist()))
+    offsets = [(dx, dy) for dx in range(-2, 3) for dy in range(-2, 3) if dx or dy]
+    kept: set[tuple[int, int]] = set()
+    while points:
+        start = points.pop()
+        piece = [start]
+        for px, py in piece:
+            for dx, dy in offsets:
+                near = (px + dx, py + dy)
+                if near in points:
+                    points.remove(near)
+                    piece.append(near)
+        if not piece:
+            continue
+        piece_x = [p[0] for p in piece]
+        piece_y = [p[1] for p in piece]
+        w = max(piece_x) - min(piece_x) + 1
+        h = max(piece_y) - min(piece_y) + 1
+        if _caret_component(w, h, len(piece)):
+            continue
+        kept.update(piece)
+    out = np.zeros_like(mask, dtype=bool)
+    if kept:
+        ky = np.fromiter((p[1] for p in kept), dtype=np.int64)
+        kx = np.fromiter((p[0] for p in kept), dtype=np.int64)
+        out[ky, kx] = True
+    return out
+
+
+def _mask_ignore_array(mask: Any, box: tuple[int, int, int, int], full_size: tuple[int, int]) -> Any:
+    """Return a bool ignore array for the cropped box, or None."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        x0, y0, x1, y1 = box
+        if hasattr(mask, "convert") and hasattr(mask, "size"):
+            img = mask.convert("L")
+            if img.size != full_size:
+                return None
+            arr = np.asarray(img.crop((x0, y0, x1, y1)), dtype=np.uint8)
+            return arr > 0
+        if isinstance(mask, np.ndarray):
+            if mask.shape[:2] != (full_size[1], full_size[0]):
+                return None
+            crop = mask[y0:y1, x0:x1]
+            if crop.ndim == 3:
+                crop = crop.max(axis=2)
+            return crop > 0
+        if isinstance(mask, (list, tuple)):
+            out = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+            for item in mask:
+                sub = _rect_box(item, full_size[0], full_size[1])
+                if sub is None:
+                    continue
+                sx0, sy0, sx1, sy1 = sub
+                ix0 = max(0, sx0 - x0)
+                iy0 = max(0, sy0 - y0)
+                ix1 = max(0, sx1 - x0)
+                iy1 = max(0, sy1 - y0)
+                if ix1 > ix0 and iy1 > iy0:
+                    out[iy0:iy1, ix0:ix1] = True
+            return out
+    except Exception:
+        return None
+    return None
+
+
+def compare_patch(
+    before: Any,
+    after: Any,
+    rect: Any = None,
+    threshold: float = PATCH_THRESHOLD,
+    grid: tuple[int, int] = PATCH_GRID,
+    *,
+    mask: Any = None,
+    ignore_rects: Any = None,
+) -> dict[str, Any]:
+    """Compare a full-resolution patch (or the whole frame) for real changes.
+
+    Unlike :func:`compare_frames` (which downscales to a 96x60 thumbnail), this
+    works at native resolution, so a small checkbox/toggle cannot be diluted
+    away by the rest of the screen. ``rect`` follows AirDrive's ``(x, y, w, h)``
+    convention (mappings and clipped bounds are accepted). Brightness deltas
+    below ``threshold`` are ignored as compression/antialias noise; tiny
+    caret-shaped components and optional ``mask``/``ignore_rects`` static
+    regions are filtered out; ``grid`` cells with no meaningful change are
+    dropped so scattered single-pixel noise is not a false positive.
+
+    Returns ``{changed, changed_pixels, changed_fraction, mean_delta, bbox,
+    max_delta, method}`` where ``bbox`` is a half-open ``[x0, y0, x1, y1]``
+    frame-pixel box (or None). Never raises.
+    """
+    try:
+        before_img = _decode_frame_image(before)
+        after_img = _decode_frame_image(after)
+        if before_img is None or after_img is None:
+            before_bytes = _frame_bytes(before)
+            after_bytes = _frame_bytes(after)
+            if not before_bytes or not after_bytes:
+                return _patch_result(changed=False, method="unavailable")
+            same = hashlib.sha256(before_bytes).digest() == hashlib.sha256(after_bytes).digest()
+            if same:
+                return _patch_result(changed=False, method="hash")
+            return _patch_result(
+                changed=True,
+                changed_pixels=1,
+                changed_fraction=1.0,
+                mean_delta=1.0,
+                bbox=None,
+                max_delta=1.0,
+                method="hash",
+            )
+
+        width, height = before_img.size
+        if after_img.size != (width, height):
+            full_w = max(width, int(after_img.size[0]))
+            full_h = max(height, int(after_img.size[1]))
+            return _patch_result(
+                changed=True,
+                changed_pixels=full_w * full_h,
+                changed_fraction=1.0,
+                mean_delta=255.0,
+                bbox=[0, 0, full_w, full_h],
+                max_delta=255.0,
+                method="shape",
+                shape_mismatch=True,
+            )
+
+        box = _rect_box(rect, width, height)
+        if box is None:
+            return _patch_result(changed=False)
+
+        import numpy as np
+
+        x0, y0, x1, y1 = box
+        a = np.asarray(before_img.crop(box), dtype=np.int16)
+        b = np.asarray(after_img.crop(box), dtype=np.int16)
+        diff = np.abs(a - b).max(axis=2)
+        if diff.size == 0:
+            return _patch_result(changed=False)
+
+        th = _normalize_threshold(threshold)
+        if mask is not None:
+            ignored = _mask_ignore_array(mask, box, (width, height))
+            if ignored is not None:
+                diff = diff.copy()
+                diff[ignored] = 0
+        if ignore_rects:
+            ignored_rects = _mask_ignore_array(list(ignore_rects), box, (width, height))
+            if ignored_rects is not None:
+                diff = diff.copy()
+                diff[ignored_rects] = 0
+
+        strong = diff >= th
+        if not bool(strong.any()):
+            return _patch_result(
+                changed=False,
+                mean_delta=float(diff.mean()),
+                max_delta=float(diff.max()),
+            )
+
+        filtered = _filter_components(strong)
+        if not bool(filtered.any()):
+            return _patch_result(
+                changed=False,
+                mean_delta=float(diff.mean()),
+                max_delta=float(diff.max()),
+            )
+
+        # Drop weak grid cells: scattered compression/texture noise should not
+        # trip verification, while a compact toggle stays dense inside its cell.
+        h, w = diff.shape
+        cols, rows = _normalize_grid(grid)
+        ec = max(1, min(cols, w))
+        er = max(1, min(rows, h))
+        cell_floor = min(th, max(_PATCH_MIN_CELL_DELTA, th * 0.1))
+        strong_diff = np.where(filtered, diff, 0)
+        y_idx = (np.arange(h, dtype=np.int64) * er // h)
+        x_idx = (np.arange(w, dtype=np.int64) * ec // w)
+        flat_idx = (y_idx[:, None] * ec + x_idx[None, :]).ravel()
+        cell_sum = np.bincount(flat_idx, weights=strong_diff.ravel(), minlength=er * ec)
+        cell_cnt = np.bincount(flat_idx, minlength=er * ec)
+        cell_mean = cell_sum / np.maximum(cell_cnt, 1)
+        cell_ok = (cell_mean >= cell_floor).reshape(er, ec)
+        accepted = filtered & cell_ok[y_idx[:, None], x_idx[None, :]]
+        if not bool(accepted.any()):
+            return _patch_result(
+                changed=False,
+                mean_delta=float(diff.mean()),
+                max_delta=float(diff.max()),
+            )
+
+        ays, axs = np.nonzero(accepted)
+        changed_pixels = int(axs.size)
+        bbox = [
+            int(x0 + axs.min()),
+            int(y0 + ays.min()),
+            int(x0 + axs.max() + 1),
+            int(y0 + ays.max() + 1),
+        ]
+        area = int(w * h)
+        return _patch_result(
+            changed=True,
+            changed_pixels=changed_pixels,
+            changed_fraction=changed_pixels / area if area else 0.0,
+            mean_delta=float(diff.mean()),
+            bbox=bbox,
+            max_delta=float(diff.max()),
+            method="pixels",
+        )
+    except Exception:
+        return _patch_result(changed=False, method="unavailable")
 
 
 def _line_text(line: Any) -> str:
@@ -171,6 +533,36 @@ def _result(
     }
 
 
+def _find_target_rect(extra: Mapping[str, Any], args: Mapping[str, Any]) -> Any:
+    """Find an optional target rect from extra/tool args for local patch checks."""
+    for key in (
+        "target_rect",
+        "local_rect",
+        "click_rect",
+        "type_rect",
+        "focus_rect",
+        "patch_rect",
+        "target_box",
+        "rect",
+    ):
+        if key in extra and extra.get(key) is not None:
+            return extra.get(key)
+    target = extra.get("target")
+    if isinstance(target, Mapping):
+        if target.get("rect") is not None:
+            return target.get("rect")
+        if all(k in target for k in ("x", "y", "w", "h")):
+            return target
+    for key in ("target_rect", "local_rect", "patch_rect", "rect", "target_box", "bounds"):
+        if key in args and args.get(key) is not None:
+            return args.get(key)
+    if all(k in args for k in ("x", "y", "w", "h")):
+        return {k: args[k] for k in ("x", "y", "w", "h")}
+    if all(k in args for k in ("left", "top", "right", "bottom")):
+        return {k: args[k] for k in ("left", "top", "right", "bottom")}
+    return None
+
+
 def _unverified_hint(method: str) -> str:
     if method == "unavailable":
         return "screen comparison unavailable — call desktop_verify or desktop_observe before retrying."
@@ -215,6 +607,43 @@ def verify_action(
         diff = float(cmp.get("diff") or 0.0)
         frame_method = str(cmp.get("method") or "unavailable")
 
+        # Local patch verification: when the caller knows the target rect, a
+        # small toggle/checkbox change counts even if the 96x60 whole-frame
+        # thumbnail misses it, and animation outside the rect is ignored.
+        # Whole-page navigation keeps the existing foreground/whole-frame
+        # decisions unchanged.
+        patch: dict[str, Any] | None = None
+        patch_used = False
+        full_frame_changed = changed
+        if name not in ("desktop_open", "desktop_open_app", "desktop_scroll"):
+            target_rect = _find_target_rect(extra_map, args_map)
+            if target_rect is not None:
+                patch = compare_patch(
+                    before_frame,
+                    after_frame,
+                    rect=target_rect,
+                    mask=extra_map.get("static_mask") if "static_mask" in extra_map else extra_map.get("mask"),
+                    ignore_rects=extra_map.get("static_regions")
+                    if "static_regions" in extra_map
+                    else extra_map.get("ignore_rects"),
+                )
+                if patch.get("method") == "pixels":
+                    changed = bool(patch.get("changed"))
+                    patch_used = True
+
+        def _finish(status: str, method: str, hint: str) -> dict[str, Any]:
+            out = _result(status, method, changed, diff, hint)
+            if patch_used and patch is not None:
+                out["changed_box"] = patch.get("bbox")
+                out["changed_pixels"] = patch.get("changed_pixels", 0)
+                out["changed_fraction"] = patch.get("changed_fraction", 0.0)
+                out["mean_delta"] = patch.get("mean_delta", 0.0)
+                out["max_delta"] = patch.get("max_delta", 0.0)
+                out["local"] = patch
+                out["patch"] = patch
+                out["full_frame_changed"] = bool(full_frame_changed)
+            return out
+
         b_app, b_title = _foreground(before_info)
         a_app, a_title = _foreground(after_info)
         fg_changed = bool((a_app and a_app != b_app) or (a_title and a_title != b_title))
@@ -237,9 +666,9 @@ def verify_action(
                     hint = "Foreground app changed."
                 elif a_title and a_title != b_title:
                     hint = "Foreground window title changed."
-                return _result("verified", "foreground", changed, diff, hint)
+                return _finish("verified", "foreground", hint)
             if changed:
-                return _result("verified", "pixels", changed, diff, "Visible change detected.")
+                return _finish("verified", "pixels", "Visible change detected.")
         elif name == "desktop_type":
             typed = args_map.get("text")
             typed_text = str(typed) if isinstance(typed, str) else ""
@@ -247,9 +676,9 @@ def verify_action(
             # before the action (a heading, window title, "yes") never proves the
             # keystrokes landed.
             if _contains(post_ocr, typed_text) and not _contains(pre_ocr, typed_text):
-                return _result("verified", "ocr", changed, diff, "Typed text appeared in OCR.")
+                return _finish("verified", "ocr", "Typed text appeared in OCR.")
             if changed:
-                return _result("verified", "pixels", changed, diff, "Visible change detected.")
+                return _finish("verified", "pixels", "Visible change detected.")
         elif name == "desktop_hover":
             tooltip = _extra_first(extra_map, "tooltip", "new_tooltip", "new_tooltip_text", "tooltip_text")
             if not tooltip:
@@ -262,13 +691,13 @@ def verify_action(
             if not tooltip and post_ocr and _normalize_ws(post_ocr).casefold() != _normalize_ws(pre_ocr).casefold():
                 tooltip = _normalize_ws(post_ocr)
             if tooltip:
-                return _result("verified", "ocr", changed, diff, "Tooltip or new text appeared.")
+                return _finish("verified", "ocr", "Tooltip or new text appeared.")
             if changed:
-                return _result("verified", "pixels", changed, diff, "Visible change detected.")
+                return _finish("verified", "pixels", "Visible change detected.")
         else:
             # click / drag / scroll / keys / any other mutating action.
             if changed:
-                return _result("verified", "pixels", changed, diff, "Visible change detected.")
+                return _finish("verified", "pixels", "Visible change detected.")
 
         if frame_method == "pixels":
             method = "pixels"
@@ -278,7 +707,7 @@ def verify_action(
             method = "ocr"
         else:
             method = "unavailable"
-        return _result("unverified", method, changed, diff, _unverified_hint(method))
+        return _finish("unverified", method, _unverified_hint(method))
     except Exception:
         return _result(
             "unverified",
@@ -286,6 +715,87 @@ def verify_action(
             False,
             0.0,
             "screen comparison unavailable — call desktop_verify or desktop_observe before retrying.",
+        )
+
+
+def normalize_visible_text(
+    value: Any,
+    *,
+    casefold: bool = True,
+    collapse_whitespace: bool = True,
+) -> str:
+    """Normalize visible text for readback comparison (pure, no logging).
+
+    NFKC-folds compatibility forms, strips zero-width/bidi/control/private-use
+    characters (invisible screen-spoofing characters), collapses whitespace,
+    and optionally case-folds. Never raises.
+    """
+    try:
+        if value is None:
+            return ""
+        text = unicodedata.normalize("NFKC", str(value))
+        out: list[str] = []
+        for ch in text:
+            cat = unicodedata.category(ch)
+            if cat in ("Cf", "Cc", "Cs", "Co", "Cn"):
+                if ch in "\t\r\n\v\f":
+                    out.append(" ")
+                continue
+            if ch.isspace():
+                out.append(" ")
+            else:
+                out.append(ch)
+        text = "".join(out)
+        if collapse_whitespace:
+            text = " ".join(text.split())
+        else:
+            text = text.strip()
+        if casefold:
+            text = text.casefold()
+        return text
+    except Exception:
+        return ""
+
+
+class _ReadbackResult(dict):
+    """Dict result that is truthy iff the readback matched."""
+
+    def __bool__(self) -> bool:
+        return bool(self.get("verified"))
+
+
+def verify_value_readback(
+    expected: Any,
+    actual: Any,
+    *,
+    case_sensitive: bool = False,
+    substring: bool = False,
+) -> dict[str, Any]:
+    """Compare an expected value with an observed readback (pure, never raises).
+
+    Whitespace/case/zero-width differences are normalized away by default.
+    Returns a dict ``{verified, status, match, hint}`` that is truthy iff the
+    readback matched; values themselves are not echoed (safe for secrets).
+    """
+    try:
+        want = normalize_visible_text(expected, casefold=not case_sensitive)
+        got = normalize_visible_text(actual, casefold=not case_sensitive)
+        if substring:
+            ok = bool(want) and want in got
+        else:
+            ok = want == got
+        return _ReadbackResult(
+            verified=bool(ok),
+            status="verified" if ok else "failed",
+            match=bool(ok),
+            hint="value readback matched." if ok else "value readback did not match.",
+        )
+    except Exception:
+        return _ReadbackResult(
+            verified=False,
+            status="failed",
+            match=False,
+            hint="value readback did not match.",
         )
 
 

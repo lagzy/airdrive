@@ -129,6 +129,9 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "claudecode",
+        "claude-code",
+        "claude-plan",
         "parakeet",
         "canary",
         "whisper",
@@ -1675,6 +1678,45 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    memory = sub.add_parser(
+        "memory",
+        help="persistent owner memory and pinned anchors (local non-authoritative reference data)",
+    )
+    memory.add_argument("--path", dest="memory_path", help="memory file (default ~/.config/airdrive/memory.md)")
+    memory.add_argument("--json", dest="memory_json", action="store_true", help="one JSON object")
+    msub = memory.add_subparsers(dest="memory_cmd")
+
+    def memory_common(sp):
+        sp.add_argument(
+            "--path",
+            dest="memory_path",
+            default=argparse.SUPPRESS,
+            help="memory file (default ~/.config/airdrive/memory.md)",
+        )
+        sp.add_argument(
+            "--json",
+            dest="memory_json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="one JSON object",
+        )
+
+    ml = msub.add_parser("list", help="show memory entries and pinned anchors (the default)")
+    memory_common(ml)
+    ma = msub.add_parser("add", help='add a memory entry: airdrive memory add "Prefers metric units"')
+    memory_common(ma)
+    ma.add_argument("text")
+    ma.add_argument("--pin", action="store_true", help="add as a pinned anchor")
+    mf = msub.add_parser("forget", help="forget a memory entry by 1-based index or exact text")
+    memory_common(mf)
+    mf.add_argument("target")
+    mf.add_argument("--pin", action="store_true", help="match a pinned anchor instead of a note")
+    ms = msub.add_parser("set", help="replace memory entries (text argument, or stdin when omitted)")
+    memory_common(ms)
+    ms.add_argument("text", nargs="?", help="memory text or lines; omit to read stdin")
+    ms.add_argument("--clear-pins", action="store_true", help="also forget pinned anchors")
+    memory.set_defaults(func=cmd_memory)
     return p
 
 
@@ -1747,6 +1789,116 @@ def cmd_notes(args) -> int:
     except AppNotesError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    return 0
+
+
+def _memory_out(snapshot, action: str, ok: bool = True, error: str | None = None) -> int:
+    out = {
+        "ok": ok,
+        "error": error,
+        "action": action,
+        "path": str(snapshot.path) if snapshot is not None else None,
+        "revision": snapshot.revision if snapshot is not None else None,
+        "hash": snapshot.content_hash if snapshot is not None else None,
+        "entries": list(snapshot.entries) if snapshot is not None else [],
+        "pinned": list(snapshot.pinned) if snapshot is not None else [],
+    }
+    print(json.dumps(out, ensure_ascii=True))
+    return 0 if ok else 1
+
+
+def cmd_memory(args) -> int:
+    from ..user_memory import (
+        MAX_CHARS,
+        MAX_LINES,
+        UserMemoryError,
+        add_memory,
+        forget_memory,
+        load_memory,
+        memory_path,
+        save_memory,
+    )
+
+    raw_path = getattr(args, "memory_path", None)
+    as_json = bool(getattr(args, "memory_json", False))
+    action = getattr(args, "memory_cmd", None) or "list"
+    path = memory_path(raw_path)
+    snap = None
+    try:
+        match action:
+            case "add":
+                snap = add_memory(args.text, pinned=bool(getattr(args, "pin", False)), path=path)
+            case "forget":
+                raw_target = args.target
+                target_text = raw_target.strip()
+                if target_text.startswith("-") or target_text.isdigit():
+                    try:
+                        number = int(target_text)
+                    except ValueError:
+                        raise UserMemoryError(f"no memory entry matches {raw_target!r}") from None
+                    if number < 1:
+                        raise UserMemoryError("memory entries are numbered from 1 in `airdrive memory list`")
+                    snap = forget_memory(number - 1, pinned=bool(getattr(args, "pin", False)), path=path)
+                else:
+                    snap = forget_memory(raw_target, pinned=bool(getattr(args, "pin", False)), path=path)
+            case "set":
+                text = args.text if getattr(args, "text", None) is not None else sys.stdin.read()
+                pinned = [] if getattr(args, "clear_pins", False) else list(load_memory(path).pinned)
+                snap = save_memory(text, pinned=pinned, path=path)
+            case _:
+                snap = load_memory(path)
+                action = "list"
+    except UserMemoryError as exc:
+        if as_json:
+            return _memory_out(snap, action, ok=False, error=str(exc))
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if as_json:
+        return _memory_out(snap, action)
+
+    match action:
+        case "add":
+            if getattr(args, "pin", False):
+                print(
+                    f"added pinned anchor ({len(snap.pinned)} pinned, {len(snap.entries)} entries; "
+                    f"revision {snap.revision})"
+                )
+            else:
+                print(
+                    f"added memory entry ({len(snap.entries)} entries, {len(snap.pinned)} pinned; "
+                    f"revision {snap.revision})"
+                )
+        case "forget":
+            print(
+                f"forgot {args.target.strip()} ({len(snap.entries)} entries, {len(snap.pinned)} pinned; "
+                f"revision {snap.revision})"
+            )
+        case "set":
+            print(
+                f"saved memory: {len(snap.entries)} entries, {len(snap.pinned)} pinned anchors; "
+                f"revision {snap.revision}"
+            )
+        case _:
+            if snap.is_empty:
+                print('no memory yet: airdrive memory add "<text>"')
+            else:
+                lines = sum(len(entry) for entry in snap.entries) + sum(
+                    len(anchor) for anchor in snap.pinned
+                )
+                print(
+                    f"memory: {snap.path} (revision {snap.revision}, hash {snap.content_hash[:12]}, "
+                    f"{len(snap.entries) + len(snap.pinned)}/{MAX_LINES} lines, {lines}/{MAX_CHARS} characters)"
+                )
+                if snap.entries:
+                    print("entries:")
+                    for index, entry in enumerate(snap.entries, 1):
+                        print(f"  {index}. {entry}")
+                if snap.pinned:
+                    print("pinned anchors:")
+                    for anchor in snap.pinned:
+                        print(f"  - {anchor}")
+            print(f"(stored in {snap.path}; non-authoritative reference data)")
     return 0
 
 

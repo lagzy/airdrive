@@ -49,6 +49,11 @@ class EnergyVAD:
     noise_steady_db: float = 6.0  # and within this range of levels the whole time
     max_utterance_s: float = 20.0
     noise_db: float = -60.0
+    # Audio kept before the chunk that opens speech (so word onsets are not
+    # clipped, including in auto-talk). Time-based rather than chunk-count so
+    # small chunks cannot shrink it below the 160 ms lead-in; 300 ms leaves at
+    # least ~160 ms before onset after the 90 ms start detector.
+    preroll_ms: int = 300
     base_hangover_ms: int = 0  # endpoint reset value (0 -> hangover_ms)
     _voiced_samples: int = 0
     _silent_samples: int = 0
@@ -59,12 +64,31 @@ class EnergyVAD:
     _active: bool = False
     _buf: bytearray = field(default_factory=bytearray)
     _pre: list[bytes] = field(default_factory=list)
+    _pre_bytes: int = 0
     _total_samples: int = 0
 
     def __post_init__(self) -> None:
         if not self.base_hangover_ms:
             self.base_hangover_ms = int(self.hangover_ms)
         self.hangover_ms = self.base_hangover_ms
+        self.preroll_ms = max(160, int(self.preroll_ms))
+
+    def _remember_pre(self, pcm: bytes) -> None:
+        """Keep the newest chunk whole and at least `preroll_ms` of earlier audio."""
+        self._pre.append(pcm)
+        self._pre_bytes += len(pcm)
+        limit = max(2, int(self.rate * self.preroll_ms / 1000) * 2)
+        # Never pop the newest chunk; keep enough history before it to cover
+        # the lead-in even when chunks are larger than the window.
+        while len(self._pre) > 2:
+            prior = self._pre_bytes - len(self._pre[-1])
+            if prior - len(self._pre[0]) < limit:
+                break
+            self._pre_bytes -= len(self._pre.pop(0))
+
+    def _clear_pre(self) -> None:
+        self._pre = []
+        self._pre_bytes = 0
 
     @property
     def _t(self) -> float:
@@ -89,9 +113,9 @@ class EnergyVAD:
             self.noise_db = 0.95 * self.noise_db + 0.05 * db
         out: list[VADEvent] = []
         if not self._active:
-            # EnergyVAD keeps its short 0.3 s pre-roll (existing contract);
-            # SileroVAD below uses the mimo-stt demo's ~1 s ring instead.
-            self._pre = (self._pre + [pcm])[-10:]
+            # Time-based pre-roll (default 300 ms) so auto-talk word onsets
+            # survive the 90 ms start detector regardless of chunk size.
+            self._remember_pre(pcm)
             self._voiced_samples = self._voiced_samples + samples if voiced else 0
             self._peak_db = max(self._peak_db, db) if voiced else -120.0
             if self._voiced_samples * 1000 >= self.start_ms * self.rate:
@@ -136,7 +160,7 @@ class EnergyVAD:
             self._voiced_samples = 0
             self._peak_db = -120.0
             self._buf = bytearray()
-            self._pre = []
+            self._clear_pre()
             self.hangover_ms = self.base_hangover_ms
         return out
 
@@ -172,7 +196,7 @@ class EnergyVAD:
         self._silent_samples = 0
         self._steady_samples = 0
         self._peak_db = -120.0
-        self._pre = []
+        self._clear_pre()
         self.hangover_ms = self.base_hangover_ms
         return out
 
@@ -267,6 +291,7 @@ class SileroVAD:
         max_speech_s: float = 20.0,
         num_threads: int = 1,
         hangover_ms: int | None = None,
+        preroll_ms: int = 1000,
     ):
         import sherpa_onnx
 
@@ -292,6 +317,8 @@ class SileroVAD:
         # timer: on a noisy mic Silero's speech flag flickers, so its segment
         # never finalizes and no "end" event would ever arrive.
         self._pre: list[bytes] = []
+        self._pre_bytes = 0
+        self.preroll_ms = max(160, int(preroll_ms))
         self._silent_samples = 0
         self._steady_samples = 0
         self._steady_lo = 0.0
@@ -343,10 +370,21 @@ class SileroVAD:
             self._steady_lo = self._steady_hi = db
             self._steady_samples = samples
 
+    def _remember_pre(self, pcm: bytes) -> None:
+        self._pre.append(pcm)
+        self._pre_bytes += len(pcm)
+        limit = max(2, int(self.rate * self.preroll_ms / 1000) * 2)
+        while len(self._pre) > 2:
+            prior = self._pre_bytes - len(self._pre[-1])
+            if prior - len(self._pre[0]) < limit:
+                break
+            self._pre_bytes -= len(self._pre.pop(0))
+
     def _end_utterance(self) -> None:
         self._active = False
         self._cur_pcm = b""
         self._pre = []
+        self._pre_bytes = 0
         self._silent_samples = 0
         self._steady_samples = 0
         self._peak_db = -120.0
@@ -389,7 +427,7 @@ class SileroVAD:
         if not self._active:
             if not voiced:
                 self.noise_db = 0.95 * self.noise_db + 0.05 * db
-            self._pre = (self._pre + [pcm_f])[-33:]  # ~1 s pre-roll (mimo-stt demo)
+            self._remember_pre(pcm_f)  # time-based (~1 s) pre-roll
             if speech_now:
                 self._active = True
                 self._cur_pcm = b"".join(self._pre)
