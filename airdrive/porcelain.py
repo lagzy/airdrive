@@ -3078,7 +3078,7 @@ class AirDriveUi(QObject):
 
         self.panel.submitted.connect(self.submitted)
         self.panel.stop_clicked.connect(self.stop_clicked)
-        self.panel.mute_toggled.connect(self.mute_toggled)
+        self.panel.mute_toggled.connect(self._on_panel_mute)
         self.panel.voice_mode_changed.connect(self._on_voice_mode_changed)
         self.panel.mode_changed.connect(self.mode_changed)
         self.panel.confirm_reply.connect(self.confirm_reply)
@@ -3270,7 +3270,7 @@ class AirDriveUi(QObject):
         return copy.deepcopy(self._settings)
 
     def _on_voice_mode_changed(self, mode: str) -> None:
-        self._settings["voice_mode"] = _norm_voice_mode(mode)
+        self.set_voice_mode(mode)
         if self._dialog is not None and self._dialog.isVisible():
             self._dialog.set_settings(self._settings)
         self.voice_mode_changed.emit(self._settings["voice_mode"])
@@ -3299,10 +3299,17 @@ class AirDriveUi(QObject):
         self.subtitles.set_drawing_count(count)
 
     def set_level(self, level: float) -> None:
+        if self.subtitles.muted() or self._settings.get("voice_mode") == "typing":
+            return
         self.subtitles.set_level(level)
+        self.orb.set_level(level)
+
+    def _on_panel_mute(self, muted: bool) -> None:
+        self.set_muted(bool(muted))
+        self.mute_toggled.emit(bool(muted))
 
     def _on_capsule_mute(self, muted: bool) -> None:
-        self.panel.set_muted(muted)
+        self.set_muted(bool(muted))
         self.mute_toggled.emit(bool(muted))
 
     def set_transcript(self, kind: str, text: str) -> None:
@@ -3329,6 +3336,7 @@ class AirDriveUi(QObject):
         self.subtitles.set_muted(muted)
         if muted:
             self.subtitles.hide_caption()
+            self.orb.clear_level()
 
     def set_voice_mode(self, mode: str) -> None:
         self._settings["voice_mode"] = _norm_voice_mode(mode)
@@ -3336,6 +3344,7 @@ class AirDriveUi(QObject):
         self.subtitles.set_voice_mode(self._settings["voice_mode"])
         if self._settings["voice_mode"] == "typing":
             self.subtitles.hide_caption()
+            self.orb.clear_level()
         if self._dialog is not None:
             self._dialog.set_settings(self._settings)
 

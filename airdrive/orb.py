@@ -63,6 +63,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .orb_fluid import paint_orb as _paint_fluid_orb
 from .llm import (
     DEFAULT_EFFORT,
     DEFAULT_PLANNER_MODEL,
@@ -1998,7 +1999,12 @@ class OrbWindow(QWidget):
         self._state_age = 0.0
         self._last_tick = time.monotonic()
         self._preview_time: float | None = None
+        self._preview_level: float | None = None
         self._flash_gen = 0
+        # Smoothed real microphone level for the listening fluid reaction.
+        self._level = 0.0
+        self._level_target = 0.0
+        self._level_at = -1e9
 
         self._press_global: QPoint | None = None
         self._press_win: QPoint | None = None
@@ -2034,11 +2040,41 @@ class OrbWindow(QWidget):
             self._state_age = 0.0
             self.update()
 
-    def set_preview_time(self, t: float, state_age: float | None = None) -> None:
+    def set_preview_time(
+        self, t: float, state_age: float | None = None, level: float | None = None
+    ) -> None:
         """Freeze the animation clock for deterministic preview renders."""
         self._preview_time = float(t)
         if state_age is not None:
             self._state_age = float(state_age)
+        if level is not None:
+            try:
+                lv = float(level)
+                if lv != lv:
+                    lv = 0.0
+            except (TypeError, ValueError):
+                lv = 0.0
+            self._preview_level = max(0.0, min(1.0, lv))
+        else:
+            self._preview_level = None
+        self.update()
+
+    def set_level(self, level: float) -> None:
+        """Feed a real microphone level (0..1) for the listening fluid motion."""
+        try:
+            value = float(level)
+            if value != value:
+                value = 0.0
+        except (TypeError, ValueError):
+            value = 0.0
+        self._level_target = max(0.0, min(1.0, value))
+        self._level_at = time.monotonic()
+
+    def clear_level(self) -> None:
+        self._level_target = 0.0
+        self._level = 0.0
+        self._level_at = -1e9
+        self._preview_level = None
         self.update()
 
     def _place_initial(self) -> None:
@@ -2052,12 +2088,21 @@ class OrbWindow(QWidget):
         y = max(g.top(), min(y, g.bottom() - self.SIZE + 1))
         self.move(int(x), int(y))
 
+    def _step_level(self, now: float) -> None:
+        fresh = (now - self._level_at) <= 0.16
+        target = self._level_target if fresh else 0.0
+        coeff = 0.46 if target > self._level else 0.16
+        self._level += (target - self._level) * coeff
+        if self._level < 0.003 and target == 0.0:
+            self._level = 0.0
+
     def _tick(self) -> None:
         now = time.monotonic()
         dt = max(0.0, min(0.1, now - self._last_tick))
         self._last_tick = now
         self._t += dt
         self._state_age += dt
+        self._step_level(now)
         self.update()
 
     # -- capture exclusion ------------------------------------------------
@@ -2071,7 +2116,12 @@ class OrbWindow(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        self._last_tick = time.monotonic()
+        now = time.monotonic()
+        if (now - self._level_at) > 0.16:
+            self._level_target = 0.0
+            self._level = 0.0
+            self._level_at = -1e9
+        self._last_tick = now
         if not self._anim.isActive():
             self._anim.start()
         if not self._capture_timer.isActive():
@@ -2196,282 +2246,22 @@ class OrbWindow(QWidget):
         state = self._state
         t = self._preview_time if self._preview_time is not None else self._t
         age = self._state_age
-
-        if state == "listening":
-            pal = ["#63e3ff", "#3ddc97", "#4cc9ff", "#7c8cff", "#5ff0e0"]
-            blob_speed = 78.0
-            orbit_r = 10.5
-            blob_r = 22.0
-            breath = 1.0 + 0.028 * math.sin(t * 2.6)
-            primary = QColor("#63e3ff")
-        elif state == "thinking":
-            pal = ["#ffb02e", "#ff7a45", "#9b5cff", "#ff5f9e", "#ffd27a"]
-            blob_speed = 150.0
-            orbit_r = 12.0
-            blob_r = 20.5
-            breath = 1.0 + 0.026 * math.sin(t * 3.2)
-            primary = QColor("#ffb02e")
-        elif state == "working":
-            pal = ["#ffb02e", "#ff7a45", "#9b5cff", "#ff5f9e", "#ffd27a"]
-            blob_speed = 150.0
-            orbit_r = 12.0
-            blob_r = 20.5
-            breath = 1.0 + 0.022 * math.sin(t * 4.2)
-            primary = QColor("#ff7a45")
-        elif state == "processing":
-            # Speech ended -> final STT + intent check in flight: cool cyan/
-            # violet sweep distinct from amber "thinking" and cyan "listening".
-            pal = ["#63e3ff", "#7c8cff", "#9b5cff", "#4cc9ff", "#ffb86b"]
-            blob_speed = 125.0
-            orbit_r = 12.0
-            blob_r = 20.5
-            breath = 1.0 + 0.032 * math.sin(t * 5.6)
-            primary = QColor("#7c8cff")
-        elif state == "done":
-            pal = ["#3ddc97", "#63e3ff", "#ffb86b", "#4cc9ff", "#7cf0b8"]
-            blob_speed = 42.0
-            orbit_r = 10.0
-            blob_r = 21.5
-            breath = 1.015
-            primary = QColor("#3ddc97")
-        elif state == "error":
-            pal = ["#ff5f57", "#ff7a45", "#ff4d6d", "#c44bff", "#ff8a5c"]
-            blob_speed = 70.0
-            orbit_r = 10.5
-            blob_r = 21.5
-            breath = 1.0 + 0.045 * math.sin(t * 6.5)
-            primary = QColor("#ff5f57")
+        if self._preview_time is not None and self._preview_level is not None:
+            level = self._preview_level
         else:
-            pal = ["#ff8a3d", "#ff5f6d", "#9b5cff", "#4cc9ff", "#ffb86b"]
-            blob_speed = 24.0
-            orbit_r = 10.0
-            blob_r = 22.5
-            breath = 1.0 + 0.032 * math.sin(t * 1.7)
-            primary = QColor("#ff8a3d")
-
-        # listening: expanding cyan/teal pulse rings
-        if state == "listening":
-            for k in range(3):
-                phase = ((t * 0.62) + k / 3.0) % 1.0
-                rad = R + 2.0 + phase * 9.2
-                alpha = int(((1.0 - phase) ** 2) * 190)
-                col = QColor("#63e3ff") if k % 2 == 0 else QColor("#3ddc97")
-                col.setAlpha(max(0, alpha))
-                p.setPen(QPen(col, 1.6))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(QPointF(cx, cy), rad, rad)
-
-        # breathing sphere
-        p.save()
-        p.translate(cx, cy)
-        p.scale(breath, breath)
-        p.translate(-cx, -cy)
-
-        sphere = QPainterPath()
-        sphere.addEllipse(QPointF(cx, cy), R, R)
-
-        base = QRadialGradient(QPointF(cx - 7.0, cy - 9.0), R * 1.7)
-        base.setColorAt(0.0, QColor(44, 46, 68))
-        base.setColorAt(0.55, QColor(24, 25, 38))
-        base.setColorAt(1.0, QColor(24, 22, 40))
-        p.fillPath(sphere, base)
-
-        # luminous aurora blobs clipped to the sphere
-        p.save()
-        p.setClipPath(sphere)
-        n = len(pal)
-        base_ang = math.radians(blob_speed) * t
-        for i, hexcol in enumerate(pal):
-            ang = base_ang + i * (2.0 * math.pi / n)
-            orb_r = orbit_r * (0.78 + 0.22 * math.sin(t * (0.7 + 0.13 * i) + i * 1.7))
-            bx = cx + math.cos(ang) * orb_r
-            by = cy + math.sin(ang) * orb_r
-            br = blob_r * (1.0 + 0.08 * math.sin(t * 1.3 + i))
-            col = QColor(hexcol)
-            grad = QRadialGradient(QPointF(bx, by), br)
-            grad.setColorAt(0.0, _c(col, 232))
-            grad.setColorAt(0.42, _c(col, 162))
-            grad.setColorAt(0.78, _c(col, 52))
-            grad.setColorAt(1.0, _c(col, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(grad))
-            p.drawEllipse(QPointF(bx, by), br, br)
-
-        # central luminous core
-        core = QRadialGradient(QPointF(cx, cy + 2.0), R * 0.86)
-        core.setColorAt(0.0, QColor(255, 255, 255, 68))
-        core.setColorAt(0.36, _c(_mix(primary, QColor("#ffffff"), 0.45), 44))
-        core.setColorAt(0.7, _c(primary, 15))
-        core.setColorAt(1.0, _c(primary, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(core))
-        p.drawEllipse(QPointF(cx, cy + 2.0), R * 0.86, R * 0.86)
-
-        # depth: inner shadow toward rim
-        shade = QRadialGradient(QPointF(cx - 5.0, cy - 6.0), R * 1.6)
-        shade.setColorAt(0.0, QColor(0, 0, 0, 0))
-        shade.setColorAt(0.62, QColor(0, 0, 0, 0))
-        shade.setColorAt(0.86, QColor(4, 5, 10, 41))
-        shade.setColorAt(1.0, QColor(2, 3, 8, 82))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(shade))
-        p.drawEllipse(QPointF(cx, cy), R, R)
-
-        # specular highlight (glass bead)
-        spec = QRadialGradient(QPointF(cx - 8.5, cy - 10.0), 10.5)
-        spec.setColorAt(0.0, QColor(255, 255, 255, 116))
-        spec.setColorAt(0.45, QColor(255, 255, 255, 40))
-        spec.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(spec))
-        p.drawEllipse(QPointF(cx - 8.5, cy - 10.0), 10.5, 10.5)
-        p.setBrush(QColor(255, 255, 255, 148))
-        p.drawEllipse(QPointF(cx - 9.4, cy - 11.4), 1.55, 1.1)
-        p.restore()  # end sphere clip
-
-        # thinking: one quiet amber pulse ring.
-        if state == "thinking":
-            phase = 0.5 - 0.5 * math.cos(t * (2.0 * math.pi / 2.6))
-            ring_r = (R + 5.0) * (0.985 + 0.05 * phase)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            glow_col = QColor("#ffb02e")
-            glow_col.setAlpha(int((0.20 + 0.30 * phase) * 255))
-            p.setPen(QPen(glow_col, 4.6))
-            p.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
-            ring_col = QColor("#ffb02e")
-            ring_col.setAlpha(int((0.35 + 0.55 * phase) * 255))
-            p.setPen(QPen(ring_col, 1.1))
-            p.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
-
-        # working: orbiting amber-violet comet (no inner swirls).
-        elif state == "working":
-            head = t * 2.9
-            radius = R + 5.0
-            tail = 2.1
-            segs = 18
-            prev: QPointF | None = None
-            for j in range(segs + 1):
-                a = head - tail * (1.0 - j / segs)
-                pt = QPointF(cx + math.cos(a) * radius, cy + math.sin(a) * radius)
-                if prev is not None:
-                    frac = j / segs
-                    col = _mix(QColor("#8b7cff"), QColor("#ffb02e"), frac)
-                    col.setAlpha(int(18 + (frac ** 1.8) * 228))
-                    pen = QPen(
-                        col,
-                        1.4 + 2.0 * frac,
-                        Qt.PenStyle.SolidLine,
-                        Qt.PenCapStyle.RoundCap,
-                    )
-                    p.setPen(pen)
-                    p.drawLine(prev, pt)
-                prev = pt
-            hx = cx + math.cos(head) * radius
-            hy = cy + math.sin(head) * radius
-            hg = QRadialGradient(QPointF(hx, hy), 6.5)
-            hg.setColorAt(0.0, QColor(255, 240, 200, 238))
-            hg.setColorAt(0.35, QColor(255, 176, 46, 184))
-            hg.setColorAt(1.0, QColor(255, 176, 46, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(hg))
-            p.drawEllipse(QPointF(hx, hy), 6.5, 6.5)
-
-        # processing: clean single progress ring with a soft comet-gradient
-        # trail (no detached beads — reads as "transcribing…" at rest)
-        elif state == "processing":
-            radius = R + 4.6
-            # hairline track
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
-            p.drawEllipse(QPointF(cx, cy), radius, radius)
-            # rotating conical gradient: one silky cyan→violet arc with a
-            # transparent tail (smooth, no animation "asteroids")
-            grad = QConicalGradient(QPointF(cx, cy), -math.degrees(t * 200.0))
-            grad.setColorAt(0.00, QColor(99, 227, 255, 0))
-            grad.setColorAt(0.30, QColor(99, 227, 255, 46))
-            grad.setColorAt(0.54, QColor(99, 227, 255, 150))
-            grad.setColorAt(0.68, QColor(99, 227, 255, 236))
-            grad.setColorAt(0.78, QColor(155, 92, 255, 200))
-            grad.setColorAt(0.88, QColor(155, 92, 255, 0))
-            grad.setColorAt(1.00, QColor(155, 92, 255, 0))
-            pen = QPen(QBrush(grad), 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            p.setPen(pen)
-            p.drawEllipse(QPointF(cx, cy), radius, radius)
-
-        # done: green check flash
-        elif state == "done":
-            env = self._done_envelope(age)
-            if env > 0.0:
-                ring_p = min(1.0, age / 0.78)
-                if ring_p < 1.0:
-                    rad = R + 1.5 + ring_p * 9.0
-                    col = QColor("#3ddc97")
-                    col.setAlpha(int((1.0 - ring_p) ** 2 * 195 * env))
-                    p.setPen(QPen(col, 2.0))
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawEllipse(QPointF(cx, cy), rad, rad)
-                disc = QRadialGradient(QPointF(cx, cy), R * 0.92)
-                disc.setColorAt(0.0, _c(GREEN, int(155 * env)))
-                disc.setColorAt(1.0, _c(GREEN, 0))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(disc))
-                p.drawEllipse(QPointF(cx, cy), R * 0.92, R * 0.92)
-                scale_in = min(1.0, age / 0.22)
-                sc = 0.55 + 0.45 * (1.0 - (1.0 - scale_in) ** 3)
-                sc += 0.035 * math.sin(scale_in * math.pi)
-                p.save()
-                p.translate(cx, cy)
-                p.scale(sc, sc)
-                chk = QPainterPath()
-                chk.moveTo(-8.5, 0.6)
-                chk.lineTo(-2.8, 6.2)
-                chk.lineTo(9.0, -6.0)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                glow_col = QColor("#3ddc97")
-                glow_col.setAlpha(int(120 * env))
-                p.setPen(
-                    QPen(glow_col, 8.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                         Qt.PenJoinStyle.RoundJoin)
-                )
-                p.drawPath(chk)
-                col = QColor(248, 255, 252)
-                col.setAlpha(int(250 * env))
-                p.setPen(
-                    QPen(col, 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                         Qt.PenJoinStyle.RoundJoin)
-                )
-                p.drawPath(chk)
-                p.restore()
-
-        # error: red pulse + exclamation
-        elif state == "error":
-            ring_p = (t * 0.9) % 1.0
-            rad = R + 1.5 + ring_p * 8.5
-            col = QColor("#ff5f57")
-            col.setAlpha(int((1.0 - ring_p) ** 2 * 195))
-            p.setPen(QPen(col, 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(cx, cy), rad, rad)
-            p.save()
-            p.translate(cx, cy)
-            pulse = 0.82 + 0.18 * math.sin(t * 6.5)
-            glow_col = QColor("#ff5f57")
-            glow_col.setAlpha(int(100 * pulse))
-            p.setPen(
-                QPen(glow_col, 8.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            )
-            p.drawLine(QPointF(0.0, -7.6), QPointF(0.0, 1.4))
-            p.setPen(
-                QPen(QColor(255, 244, 242, 242), 3.6, Qt.PenStyle.SolidLine,
-                     Qt.PenCapStyle.RoundCap)
-            )
-            p.drawLine(QPointF(0.0, -7.6), QPointF(0.0, 1.4))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 244, 242, 242))
-            p.drawEllipse(QPointF(0.0, 7.2), 2.1, 2.1)
-            p.restore()
-
-        p.restore()  # end breathing transform
+            level = self._level
+        done_env = self._done_envelope(age) if state == "done" else 0.0
+        _paint_fluid_orb(
+            p,
+            state=state,
+            t=t,
+            age=age,
+            level=level,
+            cx=cx,
+            cy=cy,
+            R=R,
+            done_env=done_env,
+        )
         p.end()
 
 

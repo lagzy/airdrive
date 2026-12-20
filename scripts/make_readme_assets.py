@@ -173,12 +173,18 @@ def draw_mark(base: Image.Image, xy: tuple[int, int], size: int, upper: str = IN
     return base
 
 
-def orb_img(state: str, size: int = 152, t: float = 2.0, state_age: float = 0.0) -> Image.Image:
+def orb_img(
+    state: str,
+    size: int = 152,
+    t: float = 2.0,
+    state_age: float = 0.0,
+    level: float | None = None,
+) -> Image.Image:
     qapp()
     sub = type(f"AirOrb{size}", (OrbWindow,), {"SIZE": size})
     w = sub()
     w.set_state(state)
-    w.set_preview_time(t, state_age=state_age)
+    w.set_preview_time(t, state_age=state_age, level=level)
     return grab_widget(w)
 
 
@@ -281,9 +287,13 @@ def make_orb_states() -> None:
         ("Error", "error", 1.1, 0.0),
     ]
     gap = (w - 7 * 152) / 8.0
+    levels = {"listening": 0.72}
     for i, (label, state, t, age) in enumerate(states):
         x = int(round(gap + i * (152 + gap)))
-        img.alpha_composite(orb_img(state, size=152, t=t, state_age=age), dest=(x, 176))
+        img.alpha_composite(
+            orb_img(state, size=152, t=t, state_age=age, level=levels.get(state)),
+            dest=(x, 176),
+        )
         d = ImageDraw.Draw(img)
         text_center(d, x + 76, 384, label, font(27, "semibold"), INK)
     img.convert("RGB").save(OUT / "airdrive-orb-states.png", optimize=True)
