@@ -3,9 +3,9 @@
 Run with the services venv:
     python download_models.py --model parakeet --models-dir ~/airdrive-services/models
 
-Engines:
-    cohere    Cohere Transcribe 2.0 full int8, ~2.1 GB (most accurate)
+Engines (default: parakeet):
     parakeet  NVIDIA Parakeet TDT 0.6B v2 int8, ~631 MB (fast, light)
+    cohere    Cohere Transcribe 2.0 full int8, ~2.1 GB (most accurate)
     gigaam    GigaAM-v4 RNN-T e2e int8, ~244 MB (Russian + English)
     mimo      Cloud model via OpenCode Go — no local weights
 """
@@ -79,7 +79,7 @@ def download(model: str, models_dir: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True, choices=[*MODELS, "mimo"])
+    parser.add_argument("--model", default="parakeet", choices=[*MODELS, "mimo"])
     parser.add_argument(
         "--models-dir",
         default=str(Path.home() / "airdrive-services" / "models"),

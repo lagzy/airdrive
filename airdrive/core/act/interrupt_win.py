@@ -33,6 +33,7 @@ WM_MOUSEHWHEEL = 0x020E
 
 LRESULT = ctypes.c_ssize_t
 ULONG_PTR = ctypes.c_size_t
+UINT_PTR = ctypes.c_size_t
 
 MOUSE_KINDS = {
     WM_MOUSEMOVE: "mouse_move",
@@ -102,6 +103,10 @@ def _api():
         wintypes.UINT,
     ]
     user32.PeekMessageW.restype = wintypes.BOOL
+    user32.SetTimer.argtypes = [wintypes.HWND, UINT_PTR, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = UINT_PTR
+    user32.KillTimer.argtypes = [wintypes.HWND, UINT_PTR]
+    user32.KillTimer.restype = wintypes.BOOL
     user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.PostThreadMessageW.restype = wintypes.BOOL
     kernel32.GetCurrentThreadId.argtypes = []
@@ -119,6 +124,7 @@ def run_hook(monitor) -> None:
     user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
     def keyboard_proc(n_code, wparam, lparam):
+        monitor._beat()
         if n_code >= 0:
             try:
                 parsed = key_event(int(wparam), KBDLLHOOKSTRUCT.from_address(int(lparam)))
@@ -130,6 +136,7 @@ def run_hook(monitor) -> None:
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
 
     def mouse_proc(n_code, wparam, lparam):
+        monitor._beat()
         if n_code >= 0:
             try:
                 parsed = mouse_event(int(wparam), MSLLHOOKSTRUCT.from_address(int(lparam)))
@@ -155,17 +162,30 @@ def run_hook(monitor) -> None:
         monitor.error = f"could not install mouse hook (Windows error {err})"
         monitor._ready.set()
         return
+    # A thread timer wakes the message loop so the monitor can prove it is
+    # alive while the desktop is idle, without blocking hook delivery.
+    timer_id = int(user32.SetTimer(None, 0, 250, None))
+    if not timer_id:
+        err = ctypes.get_last_error()
+        user32.UnhookWindowsHookEx(h_keyboard)
+        user32.UnhookWindowsHookEx(h_mouse)
+        monitor.error = f"could not start input monitor heartbeat timer (Windows error {err})"
+        monitor._ready.set()
+        return
     # Both callback objects stay in this stack frame until we unhook.
     monitor._hook_thread_id = int(kernel32.GetCurrentThreadId())
+    monitor._beat()
     monitor._ready.set()
     try:
-        while not monitor.error:
+        while not monitor.error and not monitor._stopping.is_set():
+            monitor._beat()
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if ret == -1:
                 raise ctypes.WinError(ctypes.get_last_error())
             if ret == 0:
                 break
     finally:
+        user32.KillTimer(None, timer_id)
         user32.UnhookWindowsHookEx(h_keyboard)
         user32.UnhookWindowsHookEx(h_mouse)
         monitor._hook_thread_id = None

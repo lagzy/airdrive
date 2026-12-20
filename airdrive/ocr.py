@@ -440,20 +440,79 @@ class WinOcr:
         bitmap = await decoder.get_software_bitmap_async()
         return await self._engine.recognize_async(bitmap)
 
+    async def _recognize_raw(self, data: bytes):
+        if not data:
+            return None
+        self.start()
+        loop = self._loop
+        if self._closed or self._error is not None or self._engine is None or loop is None:
+            return None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._recognize_bytes(data), loop)
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=self.timeout)
+        except Exception:
+            return None
+
     async def read(self, jpeg: bytes, width: int, height: int) -> OcrResult:
         """Recognize a JPEG frame into lines/words (pixel coordinates)."""
         if not jpeg:
             return OcrResult(width=width, height=height)
-        self.start()
-        loop = self._loop
-        if self._closed or self._error is not None or self._engine is None or loop is None:
-            return OcrResult(width=width, height=height)
-        try:
-            fut = asyncio.run_coroutine_threadsafe(self._recognize_bytes(jpeg), loop)
-            raw = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=self.timeout)
-        except Exception:
+        raw = await self._recognize_raw(jpeg)
+        if raw is None:
             return OcrResult(width=width, height=height)
         return _extract(raw, width, height)
+
+    async def read_native(
+        self,
+        png: bytes,
+        png_w: int,
+        png_h: int,
+        width: int,
+        height: int,
+    ) -> OcrResult:
+        """Recognize a native-resolution PNG, scaling into (width, height)."""
+        png_w, png_h = int(png_w), int(png_h)
+        width, height = int(width), int(height)
+        empty = OcrResult(width=width, height=height)
+        if not png or png_w <= 0 or png_h <= 0 or width <= 0 or height <= 0:
+            return empty
+        raw = await self._recognize_raw(png)
+        if raw is None:
+            return empty
+        native = _extract(raw, png_w, png_h)
+        return _scale_result(native, png_w, png_h, width, height)
+
+
+def _scale_result(
+    result: OcrResult | None,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> OcrResult:
+    """Scale OCR word boxes from source-native pixels into the target frame."""
+    if result is None:
+        return OcrResult(width=int(dst_w), height=int(dst_h))
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return result
+    sx = float(dst_w) / float(src_w)
+    sy = float(dst_h) / float(src_h)
+    if abs(sx - 1.0) < 1e-9 and abs(sy - 1.0) < 1e-9:
+        return OcrResult(lines=result.lines, width=int(dst_w), height=int(dst_h))
+    lines: list[OcrLine] = []
+    for line in result.lines:
+        words = tuple(
+            replace(
+                word,
+                x=word.x * sx,
+                y=word.y * sy,
+                w=word.w * sx,
+                h=word.h * sy,
+            )
+            for word in line.words
+        )
+        lines.append(OcrLine(words))
+    return OcrResult(lines=tuple(lines), width=int(dst_w), height=int(dst_h))
 
 
 def _extract(raw, width: int, height: int) -> OcrResult:
@@ -612,9 +671,9 @@ class LinuxOcr:
     def stop(self) -> None:
         return
 
-    async def read(self, jpeg: bytes, width: int, height: int) -> OcrResult:
+    async def _run(self, data: bytes, width: int, height: int, *, psm: int = 3) -> OcrResult:
         empty = OcrResult(width=int(width), height=int(height))
-        if not jpeg:
+        if not data:
             return empty
         self.start()
         if not self.available or not self._tesseract:
@@ -629,13 +688,13 @@ class LinuxOcr:
                 "-l",
                 lang,
                 "--psm",
-                "3",
+                str(int(psm)),
                 "tsv",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            out, err = await asyncio.wait_for(proc.communicate(jpeg), timeout=self.timeout)
+            out, err = await asyncio.wait_for(proc.communicate(data), timeout=self.timeout)
         except asyncio.TimeoutError:
             if proc is not None:
                 try:
@@ -657,6 +716,28 @@ class LinuxOcr:
             self.last_error = (err or b"").decode("utf-8", "replace").strip()[:300]
             return empty
         return parse_tesseract_tsv((out or b"").decode("utf-8", "replace"), width, height)
+
+    async def read(self, jpeg: bytes, width: int, height: int) -> OcrResult:
+        return await self._run(jpeg, width, height, psm=3)
+
+    async def read_native(
+        self,
+        png: bytes,
+        png_w: int,
+        png_h: int,
+        width: int,
+        height: int,
+    ) -> OcrResult:
+        """Recognize a native-resolution PNG (sparse PSM), scaled to target."""
+        png_w, png_h = int(png_w), int(png_h)
+        width, height = int(width), int(height)
+        empty = OcrResult(width=width, height=height)
+        if not png or png_w <= 0 or png_h <= 0 or width <= 0 or height <= 0:
+            return empty
+        native = await self._run(png, png_w, png_h, psm=11)
+        if native.empty:
+            return empty
+        return _scale_result(native, png_w, png_h, width, height)
 
 
 def make_ocr(*, language: str = "en-US", timeout: float = 2.5):

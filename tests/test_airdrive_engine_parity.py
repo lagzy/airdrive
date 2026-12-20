@@ -59,7 +59,7 @@ def test_task_body_runs_local_fastpath_before_pi(monkeypatch):
     asyncio.run(engine._task_body("scroll down", from_voice=True, from_partial=False))
     assert calls == [("local", "scroll down", True)]
     assert engine._task_active is False
-    assert engine._pending_voice_final is None
+    assert engine._pending_inputs == []
 
 
 def test_task_body_local_failure_clears_task_active():
@@ -202,7 +202,7 @@ def test_task_body_falls_back_to_pi_when_local_returns_false(monkeypatch):
 
 def test_task_body_resolves_partial_final_before_local_and_pi(monkeypatch):
     engine = _engine()
-    engine._pending_voice_final = "open downloads"
+    engine._queue_pending_input("open downloads")
     engine._shutdown_requested = False
     engine._task_active = True
     calls: list[tuple] = []
@@ -224,7 +224,7 @@ def test_task_body_resolves_partial_final_before_local_and_pi(monkeypatch):
         ("local", "open downloads", True),
         ("pi", "open downloads", True, False),
     ]
-    assert engine._pending_voice_final is None
+    assert engine._pending_inputs == []
     assert engine.bridge.task_changed.calls == [("open downloads",)]
 
 

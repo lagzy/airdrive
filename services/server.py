@@ -3,8 +3,8 @@
 1. STT server 127.0.0.1:8178 — OpenAI-compatible POST /v1/audio/transcriptions
    backed by sherpa-onnx / onnxruntime (AirDrive `--stt whisper-local` contract:
    multipart file/model/language/response_format -> {"text": ...}).
-   Engines: Cohere Transcribe 2.0 full int8 (AIRDRIVE_STT_ENGINE=cohere, default);
-   Parakeet TDT 0.6B v2 int8 (AIRDRIVE_STT_ENGINE=parakeet);
+   Engines: Parakeet TDT 0.6B v2 int8 (AIRDRIVE_STT_ENGINE=parakeet, default);
+   Cohere Transcribe 2.0 full int8 (AIRDRIVE_STT_ENGINE=cohere);
    GigaAM-v4 RNN-T e2e int8, ru+en (AIRDRIVE_STT_ENGINE=gigaam, onnxruntime);
    MiMo v2.6 Pro audio-native chat model via OpenCode Go cloud
    (AIRDRIVE_STT_ENGINE=mimo; uses request language hint or auto, no local weights).
@@ -15,18 +15,25 @@
    is read from the OPENCODE_GO_API_KEY environment variable at boot and
    never logged.
 
-Env knobs: AIRDRIVE_STT_ENGINE (cohere|parakeet|gigaam|mimo), AIRDRIVE_STT_MODEL (label),
+All endpoints require `Authorization: Bearer <token>` (AIRDRIVE_SERVICE_TOKEN, else
+~/.airdrive/service_token, generated with mode 0600) and answer 401 otherwise.
+Env knobs: AIRDRIVE_STT_ENGINE (parakeet|cohere|gigaam|mimo), AIRDRIVE_STT_MODEL (label),
 AIRDRIVE_STT_THREADS (4), AIRDRIVE_STT_LANGUAGE (en), AIRDRIVE_STT_PORT (8178), AIRDRIVE_PROXY_PORT (8179),
 AIRDRIVE_GIGAAM_DIR (package dir, default models/gigaam-v4-rnnt-int8/rnnt),
 AIRDRIVE_MIMO_BASE_URL (default GO_BASE), OPENCODE_GO_API_KEY (for mimo).
 """
-import io, json, os, sys, threading, time, uuid
+import hmac, io, json, os, secrets, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STT_PORT = int(os.environ.get("AIRDRIVE_STT_PORT", "8178"))
 PROXY_PORT = int(os.environ.get("AIRDRIVE_PROXY_PORT", "8179"))
 GO_BASE = "https://opencode.ai/inference/go/openai/v1"
+TOKEN_PATH = Path.home() / ".airdrive" / "service_token"
+_TOKEN_LOCK = threading.Lock()
+MAX_PROXY_CONCURRENCY = 8
 SESSION_ID = "airdrive-" + uuid.uuid4().hex[:32]
 # MiMo's audio-native chat model transcribes most accurately with explicit
 # verbatim rules and the desktop/technical vocabulary this assistant hears.
@@ -71,6 +78,7 @@ _PROXY_CLIENT_LOCK = threading.Lock()
 # Request body caps read from Content-Length before touching the socket.
 MAX_STT_BODY = 32 * 1024 * 1024
 MAX_PROXY_BODY = 16 * 1024 * 1024
+_PROXY_SEMAPHORE = threading.BoundedSemaphore(MAX_PROXY_CONCURRENCY)
 
 
 def _mimo_client():
@@ -140,17 +148,86 @@ def log(*a):
     print(f"[{time.strftime('%H:%M:%S')}]", *a, flush=True)
 
 
+def _service_token() -> str:
+    """Bearer token for loopback requests: env or ~/.airdrive/service_token."""
+    env_token = os.environ.get("AIRDRIVE_SERVICE_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    with _TOKEN_LOCK:
+        try:
+            existing = TOKEN_PATH.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        except OSError:
+            pass
+        token = secrets.token_urlsafe(32)
+        try:
+            TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(TOKEN_PATH.parent, 0o700)
+            except OSError:
+                pass
+            fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(token + "\n")
+            try:
+                os.chmod(TOKEN_PATH, 0o600)
+            except OSError:
+                pass
+            return token
+        except OSError as exc:
+            log(f"auth token unavailable: {type(exc).__name__}")
+            return ""
+
+
+def _authorized(headers) -> bool:
+    token = _service_token()
+    if not token:
+        return False
+    raw = headers.get("Authorization") or ""
+    if not isinstance(raw, str):
+        return False
+    scheme, _, value = raw.partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    candidate = value.strip()
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), token.encode("utf-8"))
+
+
+class _AuthHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def _require_auth(self) -> bool:
+        if _authorized(self.headers):
+            return True
+        self.close_connection = True
+        data = json.dumps({"error": "unauthorized"}).encode()
+        try:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="airdrive"')
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception:
+            pass
+        return False
+
+
 # ---------------- STT (sherpa-onnx, model kept loaded) ----------------
 class STTEngine:
     def __init__(self):
         self.lock = threading.Lock()
-        self.engine = os.environ.get("AIRDRIVE_STT_ENGINE", "cohere").lower()
+        self.engine = os.environ.get("AIRDRIVE_STT_ENGINE", "parakeet").lower()
         default_model = {
             "cohere": "cohere-transcribe-2.0-int8",
             "parakeet": "parakeet-tdt-0.6b-v2-int8",
             "gigaam": "gigaam-v4-rnnt-int8",
             "mimo": "mimo-v2.6-pro",
-        }.get(self.engine, "cohere-transcribe-2.0-int8")
+        }.get(self.engine, "parakeet-tdt-0.6b-v2-int8")
         self.model_name = os.environ.get("AIRDRIVE_STT_MODEL", default_model)
         self.device = "cpu"
         self.compute = "int8"
@@ -164,7 +241,7 @@ class STTEngine:
         elif self.engine == "mimo":
             self._load_mimo()
         else:
-            raise RuntimeError(f"unknown AIRDRIVE_STT_ENGINE={self.engine!r} (want cohere|parakeet|gigaam|mimo)")
+            raise RuntimeError(f"unknown AIRDRIVE_STT_ENGINE={self.engine!r} (want parakeet|cohere|gigaam|mimo)")
 
     def _load_cohere(self):
         """Cohere Transcribe 2.0 (2B, int8) via sherpa-onnx 2.0.4, CPU.
@@ -258,9 +335,7 @@ class STTEngine:
         with the WAV as an input_audio data URL and reasoning disabled (the
         same call as the standalone MiMo transcription demo). Needs OPENCODE_GO_API_KEY in
         this process's environment (ensure_services forwards it)."""
-        key = (os.environ.get("OPENCODE_GO_API_KEY")
-               or os.environ.get("OPENCODE_API_KEY")
-               or os.environ.get("OPENAI_COMPATIBLE_API_KEY") or "")
+        key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
         if not key:
             raise RuntimeError("mimo STT needs OPENCODE_GO_API_KEY (OpenCode Go key)")
         self.device, self.compute = "cloud", "mimo"
@@ -286,9 +361,7 @@ class STTEngine:
         reasoning_effort added 2-10 s without improving WER in evaluation."""
         import base64
         import httpx
-        key = (os.environ.get("OPENCODE_GO_API_KEY")
-               or os.environ.get("OPENCODE_API_KEY")
-               or os.environ.get("OPENAI_COMPATIBLE_API_KEY") or "")
+        key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
         if not key:
             raise RuntimeError("mimo STT needs OPENCODE_GO_API_KEY")
         base = (os.environ.get("AIRDRIVE_MIMO_BASE_URL") or GO_BASE).rstrip("/")
@@ -315,7 +388,7 @@ class STTEngine:
             wav_bytes = out_wav.getvalue()
         except Exception as exc:
             self.last_stats = {"dur": 0.0, "rms": 0.0, "gain": 0.0, "trim": 0.0}
-            log(f"STT mimo audio prep failed: {type(exc).__name__}: {exc}")
+            log(f"STT mimo audio prep failed: {type(exc).__name__}")
             return "", 0.0
         data_url = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
         # Reasoning is deliberately off: verified on OpenCode Go that
@@ -349,8 +422,7 @@ class STTEngine:
         with _mimo_client().stream("POST", f"{base}/chat/completions",
                                    json=payload, headers=headers) as r:
             if r.status_code != 200:
-                body = r.read().decode("utf-8", "replace")[:400]
-                raise RuntimeError(f"mimo HTTP {r.status_code}: {body}")
+                raise RuntimeError(f"mimo HTTP {r.status_code}")
             for raw in r.iter_lines():
                 line = raw.strip()
                 if not line.startswith("data:"):
@@ -539,8 +611,8 @@ def parse_multipart(body: bytes, content_type: str) -> dict[str, bytes]:
     return out
 
 
-class STTHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+class STTHandler(_AuthHandler):
+    timeout = 60
 
     def log_message(self, fmt, *args):  # keep logs ours, sans bodies
         log("stt", fmt % args)
@@ -554,14 +626,24 @@ class STTHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path in ("/health", "/v1/models", "/v1"):
+        if not self._require_auth():
+            return
+        if urlsplit(self.path).path in ("/health", "/v1/models", "/v1"):
+            eng = ENGINE
+            engine_name = getattr(eng, "engine", "") or ""
+            compute = getattr(eng, "compute", "") or ""
             self._json(200, {"object": "list", "data": [],
-                             "model": ENGINE.model_name, "device": ENGINE.device,
-                             "compute": ENGINE.compute, "ok": True})
+                             "model": getattr(eng, "model_name", None),
+                             "device": getattr(eng, "device", None),
+                             "compute": compute, "engine": engine_name,
+                             "cloud": compute == "cloud" or engine_name == "mimo",
+                             "ok": True})
         else:
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._require_auth():
+            return
         if self.path.rstrip("/") not in ("/v1/audio/transcriptions", "/audio/transcriptions"):
             return self._json(404, {"error": "not found"})
         body = read_request_body(self, MAX_STT_BODY)
@@ -575,8 +657,8 @@ class STTHandler(BaseHTTPRequestHandler):
         try:
             text, secs = ENGINE.transcribe(wav, language)
         except Exception as e:
-            log(f"STT error: {type(e).__name__}: {e}")
-            return self._json(500, {"error": f"{type(e).__name__}: {e}"[:300]})
+            log(f"STT error: {type(e).__name__}")
+            return self._json(500, {"error": "transcription failed"})
         st = getattr(ENGINE, "last_stats", None) or {}
         log(f"STT {len(wav)//1024}KiB {st.get('dur', 0):.2f}s rms={st.get('rms', 0):.3f} "
             f"gain={st.get('gain', 0):.2f} lang={language} -> {secs:.2f}s {stt_log_summary(text)}")
@@ -598,19 +680,50 @@ FORMAT_LAW = (
 )
 
 
+def _has_airdrive_pi_system(req: dict) -> bool:
+    msgs = req.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    for m in msgs:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        content = m.get("content")
+        texts: list[str] = []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+        if any("airdrive-pi" in text.casefold() for text in texts):
+            return True
+    return False
+
+
 def reinforce_chat_body(body: bytes) -> bytes:
     """Append FORMAT_LAW to the planner's system message. muse-ember-1.1 via the
     Go chat-completions translation sometimes narrates ('...find its icon.inspect
     300 670 680 50'), gluing the command onto a prose line that AirDrive's parser
-    then ignores entirely -> empty turns -> needs_replan cancel loop."""
+    then ignores entirely -> empty turns -> needs_replan cancel loop.
+
+    Requests with tools/tool_choice or the AirDrive-Pi system marker are left
+    byte-for-byte untouched: the Pi agent owns its own prompt and tool loop."""
     try:
         req = json.loads(body)
     except Exception:
+        return body
+    if not isinstance(req, dict):
+        return body
+    if any(k in req for k in ("tools", "tool_choice", "functions", "function_call")):
+        return body
+    if _has_airdrive_pi_system(req):
         return body
     msgs = req.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return body
     for m in msgs:
+        if not isinstance(m, dict):
+            continue
         if m.get("role") == "system" and isinstance(m.get("content"), str):
             if "FORMAT LAW" not in m["content"]:
                 m["content"] += FORMAT_LAW
@@ -621,11 +734,19 @@ def reinforce_chat_body(body: bytes) -> bytes:
 
 
 def go_key() -> str:
-    return os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENAI_COMPATIBLE_API_KEY") or ""
+    return os.environ.get("OPENCODE_GO_API_KEY", "").strip()
 
 
-class ProxyHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+def _redacted_error(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    key = go_key()
+    if key:
+        text = text.replace(key, "[redacted]")
+    return text[:240]
+
+
+class ProxyHandler(_AuthHandler):
+    timeout = 300
 
     def log_message(self, fmt, *args):
         log("proxy", fmt % args)
@@ -638,23 +759,48 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _busy(self):
+        self.close_connection = True
+        self._json(503, {"error": "proxy busy"})
+
     def do_GET(self):
-        if self.path in ("/health", "/v1/models"):
-            return self._forward("GET", b"")
-        self._json(404, {"error": "not found"})
+        if not self._require_auth():
+            return
+        path = urlsplit(self.path).path
+        if path == "/health":
+            return self._json(200, {"ok": True, "service": "proxy"})
+        if path != "/v1/models":
+            return self._json(404, {"error": "not found"})
+        if not _PROXY_SEMAPHORE.acquire(blocking=False):
+            return self._busy()
+        try:
+            self._forward("GET", b"")
+        finally:
+            _PROXY_SEMAPHORE.release()
 
     def do_POST(self):
-        body = read_request_body(self, MAX_PROXY_BODY)
-        if body is None:
+        if not self._require_auth():
             return
-        self._forward("POST", body)
+        path = urlsplit(self.path).path
+        if path != "/v1/chat/completions":
+            return self._json(404, {"error": "not found"})
+        if not _PROXY_SEMAPHORE.acquire(blocking=False):
+            return self._busy()
+        try:
+            body = read_request_body(self, MAX_PROXY_BODY)
+            if body is None:
+                return
+            self._forward("POST", body)
+        finally:
+            _PROXY_SEMAPHORE.release()
 
     def _forward(self, method, body):
         if method == "POST":
             body = reinforce_chat_body(body)
         key = go_key()
         if not key:
-            return self._json(500, {"error": "OPENCODE_GO_API_KEY not set in server environment"})
+            log("proxy unavailable: OPENCODE_GO_API_KEY not set")
+            return self._json(500, {"error": "proxy unavailable"})
         suffix = self.path
         if suffix.startswith("/v1"):
             suffix = suffix[len("/v1"):] or "/"
@@ -667,6 +813,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         }
         t0 = time.perf_counter()
         sent = False
+        terminal = False
         try:
             client = _proxy_client()
             with client.stream(method, url, content=body or None, headers=headers) as r:
@@ -679,20 +826,36 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if chunk:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                 self.wfile.write(b"0\r\n\r\n")
+                try:
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                terminal = True
             log(f"proxy {method} {suffix} -> {r.status_code} in {time.perf_counter()-t0:.2f}s")
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             log(f"proxy {method} {suffix}: client disconnected after {time.perf_counter()-t0:.2f}s (normal on stop)")
+            self.close_connection = True
         except Exception as e:
-            log(f"proxy error {method} {suffix}: {type(e).__name__}: {e}")
-            if not sent:
+            log(f"proxy error {method} {suffix}: {_redacted_error(e)}")
+            if sent:
+                if not terminal:
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                self.close_connection = True
+            else:
                 try:
-                    self._json(502, {"error": f"proxy upstream error: {type(e).__name__}"})
+                    self._json(502, {"error": "proxy upstream error"})
                 except Exception:
                     pass
 
 
 def main():
     global ENGINE
+    if not _service_token():
+        log("WARNING: service auth token unavailable; all requests will be refused")
     if not go_key():
         log("WARNING: OPENCODE_GO_API_KEY not set; proxy will return 500 (STT unaffected)")
     ENGINE = STTEngine()  # load BEFORE binding, so an open STT port means ready

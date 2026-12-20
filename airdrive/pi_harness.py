@@ -156,6 +156,17 @@ def pi_thinking_level(model: str | None, effort: str | None) -> str:
     return value if value in VALID_THINKING else "off"
 
 
+def _service_api_key() -> str:
+    """Bearer token for the loopback services, falling back only if unavailable."""
+    try:
+        from airdrive.services import service_token
+    except Exception:
+        return "local-proxy"
+    if not callable(service_token):
+        return "local-proxy"
+    return str(service_token())
+
+
 def models_config(base_url: str = PROXY_BASE_URL) -> dict[str, Any]:
     """Build Pi's isolated models.json for the local OpenCode Go proxy."""
     compat = {
@@ -195,7 +206,7 @@ def models_config(base_url: str = PROXY_BASE_URL) -> dict[str, Any]:
             PROVIDER_ID: {
                 "baseUrl": base_url,
                 "api": "openai-completions",
-                "apiKey": "local-proxy",
+                "apiKey": _service_api_key(),
                 "models": models,
             }
         }
@@ -208,12 +219,37 @@ def ensure_models_json() -> Path:
     text = json.dumps(models_config(), indent=2, ensure_ascii=False) + "\n"
     try:
         if path.exists() and path.read_text(encoding="utf-8") == text:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            try:
+                os.chmod(path.parent, 0o700)
+            except OSError:
+                pass
             return path
     except Exception:
         pass
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -1031,6 +1067,15 @@ class PiHarness:
         prompt_text = self._compose_prompt(task_text, frame)
         self._watch_task = asyncio.create_task(self._watch_stop(), name="airdrive-pi-watch")
         try:
+            if self._stopped or (self._stopped_event is not None and self._stopped_event.is_set()):
+                return PiResult(
+                    status="stopped",
+                    summary="",
+                    error=None,
+                    turns=self._turns,
+                    commands=self.host.tool_calls,
+                    elapsed=time.monotonic() - started,
+                )
             future = await self.service.start_prompt(
                 text=prompt_text,
                 images=images,
@@ -1040,6 +1085,13 @@ class PiHarness:
                 tool_handler=self.host.call,
             )
             self._run_future = future
+            if self._stopped_event.is_set():
+                # The stop happened while the prompt record was being sent;
+                # abort again now that the sidecar has the run.
+                try:
+                    await asyncio.wait_for(self._abort_sidecar(), timeout=4.5)
+                except Exception:
+                    pass
             stop_wait = asyncio.create_task(self._stopped_event.wait(), name="airdrive-pi-stop")
             self._stop_wait_task = stop_wait
             done, _ = await asyncio.wait(
@@ -1173,6 +1225,12 @@ class PiHarness:
             if self._stop_wait_task is not None and not self._stop_wait_task.done():
                 self._stop_wait_task.cancel()
             self._stop_wait_task = None
+            abort_task = self._abort_task
+            self._abort_task = None
+            if abort_task is not None:
+                if not abort_task.done():
+                    abort_task.cancel()
+                await asyncio.gather(abort_task, return_exceptions=True)
             try:
                 await self._settle_steers()
             except Exception:

@@ -63,6 +63,39 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
 # Speech-to-text that sends no audio anywhere: the scripted fake, and "off"
 # (push to talk refused, audio/stt.py SpeechOff).
 OFFLINE_STT = frozenset({"fake", "off"})
+# Cloud-backed engines served through the loopback STT service (MiMo on
+# OpenCode Go): loopback transport, but the audio leaves this computer.
+CLOUD_STT_ENGINES = frozenset({"mimo"})
+CLOUD_STT_MODELS = frozenset({"mimo", "mimo-v2.6-pro"})
+
+
+def _stt_health() -> dict | None:
+    local = globals().get("health_info")
+    try:
+        if local is not None:
+            return local()
+        from ...services import health_info
+        return health_info()
+    except Exception:
+        return None
+
+
+def _stt_is_cloud(model: str) -> bool:
+    name = (model or "").strip().casefold()
+    if name in CLOUD_STT_MODELS or name.startswith("mimo"):
+        return True
+    info = _stt_health()
+    if not isinstance(info, dict):
+        return False
+    if info.get("cloud") is True:
+        return True
+    engine = str(info.get("engine") or "").strip().casefold()
+    if engine in CLOUD_STT_ENGINES:
+        return True
+    if str(info.get("compute") or "").strip().casefold() == "cloud":
+        return True
+    health_model = str(info.get("model") or "").strip().casefold()
+    return health_model in CLOUD_STT_MODELS or health_model.startswith("mimo")
 
 
 def stt_is_local(spec: str, cfg: Config) -> bool:
@@ -70,10 +103,13 @@ def stt_is_local(spec: str, cfg: Config) -> bool:
     from ..audio import local_speech
     from ..audio.stt import LOCAL_VENDOR
 
-    vendor, _ = split_spec(spec)
-    if vendor in OFFLINE_STT or vendor == LOCAL_VENDOR or local_speech.is_local(spec):
-        # whisper-local only ever talks to a loopback server (stt.loopback_url).
+    vendor, model = split_spec(spec)
+    if vendor in OFFLINE_STT or local_speech.is_local(spec):
         return True
+    if vendor == LOCAL_VENDOR:
+        # whisper-local only ever talks to a loopback server (stt.loopback_url),
+        # but the service may be configured with a cloud-backed engine (MiMo).
+        return not _stt_is_cloud(model)
     return vendor == "openai-compatible" and _loopback_server(cfg, vendor)
 
 

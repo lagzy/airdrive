@@ -31,3 +31,4 @@ class Bridge(QObject):
     level = Signal(float)                    # microphone level 0..1 (optional orb pulse)
     error = Signal(str)
     log = Signal(str)
+    stt_model_changed = Signal(str)           # confirmed active STT model after switch

@@ -43,6 +43,12 @@ def _pump(app, n: int = 3) -> None:
         app.processEvents()
 
 
+def _settle(cap: ControlCapsule, app) -> None:
+    """Snap animated capsule geometry so positional assertions are stable."""
+    cap.finish_geometry_animation()
+    _pump(app)
+
+
 def test_capsule_window_flags_and_class_compat(ui, qapp):
     assert SubtitleWindow is ControlCapsule
     assert isinstance(ui.subtitles, ControlCapsule)
@@ -76,6 +82,7 @@ def test_capsule_visible_with_orb_and_repositions(ui, qapp):
 
     ui.move_orb(orb_g.x() + 40, orb_g.y() + 25)
     _pump(qapp)
+    _settle(cap, qapp)
     moved_orb = ui.orb.geometry()
     moved_cap = cap.geometry()
     assert moved_cap.top() > moved_orb.bottom()
@@ -85,6 +92,7 @@ def test_capsule_visible_with_orb_and_repositions(ui, qapp):
     screen = QApplication.primaryScreen().availableGeometry()
     ui.move_orb(screen.left() - 200, screen.top() + 20)
     _pump(qapp)
+    _settle(cap, qapp)
     clamped = cap.geometry()
     assert clamped.left() >= screen.left()
     assert cap.isVisible()

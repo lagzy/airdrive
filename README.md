@@ -129,7 +129,7 @@ export OPENAI_COMPATIBLE_API_KEY='YOUR_KEY'
 export TYPESAFE_API_KEY='YOUR_KEY'
 ```
 
-`start-airdrive.sh` loads that file automatically; `airdrive/services.py` also reads it when the app is launched directly. Keys never enter this repository, the Pi sidecar process, or its logs: Node receives a dummy `local-proxy` key and all real key variables are scrubbed from its environment. Exact local commands, numbered targets, and workflows work without a key.
+`start-airdrive.sh` loads that file automatically; `airdrive/services.py` also reads it when the app is launched directly. Keys never enter this repository, the Pi sidecar process, or its logs: the Pi sidecar receives only the per-install loopback service token in its isolated `models.json` (mode `600`), all real API key variables are scrubbed from its environment, and the loopback STT/proxy services require that Bearer token on every request. Exact local commands, numbered targets, and workflows work without a key.
 
 ### First run
 
@@ -159,6 +159,8 @@ The orb appears at the top centre, with a compact **Control Capsule** directly b
 
 Start in **Dry-run** or **Guide** if you want to watch how AirDrive plans before letting it act. Or try a zero-model command first: `scroll down`, `show numbers`, or `point to Save`.
 
+On the first launch AirDrive shows a one-time, non-blocking welcome hint. Errors stay visible until dismissed and offer **Dismiss**, **Copy diagnostics**, and **Open logs** instead of disappearing after a few seconds. For a full read-only check run `.\.venv\Scripts\python.exe -m airdrive.app --doctor` (Windows) or `./.venv/bin/python -m airdrive.app --doctor` (Linux); `--version` prints the installed version.
+
 ### Install with an AI agent
 
 You can hand this README to a coding agent. It can clone the repo and run the installer non-interactively; only you should enter the API key:
@@ -185,7 +187,7 @@ After the Linux install, run `./install.sh` once interactively to enter the Open
   <img src="assets/airdrive-orb-states.png" alt="Seven AirDrive orb states: Idle, Listening, Processing, Thinking, Working, Done, and Error." width="960">
 </p>
 
-One glassy liquid orb tells you what AirDrive is doing through color and motion: idle drifts slowly, listening swells, wobbles and brightens in a soft cyan bloom that reacts to your real microphone level, processing swirls rapidly in cyan/violet, thinking turns in a slow amber-violet eddy, working streams faster through warm currents, done settles into a green check, and error trembles with a red exclamation. State changes melt into each other through a smooth ~0.45 s liquid crossfade, and there are no rings around the orb, no white wave lines, and no orbiting particles — the silhouette itself softly deforms like liquid. The orb is draggable, always on top, and on Windows excluded from screen capture.
+One glassy liquid orb tells you what AirDrive is doing through color and motion: idle drifts slowly, listening swells, wobbles and brightens in a soft cyan bloom that reacts to your real microphone level, processing swirls rapidly in cyan/violet, thinking turns in a slow amber-violet eddy, working streams faster through warm currents, done settles into a green check, and error trembles with a red exclamation. State changes melt into each other through a smooth ~0.45 s liquid crossfade, and there are no rings around the orb, no white wave lines, and no orbiting particles — the silhouette itself softly deforms like liquid. The orb is draggable, always on top, and on Windows excluded from screen capture. Settings → Motion → **Reduce motion** freezes wobble, breath, and swirl while preserving the real sound-level swelling; thinking, working, and processing also differ through internal motion shapes (not color alone), so they remain distinguishable in grayscale.
 
 Directly beneath the orb sits a persistent porcelain **Control Capsule** showing status or live captions alongside **Mic**, **Stop**, **Clear**, and panel expand controls. Both the orb's listening fluid and the capsule's five-bar sound wave are driven by real microphone levels from the voice pipeline (~20 Hz): the capsule rests as small ticks in silence, rises and moves with your voice, and decays back to rest when you stop; muted and typing-only modes show flat gray bars. It is clickable but never takes keyboard focus, and like the orb it is excluded from screen capture on Windows; the panel stacks below it. AI replies and messages appear only in the Control Capsule bubble — never as a second overlay speech bubble or a panel transcript prefix.
 
@@ -246,7 +248,9 @@ On Windows, `desktop_find_control` ranks UI Automation controls first and falls 
 
 Speak or type a request, pick a mode, and follow every step in a timed task card. The panel keeps the current task, steps, elapsed time, transcript, and Stop button in one calm place; when a task starts it tucks away so AirDrive can work on your desktop.
 
-Directly under the orb, a persistent porcelain **Control Capsule** shows the current status or live speech caption alongside the real-time five-bar microphone waveform and four controls: **Mic** (mute/unmute), **Stop** (enabled while a task is active), **Clear** (enabled while annotations exist; its tooltip reports the live drawing count and clicking it clears every overlay drawing), and a chevron that opens or closes the panel. The capsule is clickable but never takes keyboard focus, stays out of screen capture on Windows like the orb, and moves with the orb; the panel stacks below it. AI replies appear only in the Control Capsule bubble (the old overlay speech bubble is preview-only).
+Directly under the orb, a persistent porcelain **Control Capsule** shows the current status or live speech caption alongside the real-time five-bar microphone waveform and four controls: **Mic** (mute/unmute), **Stop** (enabled while a task is active), **Clear** (enabled while annotations exist; its tooltip reports the live drawing count and clicking it clears every overlay drawing), and a chevron that opens or closes the panel. The capsule is clickable but never takes keyboard focus, stays out of screen capture on Windows like the orb, and moves with the orb; the panel stacks below it. Its width/position changes ease over ~180 ms with caption debounce/hysteresis, and the panel opens with a gentle fade/rise. AI replies appear only in the Control Capsule bubble (the old overlay speech bubble is preview-only).
+
+Text colors meet WCAG AA contrast with an 11 px minimum body size; controls carry accessible names and roomier hit targets, and **Reduce motion** snaps transitions/pulses off while keeping the same controls. Errors persist until dismissed with **Copy diagnostics** and **Open logs**, and first launch shows a one-time non-blocking welcome hint.
 
 ### Three modes, one decision
 
@@ -274,9 +278,9 @@ A transparent, click-through overlay draws highlights, numbered targets, arrows,
 
 ### Local speech-to-text, on loopback
 
-Voice runs through a local loopback service on `127.0.0.1:8178`. Continuous audio is processed by VAD and streamed into partial and final transcripts; live captions appear in the Control Capsule under the orb. Auto-talk listens hands-free and waits through thinking pauses: a normal pause is 2.2 s, a partial transcript that still reads as unfinished (for example ending in “a”, “the”, or “to”, or scored incomplete by the decider) extends the pause to 4.5 s and keeps resumed speech in the same utterance, while a clearly complete request shortens it to 650 ms. The local fallback decider adds an `intent_complete` heuristic — clear imperative/request wording versus trailing connectives — so endpointing still adapts without a remote decider. Parakeet streams partials every 0.4 s, and automatic early transcription is skipped for cloud MiMo.
+Voice runs through a local loopback service on `127.0.0.1:8178`; every STT and proxy request must carry the per-install Bearer token from `~/.airdrive/service_token` (mode `600`). Continuous audio is processed by VAD and streamed into partial and final transcripts; live captions appear in the Control Capsule under the orb. Auto-talk listens hands-free and waits through thinking pauses: a normal pause is 2.2 s, a partial transcript that still reads as unfinished (for example ending in “a”, “the”, or “to”, or scored incomplete by the decider) extends the pause to 4.5 s and keeps resumed speech in the same utterance, while a clearly complete request shortens it to 650 ms. The local fallback decider adds an `intent_complete` heuristic — clear imperative/request wording versus trailing connectives — so endpointing still adapts without a remote decider. Parakeet streams partials every 0.4 s, and automatic early transcription is skipped for cloud MiMo.
 
-On an early partial, a Tier-0 fast path fires strict safe local commands — `point`, plus `scroll` and `open` outside Guide — without waiting for the decider; everything else (typing, clicking, key presses, labels, numbers, screenshots, workflows) waits for the normal path. Mid-run utterances are injected into the active Pi run as urgent user updates that override the previous plan and remaining steps; if the task finishes before Pi consumes an update, AirDrive keeps the raw instruction and starts it as a follow-up task instead of dropping it. A spoken stop, cancel, or never-mind stops the task as soon as the partial arrives. Push-to-talk records continuously while `Ctrl + Alt + Space` is held and transcribes on release, even across longer pauses. Muted audio is discarded before VAD, so muted speech is never transcribed. Microphone **Auto** probes the default input and skips endpoints that return digital silence (common with Bluetooth headset mics), falling back to a working microphone; Settings → Microphone lets you pin a specific device. Silent recordings are dropped locally and never sent to MiMo. Choosing a different speech model in Settings restarts the loopback service and queues the switch behind any active task.
+On an early partial, a Tier-0 fast path fires strict safe local commands — `point`, plus `scroll` and `open` outside Guide — without waiting for the decider; everything else (typing, clicking, key presses, labels, numbers, screenshots, workflows) waits for the normal path. Mid-run utterances are injected into the active Pi run as urgent user updates that override the previous plan and remaining steps; if the task finishes before Pi consumes an update, AirDrive keeps the raw instruction and starts it as a follow-up task instead of dropping it. A spoken stop, cancel, or never-mind stops the task as soon as the partial arrives. Push-to-talk records continuously while `Ctrl + Alt + Space` is held and transcribes on release, even across longer pauses. Muting invalidates audio already queued in memory (not just future chunks), so pre-mute speech is never transcribed after mute; push-to-talk release still finalizes the held utterance. Microphone **Auto** probes the default input and skips endpoints that return digital silence (common with Bluetooth headset mics), falling back to a working microphone; Settings → Microphone lets you pin a specific device. Silent recordings are dropped locally and never sent to MiMo. Choosing a different speech model in Settings downloads missing weights first with progress and cancellation, keeps the old model running until the new service is ready, queues the switch behind any active task, and persists the choice only after success; failures restore the previous model and resync the UI.
 
 ### Zero-AI fast path and saved workflows
 
@@ -312,35 +316,36 @@ Steps are local commands, `wait [ms]`, `click LABEL`, `wait for LABEL`, `expect 
 ### Latency and capture plumbing
 
 - **Zero-AI first:** exact local commands and workflows are checked before Pi is consulted; the Pi sidecar warms in the background once capture starts; a final transcript does not re-run a partial-started local task.
-- **Fewer round-trips:** prompt-cache keys are enabled for the proxy provider while SDK cache warming is off; `desktop_answer` returns Pi's `terminate` hint after a successful answer in Drive/Dry-run (Guide keeps the turn open for annotations); `desktop_sequence` batches up to 20 tool steps in one call.
-- **Capture:** Windows prefers DXGI Desktop Duplication through `dxcam==0.3.0` (Windows-only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and falls back to `mss` when DXGI is unavailable or fails; Linux uses `mss` + X11. `mss` instances are reused per thread, OCR is cached per frame sequence, a tile-based change gate detects small local screen changes without diluting them across the whole display, and capture timing uses rolling averages, exponential retry backoff, and a single capture-lost report per failure streak.
-- **Speech and proxy I/O:** the local STT client and Go proxy reuse persistent HTTP connections; request bodies are bounded (32 MiB for STT, 16 MiB for the proxy) and missing, invalid, or oversized `Content-Length` is rejected with `413` before reading; the STT service log records transcript length or `empty`, never transcript text.
+- **Fewer round-trips:** prompt-cache keys are enabled for the proxy provider while SDK cache warming is off; `desktop_answer` returns Pi's `terminate` hint after a successful answer in Drive/Dry-run (Guide keeps the turn open for annotations); `desktop_sequence` batches up to 20 tool steps in one call and can reference earlier step outputs with `{"$from_step": N, "path": "details.candidates.0.id"}`. Pi tool-calling requests are left byte-for-byte untouched by the legacy command-only FORMAT LAW.
+- **Capture:** Windows prefers DXGI Desktop Duplication through `dxcam==0.3.0` (Windows-only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and falls back to `mss` when DXGI is unavailable or fails; Linux uses `mss` + X11. `mss` instances are reused per thread, OCR is cached per frame sequence, a tile-based change gate detects small local screen changes without diluting them across the whole display, and capture timing uses rolling averages, exponential retry backoff, and a single capture-lost report per failure streak. Frames older than twice the heartbeat are rejected fail-closed, and an OCR miss retries on a native-resolution PNG whose word boxes are scaled back to the frame.
+- **Fresh grounding:** a short Windows UIA snapshot cache is shared by find/candidates lookups and cleared before/after post-gate revalidation; every mutating Pi call fetches a fresh frame after the safety gate, revalidates both drag endpoints and click/scroll targets, and fails closed if a target moved or disappeared.
+- **Speech and proxy I/O:** the local STT client and Go proxy reuse persistent HTTP connections and require the per-install Bearer token; the proxy allowlists `/v1/chat/completions`, `/v1/models`, and `/health`, terminates chunked responses even after upstream failures, bounds concurrency, and returns generic errors. Request bodies are bounded (32 MiB for STT, 16 MiB for the proxy) and missing, invalid, or oversized `Content-Length` is rejected with `413` before reading; the STT service log records transcript length or `empty`, never transcript text.
 
 ## Safety and control
 
 - **YOLO** (default) acts immediately, but quit/close shortcuts still ask, and hard deny rules always apply.
 - **Ask when risky** runs the full safety gate: deny rules, always-confirm rules, the Jev risk decider, and a risky-target floor. Risky actions pause for a confirmation card; `Y` or `Ctrl + Shift + Enter` allows, `Esc` or `N` cancels, and 28 seconds of silence declines. Hiding the panel while a confirmation is pending declines immediately.
 - **Gate order:** hard denies (for example dangerous typed shell text — it is never executed) → always-confirm actions such as send, delete, pay, credentials, quit/close, and multi-line typing → risk decider (`Jev` via TypeSafe when configured; local heuristic fallback) → risky-named-target floor (buttons named Delete, Pay, or Send ask even on a low score). A low score never overrides deny or confirm rules.
-- **Fail closed:** stale `control_id`s, duplicate OCR/UIA matches, off-screen targets, and actions whose target app lost focus return an error to the model instead of acting.
+- **Fail closed:** stale frames, lost capture, stale `control_id`s, duplicate OCR/UIA matches, off-screen targets, and actions whose target app lost focus return an error instead of acting. A live task refuses to start if the listen-only input monitor (Esc twice) cannot start or reports unhealthy, and the executor re-checks monitor/killswitch liveness before posting input.
 - **Passwords:** secure/password fields are skipped by element fast paths and number badges skip sensitive labels — but a screenshot shown to a model is still a screenshot. Treat any model-connected session as sensitive.
 
 ## What leaves your computer
 
 | Destination | What | When |
 | --- | --- | --- |
-| Local loopback only | Microphone audio → local speech-to-text on `127.0.0.1:8178`; planner calls → proxy on `127.0.0.1:8179` | While AirDrive runs |
+| Local loopback only | Microphone audio → local speech-to-text on `127.0.0.1:8178`; planner calls → proxy on `127.0.0.1:8179`; both require the per-install Bearer token | While AirDrive runs |
 | OpenCode Go (via local proxy) | Task text, screenshots, and control/OCR context for the selected planner model | During model-backed tasks |
 | OpenCode Go (direct, MiMo STT only) | Utterance audio | Only if you select MiMo speech-to-text |
 | TypeSafe / Jev (via OpenCode Go, if configured) | Action and context for the risk score | Only in Ask-when-risky checks |
-| Nowhere else by design | Real API keys never enter the Node sidecar; it gets a dummy `local-proxy` key and key variables are scrubbed from its environment | Always |
+| Nowhere else by design | Real API keys never enter the Node sidecar; it gets only the loopback service token in a mode-600 `models.json` and key variables are scrubbed. The services child gets a minimal env and only an explicitly set `OPENCODE_GO_API_KEY`. The services token never leaves loopback. | Always |
 
-Choose Cohere, Parakeet, or GigaAM for speech that stays on the PC. Exact local commands and saved workflows run without any model call.
+Choose Cohere, Parakeet, or GigaAM for speech that stays on the PC; **Parakeet** is the default on fresh installs. Exact local commands and saved workflows run without any model call.
 
 ## Speech and models
 
 ### Local speech-to-text
 
-Choose the engine in **Settings → Speech-to-text model**. The installer defaults to Parakeet; switch any time.
+Choose the engine in **Settings → Speech-to-text model**. Both the installer and the app default to Parakeet; switch any time. Missing local weights are downloaded in-app with progress and cancellation before the old service is stopped, and the setting is saved only after the switch confirms (a failed switch restores and resyncs the previous model).
 
 | Engine | Runtime model | Size | Notes |
 | --- | --- | --- | --- |
@@ -386,9 +391,10 @@ Pi switches model and thinking level per task; the planner connects through an O
 | `~/.config/airdrive/airdrive.json` | App settings (mode, speech model, planner, effort, confirmations) |
 | `~/.config/airdrive/config.toml` | Planner/decider endpoints and defaults |
 | `~/.config/airdrive/env` | Linux API key aliases (mode `600`; sourced by `start-airdrive.sh`) |
-| `~/.config/airdrive/pi-agent/` | Pi `models.json` (dummy local proxy key only) |
+| `~/.config/airdrive/pi-agent/` | Pi `models.json` (mode `600`; contains only the loopback service token, no vendor keys) |
+| `~/.airdrive/service_token` | Per-install loopback service Bearer token (mode `600`) |
 | `~/.airdrive/pi-sessions/` | Persistent Pi task sessions |
-| `~/.airdrive/airdrive.log` | App log |
+| `~/.airdrive/airdrive.log` | App log (redacted, rotated at 2 MiB, mode `600` on POSIX) |
 | `~/.airdrive/launch.log` | Linux launcher stdout/stderr when started in the background |
 | `~/airdrive-services/` | Loopback service source, `.venv`, models, and `services.log` / `services.log.err` |
 
@@ -396,10 +402,10 @@ Pi switches model and thinking level per task; the planner connects through an O
 
 | Symptom | Check | Fix |
 | --- | --- | --- |
-| Voice or planner fails at startup | `~/airdrive-services` missing, ports 8178/8179 closed, or model files missing | Re-run `install.ps1` (Windows) or `./install.sh` (Linux); check `~/airdrive-services/services.log.err`; ensure the selected speech model was downloaded (or pick MiMo/none). |
+| Voice or planner fails at startup | `~/airdrive-services` missing, ports 8178/8179 closed, service auth mismatch, or model files missing | Run `.\.venv\Scripts\python.exe -m airdrive.app --doctor` (Windows) or `./.venv/bin/python -m airdrive.app --doctor` (Linux); check `~/airdrive-services/services.log.err`; re-run the installer or pick MiMo/none. Persistent error cards offer **Copy diagnostics** and **Open logs**. |
 | Log says *Pi harness unavailable; using built-in planner* | Node missing, `airdrive/pi_runtime/node_modules` missing, or `AIRDRIVE_DISABLE_PI=1` set | Install Node.js 22.19+ and re-run the installer; the built-in planner still works as a fallback. |
 | `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for an X11 `XGrabKey` error and confirm you are in an Xorg session. |
-| Model switch seems ignored mid-task | Speech service restarts are queued | It applies after the current task finishes; Cohere takes longer to reload. |
+| Model switch seems ignored mid-task, or fails after choosing another model | Pending switch/download is queued behind the task, or weights failed to download | It downloads missing weights first and applies after the current task finishes (Cohere takes longer to reload). A failed switch keeps the old model running, resyncs Settings, and reports why in the persistent error card. |
 | MiMo returns stray text or no transcript; PTT never finishes while held | Dead microphone endpoint delivering digital silence, or a stale build with silence auto-end | Settings → Microphone should be **Auto** (or pick a working input). AirDrive logs `voice mic: #…` to `~/.airdrive/airdrive.log`; PTT now holds until key release and silent audio is skipped before any cloud STT call. |
 | MiMo misheard a technical word, or transcribes Russian as English | Wrong MiMo tier or missing language hint | AirDrive uses **MiMo v2.6 Pro** with the domain prompt and `config.toml`'s `stt_language` hint. Ensure `stt_language` matches the language you speak (`en`, `ru`, or empty for auto-detect). Thinking/reasoning modes are intentionally off — they were slower and less accurate in testing. |
 | Auto-talk finalizes while thinking mid-sentence | Thinking pause exceeded the endpoint window, or a stale build with the old 0.5 s cutoff | Current builds wait 2.2 s normally and 4.5 s after an unfinished partial (e.g. “draw a…”), merging resumed speech into one utterance. |
@@ -465,9 +471,9 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 Dependencies are pinned in `requirements.txt`. `dxcam==0.3.0` is a Windows-only dependency used for optional DXGI capture: if it is missing or fails, AirDrive automatically falls back to `mss`. `mss` remains the capture backend on Linux X11, and Linux-only dependencies (`python-xlib`) are marked for `linux`. `comtypes` 1.5.0 is installed on Windows as a transitive dependency of `uiautomation`/`dxcam`.
 
-Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_voice.py`, `tests/test_airdrive_partial_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_pi_harness_parity.py`, `tests/test_airdrive_pi_speed2.py`, `tests/test_airdrive_engine_parity.py`, `tests/test_airdrive_capsule.py`, `tests/test_airdrive_orb_fluid.py`, `tests/test_airdrive_overlay_parity.py`, `tests/test_airdrive_capture_parity.py`, `tests/test_airdrive_dxcam.py`, `tests/test_airdrive_stt_speed.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, adaptive voice endpointing and partial fast paths, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, the Control Capsule and fluid orb UI, overlay underlines/ink/drawing counts, capture gating and DXGI fallback, STT/proxy connection reuse and request limits, Pi prompts/steering/tool batching/prompt cache/terminate, Pi models config, secret scrubbing, grounding tools, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
+Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_voice.py`, `tests/test_airdrive_partial_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_pi_harness_parity.py`, `tests/test_airdrive_pi_speed2.py`, `tests/test_airdrive_engine_parity.py`, `tests/test_airdrive_capsule.py`, `tests/test_airdrive_orb_fluid.py`, `tests/test_airdrive_overlay_parity.py`, `tests/test_airdrive_capture_parity.py`, `tests/test_airdrive_dxcam.py`, `tests/test_airdrive_stt_speed.py`, `tests/test_airdrive_linux.py`, `tests/test_airdrive_linux_x11.py`, and the Wave 0 `tests/test_w0_*.py` files cover local parsing, workflows, adaptive voice endpointing/partial fast paths and mute epochs, OCR/UIA matching/native OCR/Tesseract parsing, settings, safety-gate behavior, stale-frame and input-monitor fail-closed paths, the Control Capsule and fluid orb UI, reduced motion/accessibility, overlay underlines/ink/drawing counts, capture gating and DXGI fallback, authenticated STT/proxy connection reuse and request limits, Pi prompts/steering/tool batching/prompt cache/abort ordering/step references, Pi models config, secret scrubbing, grounding tools, doctor/diagnostics, STT model switching, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
 
-On Windows, the current local suite reports **186 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
+On Windows, the current local suite reports **296 passed, 7 skipped** (3 Linux/X11-only tests, 2 opt-in dxcam tests, and 2 POSIX-only file-mode tests).
 
 ## Credits and license
 

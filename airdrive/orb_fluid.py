@@ -4,7 +4,10 @@ The orb is a glassy sphere filled with overlapping colour currents that flow on
 Lissajous paths (no orbiting particles/asteroids and no rings around the orb).
 Its silhouette gently morphs like a liquid drop. In the listening state real
 microphone level drives the swell, surface wobble, light bloom and colour
-brightness through :func:`paint_orb`.
+brightness through :func:`paint_orb`. With ``reduced_motion=True`` the wobble,
+breath, swirl and error pulse freeze into a stable shape while state-specific
+internal shape signatures (inward bloom, directional streaks, horizontal
+pulse) and the real listening reaction still render.
 """
 from __future__ import annotations
 
@@ -17,11 +20,14 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QConicalGradient,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QRadialGradient,
 )
+
+_PROCESSING_FLATTEN = 0.78
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -188,6 +194,74 @@ def _liquid_path(cx: float, cy: float, R: float, t: float, spec: _OrbSpec) -> QP
     return path
 
 
+def _paint_thinking_signature(
+    p: QPainter, cx: float, cy: float, R: float, t: float, reduced_motion: bool
+) -> None:
+    """Slow inward bloom: a soft inner glow that contracts toward the core."""
+    cyc = 0.45 if reduced_motion else (0.45 + t * 0.26) % 1.0
+    strength = 0.35 + 0.65 * cyc
+    focus_y = cy - R * 0.02
+    bloom_r = R * (0.80 - 0.56 * cyc)
+    bloom = QRadialGradient(QPointF(cx, focus_y), bloom_r)
+    bloom.setColorAt(0.0, QColor(255, 244, 220, int(118 * strength)))
+    bloom.setColorAt(0.48, QColor(255, 214, 160, int(56 * strength)))
+    bloom.setColorAt(1.0, QColor(255, 214, 160, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(bloom))
+    p.drawEllipse(QPointF(cx, focus_y), bloom_r, bloom_r)
+    seed_r = R * (0.10 + 0.16 * cyc)
+    seed = QRadialGradient(QPointF(cx, focus_y), seed_r)
+    seed.setColorAt(0.0, QColor(255, 252, 240, int(92 * strength)))
+    seed.setColorAt(1.0, QColor(255, 252, 240, 0))
+    p.setBrush(QBrush(seed))
+    p.drawEllipse(QPointF(cx, focus_y), seed_r, seed_r)
+
+
+def _paint_working_signature(
+    p: QPainter, cx: float, cy: float, R: float, t: float
+) -> None:
+    """Directional internal streaks flowing up-right inside the sphere."""
+    angle = math.radians(-58.0)
+    ux, uy = math.cos(angle), math.sin(angle)
+    px, py = -uy, ux
+    for i in range(5):
+        off = (i - 2) * R * 0.30
+        travel = ((0.5 + i * 0.21 + t * 0.62) % 1.0) - 0.5
+        sx = cx + px * off + ux * travel * R * 1.05
+        sy = cy + py * off + uy * travel * R * 1.05
+        half_len = R * 0.58
+        half_wid = R * 0.078
+        fade = max(0.0, math.cos(travel * math.pi))
+        alpha = int(165 * (0.35 + 0.65 * fade))
+        grad = QLinearGradient(QPointF(-half_len, 0.0), QPointF(half_len, 0.0))
+        grad.setColorAt(0.0, QColor(255, 247, 229, 0))
+        grad.setColorAt(0.5, QColor(255, 247, 229, alpha))
+        grad.setColorAt(1.0, QColor(255, 247, 229, 0))
+        p.save()
+        p.translate(sx, sy)
+        p.rotate(-58.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawEllipse(QPointF(0.0, 0.0), half_len, half_wid)
+        p.restore()
+
+
+def _paint_processing_signature(
+    p: QPainter, cx: float, cy: float, R: float, t: float
+) -> None:
+    """Flattened horizontal pulse band across the middle of the orb."""
+    strength = 0.72 + 0.28 * math.sin(t * 3.1 + 0.4)
+    band_h = R * (0.20 + 0.045 * strength)
+    bx = cx + R * 0.26 * math.sin(t * 2.2 + 0.6)
+    band = QLinearGradient(QPointF(bx, cy - band_h), QPointF(bx, cy + band_h))
+    band.setColorAt(0.0, QColor(255, 250, 238, 0))
+    band.setColorAt(0.5, QColor(255, 250, 238, int(150 * strength)))
+    band.setColorAt(1.0, QColor(255, 250, 238, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(band))
+    p.drawEllipse(QPointF(bx, cy), R * 0.82, band_h)
+
+
 def paint_orb(
     p: QPainter,
     *,
@@ -199,21 +273,27 @@ def paint_orb(
     cy: float,
     R: float,
     done_env: float = 0.0,
+    reduced_motion: bool = False,
 ) -> None:
     """Paint the fluid orb in logical 76px coordinates."""
     lv = _clamp(level)
     sound = lv if state == "listening" else 0.0
     spec = _spec(state, lv)
-    sw = 1.0 + spec.breath_amp * math.sin(t * spec.breath_speed) + spec.swell
+    phase_t = 0.0 if reduced_motion else t
+    sw = 1.0 + spec.breath_amp * math.sin(phase_t * spec.breath_speed) + spec.swell
     if state == "error":
-        sw = 1.0 + spec.breath_amp * (0.55 + 0.45 * math.sin(t * spec.breath_speed))
+        sw = 1.0 + spec.breath_amp * (
+            0.55 + 0.45 * math.sin(phase_t * spec.breath_speed)
+        )
 
     p.save()
     p.translate(cx, cy)
     p.scale(sw, sw)
+    if state == "processing":
+        p.scale(1.0, _PROCESSING_FLATTEN)
     p.translate(-cx, -cy)
 
-    shape = _liquid_path(cx, cy, R, t, spec)
+    shape = _liquid_path(cx, cy, R, phase_t, spec)
 
     # deep glassy base
     base = QRadialGradient(QPointF(cx - R * 0.30, cy - R * 0.38), R * 1.72)
@@ -227,7 +307,7 @@ def paint_orb(
 
     # slow colour wash (soft vortex, never a ring)
     n = len(spec.pal)
-    wash = QConicalGradient(QPointF(cx, cy), -t * spec.swirl_deg)
+    wash = QConicalGradient(QPointF(cx, cy), -phase_t * spec.swirl_deg)
     for i, hexcol in enumerate(spec.pal):
         wash.setColorAt(i / float(n), _c(hexcol, spec.swirl_alpha))
     wash.setColorAt(1.0, _c(spec.pal[0], spec.swirl_alpha))
@@ -239,14 +319,16 @@ def paint_orb(
     # soft so they blend like ink in water instead of reading as orbiting balls
     for i, hexcol in enumerate(spec.pal):
         fx = cx + R * (
-            0.38 * math.sin(t * spec.flow * (0.61 + 0.07 * i) + i * 1.9)
-            + 0.20 * math.cos(t * spec.flow * (0.93 + 0.04 * i) + i * 2.7)
+            0.38 * math.sin(phase_t * spec.flow * (0.61 + 0.07 * i) + i * 1.9)
+            + 0.20 * math.cos(phase_t * spec.flow * (0.93 + 0.04 * i) + i * 2.7)
         )
         fy = cy + R * (
-            0.36 * math.cos(t * spec.flow * (0.53 + 0.09 * i) + i * 2.2)
-            + 0.20 * math.sin(t * spec.flow * (0.87 + 0.05 * i) + i * 1.4)
+            0.36 * math.cos(phase_t * spec.flow * (0.53 + 0.09 * i) + i * 2.2)
+            + 0.20 * math.sin(phase_t * spec.flow * (0.87 + 0.05 * i) + i * 1.4)
         )
-        rr = R * spec.blob_r * (0.95 + 0.12 * math.sin(t * spec.flow * 0.7 + i * 1.8))
+        rr = R * spec.blob_r * (
+            0.95 + 0.12 * math.sin(phase_t * spec.flow * 0.7 + i * 1.8)
+        )
         col = QColor(hexcol)
         grad = QRadialGradient(QPointF(fx, fy), rr)
         boost = int(18 * sound)
@@ -271,8 +353,8 @@ def paint_orb(
         p.drawEllipse(QPointF(cx, cy), bloom_r, bloom_r)
 
     # drifting liquid sheen inside the sphere
-    shx = cx + R * 0.34 * math.cos(t * spec.flow * 0.48 + 0.7)
-    shy = cy + R * 0.28 * math.sin(t * spec.flow * 0.56 + 1.1)
+    shx = cx + R * 0.34 * math.cos(phase_t * spec.flow * 0.48 + 0.7)
+    shy = cy + R * 0.28 * math.sin(phase_t * spec.flow * 0.56 + 1.1)
     sheen = QRadialGradient(QPointF(shx, shy), R * 0.72)
     sheen.setColorAt(0.0, QColor(255, 255, 255, 22 + int(16 * sound)))
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
@@ -295,6 +377,14 @@ def paint_orb(
     p.setBrush(QBrush(core))
     p.drawEllipse(QPointF(cx, cy + R * 0.08), core_r, core_r)
 
+    # state-specific non-colour shape / motion signatures
+    if state == "thinking":
+        _paint_thinking_signature(p, cx, cy, R, phase_t, reduced_motion)
+    elif state == "working":
+        _paint_working_signature(p, cx, cy, R, phase_t)
+    elif state == "processing":
+        _paint_processing_signature(p, cx, cy, R, phase_t)
+
     # depth toward the glass rim
     shade = QRadialGradient(QPointF(cx - R * 0.20, cy - R * 0.24), R * 1.62)
     shade.setColorAt(0.0, QColor(0, 0, 0, 0))
@@ -306,8 +396,8 @@ def paint_orb(
     p.drawEllipse(QPointF(cx, cy), R * 1.04, R * 1.04)
 
     # glass bead specular; drifts very slightly with the flow
-    hx = cx - R * 0.35 + R * 0.05 * math.sin(t * 0.9)
-    hy = cy - R * 0.40 + R * 0.04 * math.cos(t * 1.1)
+    hx = cx - R * 0.35 + R * 0.05 * math.sin(phase_t * 0.9)
+    hy = cy - R * 0.40 + R * 0.04 * math.cos(phase_t * 1.1)
     spec_r = R * 0.44
     highlight = QRadialGradient(QPointF(hx, hy), spec_r)
     highlight.setColorAt(0.0, QColor(255, 255, 255, 116))
@@ -353,7 +443,7 @@ def paint_orb(
 
     # error: inner red bloom + exclamation, no outer ring
     elif state == "error":
-        pulse = 0.82 + 0.18 * math.sin(t * 6.5)
+        pulse = 0.90 if reduced_motion else 0.82 + 0.18 * math.sin(t * 6.5)
         bloom_r = R * 0.92
         bloom = QRadialGradient(QPointF(cx, cy), bloom_r)
         bloom.setColorAt(0.0, _c("#ff5f57", int(92 * pulse)))

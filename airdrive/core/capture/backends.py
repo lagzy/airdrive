@@ -25,6 +25,13 @@ class CaptureError(RuntimeError):
     pass
 
 
+def _maybe_downscale(img: Image.Image, max_edge: int | None) -> Image.Image:
+    """Downscale unless max_edge is None/0 (native-resolution grab)."""
+    if max_edge is None or int(max_edge) <= 0:
+        return img
+    return downscale(img, int(max_edge))
+
+
 def _cgimage_to_pil(cgimage) -> Image.Image:
     import Quartz as Q
 
@@ -95,11 +102,16 @@ class SCKBackend:
         self._filter_at = now
         return self._filter
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab(self, display: DisplayGeometry, max_edge: int | None = 0) -> Image.Image:
         import ScreenCaptureKit as SCK
 
         filt = self._get_filter(display)
-        w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), max_edge)
+        native_w = int(display.width_pt * display.scale)
+        native_h = int(display.height_pt * display.scale)
+        if max_edge is None or int(max_edge) <= 0:
+            w, h = native_w, native_h
+        else:
+            w, h = fit_size(native_w, native_h, int(max_edge))
         cfg = SCK.SCStreamConfiguration.alloc().init()
         cfg.setWidth_(w)
         cfg.setHeight_(h)
@@ -145,7 +157,7 @@ class MSSBackend:
                 except Exception:
                     pass
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab(self, display: DisplayGeometry, max_edge: int | None = 0) -> Image.Image:
         region = {
             "left": int(display.x),
             "top": int(display.y),
@@ -167,7 +179,7 @@ class MSSBackend:
         if pixels is None:
             pixels = shot.bgra
         img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
-        return downscale(img, max_edge)
+        return _maybe_downscale(img, max_edge)
 
 
 class _DxOutput:
@@ -462,7 +474,7 @@ class DxCamBackend:
         camera = self._cameras.pop((output.device_idx, output.output_idx), None)
         self._release_camera(camera)
 
-    def _grab_dxcam(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def _grab_dxcam(self, display: DisplayGeometry, max_edge: int | None) -> Image.Image:
         output = self._resolve_output(display)
         with self._lock:
             camera = self._camera_for(output)
@@ -479,9 +491,9 @@ class DxCamBackend:
             raise
         except Exception as exc:
             raise CaptureError(f"dxcam frame conversion failed: {exc}") from exc
-        return downscale(image, max_edge)
+        return _maybe_downscale(image, max_edge)
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab(self, display: DisplayGeometry, max_edge: int | None = 0) -> Image.Image:
         with self._lock:
             fallback = self._fallback
         if fallback is not None:

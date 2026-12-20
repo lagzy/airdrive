@@ -93,6 +93,10 @@ class VoiceController:
         self._stop_flag = threading.Event()
         self._muted = threading.Event()
         self._flush = threading.Event()
+        self._state_lock = threading.Lock()
+        self._mute_epoch = 0
+        self._drop_before_epoch = 0
+        self._pending_drop_epoch: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_level = 0.0
         # MiMo STT is a cloud call (2-3 s): its early partials arrive after
@@ -105,19 +109,62 @@ class VoiceController:
     def muted(self) -> bool:
         return self._muted.is_set()
 
+    def _commit_pending_drop(self) -> None:
+        """Commit a mute invalidation after the synchronous call batch."""
+        with self._state_lock:
+            pending = self._pending_drop_epoch
+            if pending is None:
+                return
+            if pending > self._drop_before_epoch:
+                self._drop_before_epoch = pending
+            self._pending_drop_epoch = None
+
+    def _effective_drop_epoch(self) -> int:
+        """Audio captured before this generation is stale (muted)."""
+        # Observing the epoch commits a pending drop, so a later explicit
+        # flush cannot resurrect audio that was already discarded.
+        self._commit_pending_drop()
+        with self._state_lock:
+            return self._drop_before_epoch
+
     def set_muted(self, muted: bool) -> None:
         if muted:
-            self._muted.set()
-        else:
+            with self._state_lock:
+                if self._muted.is_set():
+                    return
+                self._muted.set()
+                self._mute_epoch += 1
+                self._pending_drop_epoch = self._mute_epoch
+            # Commit on the next loop turn. A push-to-talk release calls
+            # flush_now() synchronously right after set_muted(True), which
+            # cancels this drop so the held utterance still finalizes.
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self._commit_pending_drop)
+                except RuntimeError:
+                    pass
+            return
+        with self._state_lock:
+            if not self._muted.is_set():
+                return
             self._muted.clear()
+            if self._pending_drop_epoch is not None:
+                if self._pending_drop_epoch > self._drop_before_epoch:
+                    self._drop_before_epoch = self._pending_drop_epoch
+                self._pending_drop_epoch = None
 
     def flush_now(self) -> None:
         """Finalize the current utterance now (push-to-talk release).
 
         The next microphone chunk is sent through as an empty flush sentinel;
         the pipeline ends the VAD segment and transcribes its final even
-        while the mic is muted again."""
-        self._flush.set()
+        while the mic is muted again. An intentional flush preserves the
+        utterance that a simultaneous `set_muted(True)` would otherwise
+        discard."""
+        with self._state_lock:
+            self._pending_drop_epoch = None
+            self._flush.set()
 
     def set_stop(self) -> None:
         self._stop_flag.set()
@@ -161,6 +208,9 @@ class VoiceController:
         and applies mute / flush state at capture time, so speech spoken
         while the previous utterance is still transcribing is queued (not
         dropped because PTT was already released when the pipeline reads it).
+        Audio queued before a mute carries its mute generation and is
+        discarded when the pipeline reads it, so it never reaches STT or
+        acts after the user muted.
         """
         q: asyncio.Queue = asyncio.Queue()
         done = object()
@@ -172,35 +222,61 @@ class VoiceController:
                         break
                     if self._flush.is_set():
                         self._flush.clear()
-                        q.put_nowait((b"", rate))
+                        q.put_nowait(("flush", rate))
                         continue
                     if self._muted.is_set():
                         continue
+                    with self._state_lock:
+                        epoch = self._mute_epoch
                     if self.on_level is not None and pcm:
                         now = time.monotonic()
                         if now - self._last_level >= _LEVEL_EVERY_S:
                             self._last_level = now
                             level = mic_level_from_db(rms_dbfs(pcm))
                             await self._emit(self.on_level, level)
-                    q.put_nowait((pcm, rate))
+                    q.put_nowait(("pcm", pcm, rate, epoch))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # surfaced to the consumer on next pull
-                q.put_nowait(("__error__", exc))
+                q.put_nowait(("error", exc))
             finally:
                 q.put_nowait(done)
 
+        def drop_stale(drop_epoch: int) -> None:
+            kept = []
+            while True:
+                try:
+                    item = q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if item is done:
+                    kept.append(item)
+                elif item[0] == "pcm" and item[3] < drop_epoch:
+                    continue
+                else:
+                    kept.append(item)
+            for item in kept:
+                q.put_nowait(item)
+
         pump_task = asyncio.create_task(pump())
+        last_drop = self._effective_drop_epoch()
         try:
             while True:
                 item = await q.get()
                 if item is done:
                     return
-                if isinstance(item[0], str):
+                if item[0] == "error":
                     raise item[1]
+                drop_epoch = self._effective_drop_epoch()
+                if drop_epoch != last_drop:
+                    last_drop = drop_epoch
+                    drop_stale(drop_epoch)
                 if self._stopping():
                     return
-                yield item
+                if item[0] == "flush":
+                    yield (b"", item[1])
+                elif item[3] >= drop_epoch:
+                    yield (item[1], item[2])
         finally:
             if not pump_task.done():
                 pump_task.cancel()
@@ -233,6 +309,7 @@ class VoiceController:
             on_processing=self.on_processing,
             late_partials=self.late_partials,
             fast_intent=self.fast_intent,
+            discard_epoch=self._effective_drop_epoch,
         )
 
     async def _run_once(self, stt) -> None:

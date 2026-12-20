@@ -374,7 +374,7 @@ def test_fast_partial_and_matching_final_start_local_task_once():
     engine._shutdown_requested = False
     engine._task_active = False
     engine._partial_started = None
-    engine._pending_voice_final = None
+    engine._pending_inputs = []
     calls: list[tuple[str, bool]] = []
 
     async def go():
@@ -401,7 +401,7 @@ def test_fast_partial_final_while_local_task_active_does_not_double_run():
     engine._shutdown_requested = False
     engine._task_active = False
     engine._partial_started = None
-    engine._pending_voice_final = None
+    engine._pending_inputs = []
     calls: list[tuple[str, bool]] = []
     started = asyncio.Event()
     release = asyncio.Event()
@@ -418,11 +418,11 @@ def test_fast_partial_final_while_local_task_active_does_not_double_run():
         await engine._voice_intent("scroll down")
         await started.wait()
         await engine._voice_final("scroll down")
-        assert engine._pending_voice_final == "scroll down"
+        assert engine._pending_input_texts() == ["scroll down"]
         release.set()
         await engine._task_handle
         assert calls == [("scroll down", True)]
-        assert engine._pending_voice_final is None
+        assert engine._pending_inputs == []
         assert engine._task_active is False
 
         # A later final for the same utterance is still deduped, but the
@@ -445,7 +445,7 @@ def test_fast_partial_final_before_task_body_merges_once():
     engine._shutdown_requested = False
     engine._task_active = False
     engine._partial_started = None
-    engine._pending_voice_final = None
+    engine._pending_inputs = []
     calls: list[tuple[str, bool]] = []
 
     async def go():
@@ -458,7 +458,7 @@ def test_fast_partial_final_before_task_body_merges_once():
         await engine._voice_final("open chrome")
         await engine._task_handle
         assert calls == [("open chrome", True)]
-        assert engine._pending_voice_final is None
+        assert engine._pending_inputs == []
         assert engine._task_active is False
 
     asyncio.run(go())

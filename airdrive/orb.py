@@ -2006,6 +2006,7 @@ class OrbWindow(QWidget):
         self._preview_time: float | None = None
         self._preview_level: float | None = None
         self._flash_gen = 0
+        self._reduced_motion = False
         # Smoothed real microphone level for the listening fluid reaction.
         self._level = 0.0
         self._level_target = 0.0
@@ -2019,6 +2020,9 @@ class OrbWindow(QWidget):
         self._anim = QTimer(self)
         self._anim.setInterval(33)
         self._anim.timeout.connect(self._tick)
+        self._level_decay = QTimer(self)
+        self._level_decay.setSingleShot(True)
+        self._level_decay.timeout.connect(self._decay_stale_level)
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -2029,15 +2033,51 @@ class OrbWindow(QWidget):
     def state(self) -> str:
         return self._state
 
+    @property
+    def reduced_motion(self) -> bool:
+        return self._reduced_motion
+
+    def set_reduced_motion(self, enabled: bool) -> None:
+        """Freeze ambient motion and stop the 30fps repaint timer when enabled."""
+        value = bool(enabled)
+        self._reduced_motion = value
+        if value:
+            self._anim.stop()
+            if self._prev_state is not None:
+                self._prev_state = None
+                self._prev_done_env = 0.0
+                self._transition = 1.0
+            if (time.monotonic() - self._level_at) > 0.16:
+                self._level = 0.0
+            else:
+                self._level = self._level_target
+            if self._level > 0.0:
+                self._level_decay.start(170)
+        else:
+            self._level_decay.stop()
+            self._last_tick = time.monotonic()
+            if self.isVisible() and not self._anim.isActive():
+                self._anim.start()
+        self.update()
+
     def set_state(self, state: str) -> None:
         key = _ORB_STATE_ALIASES.get(str(state or "").strip().lower(), "idle")
         if key != self._state:
-            self._prev_state = self._state
-            self._prev_age = self._state_age
-            self._prev_done_env = (
-                self._done_envelope(self._state_age) if self._state == "done" else 0.0
-            )
-            self._transition = 0.0
+            if self._reduced_motion:
+                # Reduced motion skips the dissolve transition; show the new
+                # state's static frame immediately.
+                self._prev_state = None
+                self._prev_done_env = 0.0
+                self._transition = 1.0
+            else:
+                self._prev_state = self._state
+                self._prev_age = self._state_age
+                self._prev_done_env = (
+                    self._done_envelope(self._state_age)
+                    if self._state == "done"
+                    else 0.0
+                )
+                self._transition = 0.0
         self._state = key
         self._state_age = 0.0
         self._flash_gen += 1
@@ -2083,12 +2123,26 @@ class OrbWindow(QWidget):
             value = 0.0
         self._level_target = max(0.0, min(1.0, value))
         self._level_at = time.monotonic()
+        if self._reduced_motion:
+            # No animation timer: apply the real level directly and decay it
+            # with a single shot once the microphone level goes stale.
+            self._level = self._level_target
+            self._level_decay.start(170)
+            self.update()
+
+    def _decay_stale_level(self) -> None:
+        if not self._reduced_motion:
+            return
+        if (time.monotonic() - self._level_at) >= 0.16 and self._level != 0.0:
+            self._level = 0.0
+            self.update()
 
     def clear_level(self) -> None:
         self._level_target = 0.0
         self._level = 0.0
         self._level_at = -1e9
         self._preview_level = None
+        self._level_decay.stop()
         self.update()
 
     def _place_initial(self) -> None:
@@ -2141,7 +2195,7 @@ class OrbWindow(QWidget):
             self._level = 0.0
             self._level_at = -1e9
         self._last_tick = now
-        if not self._anim.isActive():
+        if not self._reduced_motion and not self._anim.isActive():
             self._anim.start()
         if not self._capture_timer.isActive():
             self._capture_timer.start()
@@ -2150,6 +2204,7 @@ class OrbWindow(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._anim.stop()
+        self._level_decay.stop()
         self._capture_timer.stop()
         super().hideEvent(event)
 
@@ -2265,6 +2320,8 @@ class OrbWindow(QWidget):
         state = self._state
         t = self._preview_time if self._preview_time is not None else self._t
         age = self._state_age
+        if self._reduced_motion and state == "done" and age <= 0.0:
+            age = 0.6
         if self._preview_time is not None and self._preview_level is not None:
             level = self._preview_level
         else:
@@ -2284,6 +2341,7 @@ class OrbWindow(QWidget):
                 cy=cy,
                 R=R,
                 done_env=self._prev_done_env,
+                reduced_motion=self._reduced_motion,
             )
             k = max(0.0, min(1.0, self._transition))
             blend = k * k * (3.0 - 2.0 * k)
@@ -2300,6 +2358,7 @@ class OrbWindow(QWidget):
                     cy=cy,
                     R=R,
                     done_env=done_env,
+                    reduced_motion=self._reduced_motion,
                 )
                 p.restore()
         else:
@@ -2313,6 +2372,7 @@ class OrbWindow(QWidget):
                 cy=cy,
                 R=R,
                 done_env=done_env,
+                reduced_motion=self._reduced_motion,
             )
         p.end()
 

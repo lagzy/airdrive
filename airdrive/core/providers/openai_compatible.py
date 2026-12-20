@@ -131,13 +131,37 @@ def is_ollama(vendor: str, base_url: str) -> bool:
         return False
 
 
+def _loopback_proxy_token(base_url: str) -> str | None:
+    """Per-install token for AirDrive's loopback proxy, else None.
+
+    Centralized here so every provider entry point (desktop engine, session
+    server, CLI) authenticates to the token-gated proxy on 127.0.0.1:8179
+    without sending the vendor key to loopback or the paired API key off-box.
+    """
+    try:
+        parts = urlsplit(base_url or "")
+        if (parts.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+            return None
+        from ...services import PROXY_PORT, service_token
+
+        if parts.port != PROXY_PORT:
+            return None
+        return str(service_token())
+    except Exception:
+        return None
+
+
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
     think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
+    api_key = config.api_key(key_vendor)
+    proxy_token = _loopback_proxy_token(base_url)
+    if proxy_token:
+        api_key = proxy_token
     return OpenAICompatibleProvider(
         model,
-        config.api_key(key_vendor),
+        api_key,
         base_url,
         vendor=vendor,
         think_off=think_off,

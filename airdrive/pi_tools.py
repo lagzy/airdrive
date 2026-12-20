@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import ctypes
 import difflib
 import math
@@ -203,6 +204,97 @@ def ocr_candidates(result: ocr.OcrResult | None, query: str, *, limit: int = 8) 
     return ranked[:limit]
 
 
+_REF_KEYS = frozenset({"$from_step", "path"})
+_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_step_ref(ref: dict[str, Any], *, step_index: int) -> tuple[int, str, list[str]]:
+    extra = sorted(str(key) for key in set(ref) - _REF_KEYS)
+    if extra:
+        raise ToolError("Invalid step reference: unexpected key(s) " + ", ".join(extra))
+    raw_from = ref.get("$from_step")
+    if isinstance(raw_from, bool) or not isinstance(raw_from, int):
+        raise ToolError("Step reference $from_step must be an earlier step number.")
+    from_step = raw_from
+    if from_step < 1 or from_step >= step_index:
+        raise ToolError(
+            f"Step reference $from_step={from_step} must name an earlier step "
+            f"(1-{step_index - 1}); forward or self references are not allowed."
+        )
+    path = ref.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise ToolError("Step reference needs a non-empty path string like 'details.candidates.0.id'.")
+    segments = path.strip().split(".")
+    if any(not _PATH_SEGMENT.match(seg) for seg in segments):
+        raise ToolError(f"Invalid step reference path {path!r}.")
+    return from_step, path.strip(), segments
+
+
+def _validate_step_refs(value: Any, *, step_index: int) -> None:
+    if isinstance(value, dict):
+        if "$from_step" in value:
+            _validate_step_ref(value, step_index=step_index)
+            return
+        for item in value.values():
+            _validate_step_refs(item, step_index=step_index)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_step_refs(item, step_index=step_index)
+
+
+def _resolve_step_ref(
+    ref: dict[str, Any],
+    *,
+    step_index: int,
+    retained: dict[int, dict[str, Any]],
+) -> Any:
+    """Resolve one {$from_step, path} reference against prior step results."""
+    from_step, path, segments = _validate_step_ref(ref, step_index=step_index)
+    result = retained.get(from_step)
+    if result is None:
+        raise ToolError(f"Step {from_step} has no retained result to reference.")
+    if result.get("isError"):
+        raise ToolError(f"Step {from_step} failed; its result cannot be referenced.")
+    current: Any = result
+    for seg in segments:
+        if isinstance(current, dict):
+            if seg not in current:
+                raise ToolError(f"Step {from_step} result has no path {path!r}.")
+            current = current[seg]
+        elif isinstance(current, (list, tuple)):
+            if not seg.isdigit():
+                raise ToolError(f"Step {from_step} path {path!r} expected a list index at {seg!r}.")
+            idx = int(seg)
+            if idx >= len(current):
+                raise ToolError(f"Step {from_step} path {path!r} index {idx} is out of range.")
+            current = current[idx]
+        else:
+            raise ToolError(f"Step {from_step} path {path!r} is not available at {seg!r}.")
+    if current is None:
+        raise ToolError(f"Step {from_step} path {path!r} resolved to null.")
+    return copy.deepcopy(current)
+
+
+def _resolve_step_refs(
+    value: Any,
+    *,
+    step_index: int,
+    retained: dict[int, dict[str, Any]],
+) -> Any:
+    if isinstance(value, dict):
+        if "$from_step" in value:
+            return _resolve_step_ref(value, step_index=step_index, retained=retained)
+        return {
+            key: _resolve_step_refs(item, step_index=step_index, retained=retained)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_resolve_step_refs(item, step_index=step_index, retained=retained) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_resolve_step_refs(item, step_index=step_index, retained=retained) for item in value)
+    return value
+
+
 class PiToolHost:
     """Executes one desktop tool call from Pi and returns AgentToolResult fields."""
 
@@ -392,6 +484,27 @@ class PiToolHost:
         )
 
     # ---------------- grounding ----------------
+    async def _uia_candidates(self, query: str, **kwargs: Any) -> list[Any]:
+        ensure = getattr(self.engine, "_ensure_uia_service_async", None)
+        svc = await ensure() if callable(ensure) else None
+        if svc is None:
+            svc = self.engine._uia_service()
+        return await svc.candidates(query, **kwargs)
+
+    async def _native_ocr(self, frame) -> ocr.OcrResult | None:
+        fn = getattr(self.engine, "_read_ocr_native", None)
+        if not callable(fn):
+            return None
+        try:
+            result = await fn(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if result is None or getattr(result, "empty", True):
+            return None
+        return result
+
     async def _revalidate(self, ref: ControlRef, frame) -> ControlRef:
         if ref.source == "coords":
             return ref
@@ -399,6 +512,10 @@ class PiToolHost:
         if ref.source == "ocr":
             res = await self.engine._read_ocr(frame)
             hit = ocr.find_label(res, ref.text, near=(cx, cy), max_dist=95.0) if not res.empty else None
+            if hit is None:
+                native = await self._native_ocr(frame)
+                if native is not None:
+                    hit = ocr.find_label(native, ref.text, near=(cx, cy), max_dist=95.0)
             if hit is not None:
                 return ControlRef(
                     id=ref.id,
@@ -442,19 +559,24 @@ class PiToolHost:
             raise ToolError("Target label is empty.")
         role_norm = role.strip().lower().replace("control", "")
         allow_ocr = not role_norm or role_norm in ("text", "ocr", "label", "any")
+        ocr_res: ocr.OcrResult | None = None
         if allow_ocr:
-            res = await self.engine._read_ocr(frame)
-            if not res.empty:
-                hit = ocr.find_label(res, query)
-                if hit is not None:
-                    return self._from_ocr(hit, score=100.0)
+            ocr_res = await self.engine._read_ocr(frame)
+            hit = ocr.find_label(ocr_res, query) if not ocr_res.empty else None
+            if hit is None:
+                native = await self._native_ocr(frame)
+                if native is not None:
+                    ocr_res = native
+                    hit = ocr.find_label(native, query)
+            if hit is not None:
+                return self._from_ocr(hit, score=100.0)
         if not role_norm or role_norm not in ("text", "ocr", "label"):
             target = await self.engine._read_uia(query, frame)
             if target is not None:
                 if not role_norm or role_norm in (target.control_type or "").lower():
                     return self._from_uia(target)
         # Ambiguity/fuzzy fallback: collect candidates and only take a clear winner.
-        uia_cands = await self.engine._uia_service().candidates(
+        uia_cands = await self._uia_candidates(
             query,
             display=self._display_tuple(),
             frame_w=frame.width,
@@ -462,7 +584,7 @@ class PiToolHost:
         )
         ocr_cands: list[tuple[float, ocr.OcrTarget]] = []
         if allow_ocr:
-            ocr_cands = ocr_candidates(await self.engine._read_ocr(frame), query, limit=10)
+            ocr_cands = ocr_candidates(ocr_res, query, limit=10)
         merged: list[tuple[float, str, Any]] = []
         for t in uia_cands:
             if role_norm and role_norm not in (t.control_type or "").lower():
@@ -571,12 +693,149 @@ class PiToolHost:
                 pass
         return res
 
-    async def _mutate(self, cmd: Command, frame, ref: ControlRef | None = None):
+    def _retarget_command(
+        self,
+        cmd: Command,
+        ref: ControlRef,
+        frame,
+        *,
+        end_ref: ControlRef | None = None,
+    ) -> None:
+        cx, cy = ref.center
+        ix, iy = int(round(cx)), int(round(cy))
+        if not (0 <= ix < int(frame.width) and 0 <= iy < int(frame.height)):
+            raise ToolError(
+                f"Control {ref.id or 'target'} ({_short(ref.text, 40)!r}) moved outside the screenshot; "
+                "call desktop_observe or desktop_find_control again."
+            )
+        if cmd.verb in ("click", "double"):
+            cmd.args["x"] = ix
+            cmd.args["y"] = iy
+            if cmd.verb == "click":
+                button = str(cmd.args.get("button") or "left")
+                try:
+                    count = int(cmd.args.get("count") or 1)
+                except (TypeError, ValueError):
+                    count = 1
+                raw = f"click {ix} {iy}"
+                if button != "left":
+                    raw += f" {button}"
+                if count > 1:
+                    raw += f" x{count}"
+                cmd.raw = raw
+            else:
+                cmd.raw = f"double {ix} {iy}"
+        elif cmd.verb == "drag":
+            x2 = int(cmd.args.get("x2", 0))
+            y2 = int(cmd.args.get("y2", 0))
+            if end_ref is not None:
+                ecx, ecy = end_ref.center
+                ex, ey = int(round(ecx)), int(round(ecy))
+                if not (0 <= ex < int(frame.width) and 0 <= ey < int(frame.height)):
+                    raise ToolError(
+                        f"Drag endpoint {end_ref.id or 'target'} "
+                        f"({_short(end_ref.text, 40)!r}) moved outside the screenshot; "
+                        "call desktop_observe or desktop_find_control again."
+                    )
+                x2, y2 = ex, ey
+            elif not (0 <= x2 < int(frame.width) and 0 <= y2 < int(frame.height)):
+                raise ToolError(
+                    "Drag endpoint is outside the fresh screenshot; call desktop_observe again."
+                )
+            cmd.args["x1"] = ix
+            cmd.args["y1"] = iy
+            cmd.args["x2"] = x2
+            cmd.args["y2"] = y2
+            cmd.raw = f"drag {ix} {iy} {x2} {y2}"
+        elif cmd.verb == "scroll":
+            cmd.args["x"] = ix
+            cmd.args["y"] = iy
+            cmd.raw = (
+                f"scroll {ix} {iy} {int(cmd.args.get('dx', 0))} {int(cmd.args.get('dy', 0))}"
+            )
+
+    async def _invalidate_uia_cache(self) -> None:
+        ensure = getattr(self.engine, "_ensure_uia_service_async", None)
+        svc = None
+        try:
+            if callable(ensure):
+                svc = await ensure()
+            else:
+                fn = getattr(self.engine, "_uia_service", None)
+                if callable(fn):
+                    svc = fn()
+        except Exception:
+            svc = None
+        invalidate = getattr(svc, "invalidate", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:
+                pass
+
+    async def _reground_ref(self, ref: ControlRef | None, fresh):
+        if ref is None:
+            return None
+        if ref.source != "coords":
+            return await self._revalidate(ref, fresh)
+        ax, ay = ref.center
+        ix, iy = int(round(ax)), int(round(ay))
+        if not (0 <= ix < int(fresh.width) and 0 <= iy < int(fresh.height)):
+            raise ToolError(
+                f"Point ({ix},{iy}) is outside the fresh screenshot "
+                f"({fresh.width}x{fresh.height}). Call desktop_observe again."
+            )
+        return ref
+
+    async def _mutate(
+        self,
+        cmd: Command,
+        frame,
+        ref: ControlRef | None = None,
+        *,
+        end_ref: ControlRef | None = None,
+    ):
         self._check_alive()
         self._ensure_mutating()
         await self._gate(cmd, frame, ref)
         self._check_alive()
-        return await self._execute(cmd, frame)
+        # A confirmation/risk check can take seconds; re-ground the target on
+        # a frame captured after it and fail closed if the control moved.
+        fresh = await self._fresh_frame()
+        used_uia = bool(
+            (ref is not None and ref.source == "uia")
+            or (end_ref is not None and end_ref.source == "uia")
+        )
+        if used_uia:
+            # Never let a cached pre-gate UIA snapshot satisfy post-gate
+            # revalidation on the fast path.
+            await self._invalidate_uia_cache()
+        fresh_ref = await self._reground_ref(ref, fresh)
+        fresh_end = await self._reground_ref(end_ref, fresh)
+        if cmd.verb == "drag" and (fresh_ref is not None or fresh_end is not None):
+            if fresh_ref is None:
+                ecx, ecy = fresh_end.center
+                ex, ey = int(round(ecx)), int(round(ecy))
+                if not (0 <= ex < int(fresh.width) and 0 <= ey < int(fresh.height)):
+                    raise ToolError(
+                        "Drag endpoint moved outside the fresh screenshot; "
+                        "call desktop_observe or desktop_find_control again."
+                    )
+                cmd.args["x2"] = ex
+                cmd.args["y2"] = ey
+                cmd.raw = (
+                    f"drag {int(cmd.args.get('x1', 0))} {int(cmd.args.get('y1', 0))} {ex} {ey}"
+                )
+            else:
+                self._retarget_command(cmd, fresh_ref, fresh, end_ref=fresh_end)
+        elif fresh_ref is not None:
+            self._retarget_command(cmd, fresh_ref, fresh)
+        self._check_alive()
+        try:
+            return await self._execute(cmd, fresh)
+        finally:
+            if used_uia:
+                await self._invalidate_uia_cache()
 
     def _dry_text(self, text: str) -> str:
         return f"Dry-run (simulated, nothing posted): {text}" if self.dry_run else text
@@ -643,7 +902,7 @@ class PiToolHost:
         limit = max(1, min(12, limit))
         frame = await self._fresh_frame()
         role_norm = role.lower().replace("control", "")
-        uia_cands = await self.engine._uia_service().candidates(
+        uia_cands = await self._uia_candidates(
             query,
             display=self._display_tuple(),
             frame_w=int(frame.width),
@@ -839,7 +1098,7 @@ class PiToolHost:
             f"{int(round(x2))} {int(round(y2))}"
         )
         cmd = self._parse(line, frame)
-        await self._mutate(cmd, frame, start)
+        await self._mutate(cmd, frame, start, end_ref=end)
         summary = f"Dragged from {_short(start.text, 20)} to {_short(end.text, 20)}"
         self.last_summary = summary
         return {
@@ -1323,15 +1582,32 @@ class PiToolHost:
                 step_args = {}
             if not isinstance(step_args, dict):
                 raise ToolError(f"step {i} ({tool}): args must be an object.")
+            try:
+                _validate_step_refs(step_args, step_index=i)
+            except ToolError as exc:
+                raise ToolError(f"step {i} ({tool}): {exc}") from None
             plan.append((tool, step_args))
 
         records: list[dict[str, Any]] = []
         lines: list[str] = []
+        retained: dict[int, dict[str, Any]] = {}
         ok = True
         stopped = False
         for i, (tool, step_args) in enumerate(plan, 1):
             self._check_alive()
-            res = await self.call(tool, step_args, f"seq-{i}")
+            try:
+                resolved_args = _resolve_step_refs(step_args, step_index=i, retained=retained)
+                if not isinstance(resolved_args, dict):
+                    raise ToolError(f"step {i} ({tool}): resolved args must be an object.")
+            except ToolError as exc:
+                res = {
+                    "text": f"Error: {exc}",
+                    "details": {"ok": False, "error": str(exc)},
+                    "isError": True,
+                }
+            else:
+                res = await self.call(tool, resolved_args, f"seq-{i}")
+            retained[i] = {key: val for key, val in res.items() if key != "images"}
             step_ok = not bool(res.get("isError"))
             text = str(res.get("text") or "")
             rec: dict[str, Any] = {"index": i, "tool": tool, "ok": step_ok, "text": text}

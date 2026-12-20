@@ -12,6 +12,7 @@ input injection, so Linux live mode requires an X11 display.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 from .events import OSEvent
@@ -65,6 +66,71 @@ _WHEEL_UP, _WHEEL_DOWN, _WHEEL_LEFT, _WHEEL_RIGHT = 4, 5, 6, 7
 
 _LAST_POST = 0.0
 
+# Synthetic input state shared with the X11 input monitor. XTEST events are
+# indistinguishable from physical input in the keymap, so the monitor reads
+# this state while it polls to ignore only our own edges.
+_SYNTH_LOCK = threading.RLock()
+_SYNTH_KEYS_DOWN: set[int] = set()
+_SYNTH_BUTTONS_DOWN: set[int] = set()
+_SYNTH_POINTER: tuple[int, int] | None = None
+
+
+def synthetic_guard() -> threading.RLock:
+    """Lock LinuxBackend holds while posting/syncing synthetic input.
+
+    The monitor holds it around its X11 poll so the keymap/pointer state and
+    `synthetic_snapshot()` are one consistent observation.
+    """
+    return _SYNTH_LOCK
+
+
+def synthetic_snapshot() -> tuple[frozenset[int], frozenset[int], tuple[int, int] | None]:
+    """(held synthetic keycodes, held synthetic buttons, last synthetic pointer)."""
+    with _SYNTH_LOCK:
+        return frozenset(_SYNTH_KEYS_DOWN), frozenset(_SYNTH_BUTTONS_DOWN), _SYNTH_POINTER
+
+
+def clear_synthetic_pointer(expected: tuple[int, int] | None = None) -> None:
+    """Forget the recorded synthetic pointer target (optionally only if unchanged)."""
+    global _SYNTH_POINTER
+    with _SYNTH_LOCK:
+        if expected is None or _SYNTH_POINTER == expected:
+            _SYNTH_POINTER = None
+
+
+def _add_synthetic_key(code: int) -> None:
+    with _SYNTH_LOCK:
+        _SYNTH_KEYS_DOWN.add(int(code))
+
+
+def _remove_synthetic_key(code: int) -> None:
+    with _SYNTH_LOCK:
+        _SYNTH_KEYS_DOWN.discard(int(code))
+
+
+def _add_synthetic_button(button: int) -> None:
+    with _SYNTH_LOCK:
+        _SYNTH_BUTTONS_DOWN.add(int(button))
+
+
+def _remove_synthetic_button(button: int) -> None:
+    with _SYNTH_LOCK:
+        _SYNTH_BUTTONS_DOWN.discard(int(button))
+
+
+def _set_synthetic_pointer(x: int, y: int) -> None:
+    global _SYNTH_POINTER
+    with _SYNTH_LOCK:
+        _SYNTH_POINTER = (int(x), int(y))
+
+
+def _clear_synthetic_state() -> None:
+    global _SYNTH_POINTER
+    with _SYNTH_LOCK:
+        _SYNTH_KEYS_DOWN.clear()
+        _SYNTH_BUTTONS_DOWN.clear()
+        _SYNTH_POINTER = None
+
 
 def x11_keysym_name(key: str) -> str | None:
     """Canonical AirDrive key name -> X11 keysym name, or None if single-char."""
@@ -82,9 +148,9 @@ def last_injection_at() -> float:
 def is_recent_injection(window: float = 0.25) -> bool:
     """True while XTEST events we just posted may still be arriving.
 
-    Used by the Linux input monitor and hotkey loop to ignore AirDrive's own
-    synthetic input (XTEST events are indistinguishable from physical input to
-    X11 state polling).
+    Used by the Linux hotkey loop to ignore AirDrive's own synthetic input
+    (XTEST events are indistinguishable from physical input to X11 state
+    polling). The input monitor instead compares against `synthetic_snapshot`.
     """
     return bool(_LAST_POST) and (time.monotonic() - _LAST_POST) < float(window)
 
@@ -126,7 +192,8 @@ class LinuxBackend:
     # -- helpers -----------------------------------------------------------
     def _touch(self) -> None:
         global _LAST_POST
-        _LAST_POST = time.monotonic()
+        with _SYNTH_LOCK:
+            _LAST_POST = time.monotonic()
 
     def _sync(self) -> None:
         try:
@@ -199,16 +266,40 @@ class LinuxBackend:
         self._spare_original = original
         return spare
 
+    def _fake_key(self, code: int, press: bool) -> None:
+        code = int(code)
+        self._xtest.fake_input(
+            self.display, self._X.KeyPress if press else self._X.KeyRelease, code
+        )
+        if press:
+            _add_synthetic_key(code)
+        else:
+            _remove_synthetic_key(code)
+
+    def _fake_button(self, button: int, press: bool) -> None:
+        button = int(button)
+        self._xtest.fake_input(
+            self.display, self._X.ButtonPress if press else self._X.ButtonRelease, button
+        )
+        if press:
+            _add_synthetic_button(button)
+        else:
+            _remove_synthetic_button(button)
+
     def _tap_keycode(self, code: int, *, shift: bool = False) -> None:
-        X = self._X
         shift_code = self._shift_code() if shift else None
-        if shift and shift_code:
-            self._xtest.fake_input(self.display, X.KeyPress, shift_code)
-        self._xtest.fake_input(self.display, X.KeyPress, int(code))
-        self._xtest.fake_input(self.display, X.KeyRelease, int(code))
-        if shift and shift_code:
-            self._xtest.fake_input(self.display, X.KeyRelease, shift_code)
-        self._sync()
+        with _SYNTH_LOCK:
+            shift_down = False
+            try:
+                if shift and shift_code:
+                    self._fake_key(shift_code, True)
+                    shift_down = True
+                self._fake_key(int(code), True)
+                self._fake_key(int(code), False)
+            finally:
+                if shift_down:
+                    self._fake_key(shift_code, False)
+            self._sync()
 
     def _direct_keycode(self, keysym: int) -> tuple[int, bool] | None:
         try:
@@ -250,21 +341,23 @@ class LinuxBackend:
         # keycode to this Unicode keysym for one key press, then restore it.
         spare = self._find_spare_keycode()
         original = self._spare_original or ()
-        try:
-            self.display.change_keyboard_mapping(spare, [(keysym, keysym)])
-            self._sync()
-            time.sleep(0.006)
-            self._xtest.fake_input(self.display, self._X.KeyPress, spare)
-            self._xtest.fake_input(self.display, self._X.KeyRelease, spare)
-            self._sync()
-            time.sleep(0.016)
-        finally:
+        with _SYNTH_LOCK:
             try:
-                self.display.change_keyboard_mapping(spare, [original])
+                self.display.change_keyboard_mapping(spare, [(keysym, keysym)])
                 self._sync()
-            except Exception:
-                pass
-            time.sleep(0.003)
+                time.sleep(0.006)
+                self._fake_key(spare, True)
+                self._fake_key(spare, False)
+                self._sync()
+                time.sleep(0.016)
+            finally:
+                try:
+                    self.display.change_keyboard_mapping(spare, [original])
+                    self._sync()
+                except Exception:
+                    pass
+                _remove_synthetic_key(spare)
+                time.sleep(0.003)
 
     def _type_text(self, text: str) -> None:
         for ch in text:
@@ -272,37 +365,38 @@ class LinuxBackend:
             self._touch()
 
     def _motion(self, x: float, y: float) -> None:
-        self._xtest.fake_input(
-            self.display,
-            self._X.MotionNotify,
-            root=self.root,
-            x=int(round(float(x))),
-            y=int(round(float(y))),
-        )
-        self._sync()
+        xi = int(round(float(x)))
+        yi = int(round(float(y)))
+        with _SYNTH_LOCK:
+            self._xtest.fake_input(
+                self.display,
+                self._X.MotionNotify,
+                root=self.root,
+                x=xi,
+                y=yi,
+            )
+            self._sync()
+            _set_synthetic_pointer(xi, yi)
 
     def _button(self, name: str, press: bool, *, move_to: tuple[float, float] | None = None) -> None:
-        if move_to is not None:
-            self._motion(move_to[0], move_to[1])
-        number = _BUTTONS.get(str(name or "left").lower(), 1)
-        self._xtest.fake_input(
-            self.display,
-            self._X.ButtonPress if press else self._X.ButtonRelease,
-            number,
-        )
-        self._sync()
+        with _SYNTH_LOCK:
+            if move_to is not None:
+                self._motion(move_to[0], move_to[1])
+            number = _BUTTONS.get(str(name or "left").lower(), 1)
+            self._fake_button(number, press)
+            self._sync()
 
     def _scroll(self, dx: int, dy: int) -> None:
-        X = self._X
-        for _ in range(min(abs(int(dy)), 120)):
-            num = _WHEEL_DOWN if dy < 0 else _WHEEL_UP
-            self._xtest.fake_input(self.display, X.ButtonPress, num)
-            self._xtest.fake_input(self.display, X.ButtonRelease, num)
-        for _ in range(min(abs(int(dx)), 120)):
-            num = _WHEEL_RIGHT if dx < 0 else _WHEEL_LEFT
-            self._xtest.fake_input(self.display, X.ButtonPress, num)
-            self._xtest.fake_input(self.display, X.ButtonRelease, num)
-        self._sync()
+        with _SYNTH_LOCK:
+            for _ in range(min(abs(int(dy)), 120)):
+                num = _WHEEL_DOWN if dy < 0 else _WHEEL_UP
+                self._fake_button(num, True)
+                self._fake_button(num, False)
+            for _ in range(min(abs(int(dx)), 120)):
+                num = _WHEEL_RIGHT if dx < 0 else _WHEEL_LEFT
+                self._fake_button(num, True)
+                self._fake_button(num, False)
+            self._sync()
 
     # -- public API --------------------------------------------------------
     def post(self, e: OSEvent) -> None:
@@ -333,12 +427,9 @@ class LinuxBackend:
             return
         if kind in {"key_down", "key_up"}:
             code = self._keycode_for_name(e.key)
-            self._xtest.fake_input(
-                self.display,
-                self._X.KeyPress if kind == "key_down" else self._X.KeyRelease,
-                code,
-            )
-            self._sync()
+            with _SYNTH_LOCK:
+                self._fake_key(code, kind == "key_down")
+                self._sync()
             return
         if kind == "unicode":
             self._type_text(e.text or "")
@@ -354,6 +445,7 @@ class LinuxBackend:
         if self._closed:
             return
         self._closed = True
+        _clear_synthetic_state()
         try:
             self.display.close()
         except Exception:

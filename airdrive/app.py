@@ -14,6 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
+from . import __version__
 from .core.platforms import local_platform
 from .llm import (
     DEFAULT_EFFORT,
@@ -25,6 +26,9 @@ from .services import load_user_env
 
 SETTINGS_PATH = Path.home() / ".config" / "airdrive" / "airdrive.json"
 LOG_PATH = Path.home() / ".airdrive" / "airdrive.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUPS = 3
+STT_MODEL_CHOICES = ("cohere", "parakeet", "gigaam", "mimo")
 DEFAULTS = {
     "orb_x": None,
     "orb_y": None,
@@ -36,20 +40,97 @@ DEFAULTS = {
     "confirm_mode": "yolo",
     "muted": False,
     "mode": "drive",
-    "stt_model": "cohere",
+    "stt_model": "parakeet",
     "planner_model": DEFAULT_PLANNER_MODEL,
     "reasoning_effort": DEFAULT_EFFORT,
+    "reduced_motion": False,
+    "onboarded_v1": False,
 }
 SINGLE_NAME = f"airdrive-{local_platform()}-single"
+
+_LOG_LOCK = threading.Lock()
+_QUIT_WATCHDOG_TIMEOUT_S = 8.0
+_QUIT_WATCHDOG_POST_QUIT_S = 1.5
+_QUIT_WATCHDOG_LOCK = threading.Lock()
+_QUIT_WATCHDOG_FORCED = False
+
+
+def _redact_for_log(text: str) -> str:
+    """Scrub keys/tokens before anything reaches the log file (fail closed)."""
+    try:
+        from .core.redact import redact_provider_text
+
+        return redact_provider_text(text)
+    except Exception:
+        return "[log entry suppressed: redaction failed]"
+
+
+def _rotate_log(path: Path) -> None:
+    try:
+        if path.stat().st_size < LOG_MAX_BYTES:
+            return
+    except OSError:
+        return
+    for idx in range(LOG_BACKUPS, 0, -1):
+        src = path if idx == 1 else path.with_name(f"{path.name}.{idx - 1}")
+        dst = path.with_name(f"{path.name}.{idx}")
+        try:
+            if src.exists():
+                os.replace(src, dst)
+        except OSError:
+            pass
 
 
 def log_error(text: str) -> None:
     try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+        message = _redact_for_log(str(text))
+        with _LOG_LOCK:
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_log(LOG_PATH)
+            fd = os.open(str(LOG_PATH), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                if os.name != "nt":
+                    try:
+                        os.chmod(LOG_PATH, 0o600)
+                    except OSError:
+                        pass
+                stream = os.fdopen(fd, "a", encoding="utf-8")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            with stream:
+                stream.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
     except Exception:
         pass
+
+
+def _force_exit_from_watchdog() -> None:
+    """Best-effort stop detached local services, then leave immediately."""
+    global _QUIT_WATCHDOG_FORCED
+    with _QUIT_WATCHDOG_LOCK:
+        if _QUIT_WATCHDOG_FORCED:
+            return
+        _QUIT_WATCHDOG_FORCED = True
+    log_error("quit watchdog: force-exiting")
+    try:
+        from .services import spawn_stop_all_servers
+
+        spawn_stop_all_servers()
+    except Exception:
+        log_error("quit watchdog cleanup failed:\n" + traceback.format_exc())
+    os._exit(0)
+
+
+def _arm_quit_watchdog(timeout: float = _QUIT_WATCHDOG_TIMEOUT_S) -> None:
+    """Arm a daemon force-exit safety net for a wedged shutdown path."""
+    def _watchdog() -> None:
+        time.sleep(max(0.0, float(timeout)))
+        _force_exit_from_watchdog()
+
+    threading.Thread(target=_watchdog, daemon=True, name="quit-watchdog").start()
 
 
 def load_settings() -> dict:
@@ -76,8 +157,12 @@ def load_settings() -> dict:
         data["confirm_mode"] = "yolo"
     if data.get("mode") not in ("drive", "dry-run", "guide"):
         data["mode"] = "drive"
-    if data.get("stt_model") not in ("cohere", "parakeet", "gigaam", "mimo"):
-        data["stt_model"] = "cohere"
+    if data.get("stt_model") not in STT_MODEL_CHOICES:
+        data["stt_model"] = DEFAULTS["stt_model"]
+    if not isinstance(data.get("reduced_motion"), bool):
+        data["reduced_motion"] = DEFAULTS["reduced_motion"]
+    if not isinstance(data.get("onboarded_v1"), bool):
+        data["onboarded_v1"] = DEFAULTS["onboarded_v1"]
     data["planner_model"] = normalize_planner_model(data.get("planner_model"))
     data["reasoning_effort"] = normalize_effort(
         data["planner_model"], data.get("reasoning_effort", DEFAULT_EFFORT)
@@ -96,6 +181,38 @@ def save_settings(data: dict) -> None:
         log_error("save_settings failed:\n" + traceback.format_exc())
 
 
+def _apply_stt_selection(settings: dict, model: str, engine) -> None:
+    """Ask the engine to switch; settings change only when it confirms.
+
+    Always notify the engine, even when `model` equals the last confirmed
+    setting: the user may be reverting a still-pending switch, which the
+    engine handles by cancelling the superseded download/switch.
+    """
+    if model in STT_MODEL_CHOICES:
+        engine.set_stt_model(model)
+
+
+def _apply_confirmed_stt_model(settings: dict, model: str) -> bool:
+    if model not in STT_MODEL_CHOICES:
+        return False
+    settings["stt_model"] = model
+    return True
+
+
+def _maybe_show_onboarding(settings: dict, ui) -> bool:
+    """Show the first-run intro once, then remember it in settings."""
+    if settings.get("onboarded_v1"):
+        return False
+    if hasattr(ui, "show_onboarding"):
+        try:
+            ui.show_onboarding()
+        except Exception:
+            log_error("show_onboarding failed:\n" + traceback.format_exc())
+    settings["onboarded_v1"] = True
+    save_settings(settings)
+    return True
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="airdrive", description="AirDrive desktop (Pi harness + local speech)")
     p.add_argument("--text", help="start with this task")
@@ -104,6 +221,8 @@ def parse_args(argv=None):
     p.add_argument("--config", help="AirDrive config.toml path")
     p.add_argument("--capture-visible", action="store_true", help="show AirDrive UI in screen captures (testing)")
     p.add_argument("--no-single-instance", action="store_true")
+    p.add_argument("--doctor", action="store_true", help="print read-only diagnostics and exit")
+    p.add_argument("--version", action="version", version=f"AirDrive {__version__}")
     return p.parse_args(argv)
 
 
@@ -128,6 +247,11 @@ def _make_ui(bridge, settings: dict):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.doctor:
+        from .doctor import format_report
+
+        print(format_report())
+        return 0
     if args.capture_visible:
         os.environ["AIRDRIVE_CAPTURE_VISIBLE"] = "1"
     load_user_env()
@@ -164,12 +288,7 @@ def main(argv=None) -> int:
             # after everything was already shut down cleanly. Force-exit the
             # process if exec() doesn't return promptly (daemon; harmless
             # when the normal path exits first).
-            def _force_exit() -> None:
-                time.sleep(1.5)
-                log_error("quit bridge: watchdog force-exiting")
-                os._exit(0)
-
-            threading.Thread(target=_force_exit, daemon=True, name="quit-watchdog").start()
+            _arm_quit_watchdog(_QUIT_WATCHDOG_POST_QUIT_S)
 
     quit_bridge = _QuitBridge(app)
     app.setApplicationName("AirDrive")
@@ -232,9 +351,12 @@ def main(argv=None) -> int:
             "stt_model": settings["stt_model"],
             "planner_model": settings["planner_model"],
             "reasoning_effort": settings["reasoning_effort"],
+            "reduced_motion": bool(settings.get("reduced_motion", False)),
         })
     except Exception:
         log_error("set_settings failed:\n" + traceback.format_exc())
+    # First run: introduce the app once, then remember it was shown.
+    _maybe_show_onboarding(settings, ui)
     try:
         ui.set_mode(mode)
     except Exception:
@@ -278,6 +400,21 @@ def main(argv=None) -> int:
     bridge.confirm_closed.connect(lambda: _safe(ui.close_confirm))
     bridge.error.connect(lambda msg: _safe(ui.show_error, msg))
     bridge.log.connect(lambda msg: log_error(f"engine: {msg}"))
+
+    def on_stt_model_changed(model_name: str):
+        if not _apply_confirmed_stt_model(settings, model_name):
+            return
+        save_settings(settings)
+        try:
+            if hasattr(ui, "set_settings"):
+                ui.set_settings({"stt_model": model_name})
+        except Exception:
+            log_error("stt_model_changed UI refresh failed:\n" + traceback.format_exc())
+
+    if hasattr(bridge, "stt_model_changed"):
+        bridge.stt_model_changed.connect(
+            on_stt_model_changed, Qt.ConnectionType.QueuedConnection
+        )
     if hasattr(bridge, "drawings_changed") and hasattr(ui, "set_drawing_count"):
         bridge.drawings_changed.connect(lambda n: _safe(ui.set_drawing_count, n))
     if hasattr(bridge, "level") and hasattr(ui, "set_level"):
@@ -384,12 +521,12 @@ def main(argv=None) -> int:
         if data.get("confirm_mode") in ("yolo", "risky"):
             settings["confirm_mode"] = data["confirm_mode"]
             _safe(engine.set_confirm_mode, settings["confirm_mode"])
-        if data.get("stt_model") in ("cohere", "parakeet", "gigaam", "mimo"):
-            if data["stt_model"] != settings["stt_model"]:
-                settings["stt_model"] = data["stt_model"]
-                engine.set_stt_model(settings["stt_model"])
-            else:
-                settings["stt_model"] = data["stt_model"]
+        if data.get("stt_model") in STT_MODEL_CHOICES:
+            # Persist only after the engine confirms the switch via
+            # bridge.stt_model_changed (a failed switch must not stick).
+            _apply_stt_selection(settings, data["stt_model"], engine)
+        if "reduced_motion" in data:
+            settings["reduced_motion"] = bool(data["reduced_motion"])
         if "planner_model" in data or "reasoning_effort" in data:
             new_model = normalize_planner_model(
                 data.get("planner_model", settings["planner_model"])
@@ -452,6 +589,7 @@ def main(argv=None) -> int:
 
     def quit_app():
         log_error(f"quit_app: start thread={threading.current_thread().name}")
+        _arm_quit_watchdog()
         try:
             save_settings(settings)
         except Exception:

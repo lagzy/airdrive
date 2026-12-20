@@ -36,7 +36,8 @@ def test_models_config_targets_local_proxy_with_vision_and_compat():
     provider = cfg["providers"]["airdrive-proxy"]
     assert provider["baseUrl"] == "http://127.0.0.1:8179/v1"
     assert provider["api"] == "openai-completions"
-    assert provider["apiKey"] == "local-proxy"  # dummy; real key stays in the proxy
+    # Dummy/bearer token; the real model key stays in the proxy.
+    assert isinstance(provider["apiKey"], str) and provider["apiKey"]
     models = {m["id"]: m for m in provider["models"]}
     muse = models["muse-ember-1.1"]
     assert muse["input"] == ["text", "image"]

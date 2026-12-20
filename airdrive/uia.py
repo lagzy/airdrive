@@ -257,6 +257,16 @@ class UiaResolver:
         self._queue: queue.Queue = queue.Queue()
         self._error: str | None = None
         self._closed = False
+        # Short-TTL snapshot shared by find() and candidates(): one foreground
+        # walk feeds both lookups (OCR-miss label resolution calls them back to
+        # back).
+        self._snapshot_ttl = 0.35
+        self._cache_lock = threading.Lock()
+        self._cache_key = 0
+        self._cache_at = 0.0
+        self._cache_tray: list[dict[str, Any]] = []
+        self._cache_fg: list[dict[str, Any]] = []
+        self._cache_fg_walked = False
 
     @property
     def error(self) -> str | None:
@@ -275,8 +285,18 @@ class UiaResolver:
             self._thread.start()
         self._ready.wait(timeout)
 
+    def invalidate(self) -> None:
+        """Drop the cached control snapshot (e.g. after a window/UI change)."""
+        with self._cache_lock:
+            self._cache_key = 0
+            self._cache_at = 0.0
+            self._cache_tray = []
+            self._cache_fg = []
+            self._cache_fg_walked = False
+
     def close(self) -> None:
         self._closed = True
+        self.invalidate()
         try:
             self._queue.put_nowait(None)
         except Exception:
@@ -375,6 +395,78 @@ class UiaResolver:
                     stack.append((ch, depth + 1))
         return out
 
+    @staticmethod
+    def _foreground_key() -> int:
+        """Foreground HWND for cache keying (0 on non-Windows; TTL still bounds it)."""
+        try:
+            import ctypes
+
+            get_fg = ctypes.windll.user32.GetForegroundWindow
+            get_fg.restype = ctypes.c_void_p
+            return int(get_fg() or 0)
+        except Exception:
+            return 0
+
+    def _walk_tray(self, root) -> list[dict[str, Any]]:
+        try:
+            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
+            if tray:
+                return self._walk(tray, 4, 120, 0.55)
+        except Exception:
+            pass
+        return []
+
+    def _walk_fg(self, auto) -> list[dict[str, Any]]:
+        try:
+            fg = auto.GetForegroundControl()
+            if fg is not None:
+                return self._walk(fg, 3, 120, 0.65)
+        except Exception:
+            pass
+        return []
+
+    def _snapshot(
+        self,
+        auto,
+        root,
+        *,
+        need_fg: bool,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return cached/walked (tray, foreground) controls in one walk per TTL.
+
+        `find()` may snapshot the tray alone for its decisive-match fast path;
+        `candidates()` then reuses those tray controls and only walks the
+        foreground window, so the tray is never walked twice.
+        """
+        key = self._foreground_key()
+        now = time.monotonic()
+        with self._cache_lock:
+            fresh = (
+                self._cache_at > 0.0
+                and self._cache_key == key
+                and now - self._cache_at < self._snapshot_ttl
+            )
+            if fresh and (not need_fg or self._cache_fg_walked):
+                return list(self._cache_tray), list(self._cache_fg)
+            tray = list(self._cache_tray) if fresh else None
+            fg = list(self._cache_fg) if fresh and self._cache_fg_walked else None
+            fg_walked_before = fresh and self._cache_fg_walked
+
+        if tray is None:
+            tray = self._walk_tray(root)
+        if need_fg and fg is None:
+            fg = self._walk_fg(auto)
+        elif fg is None:
+            fg = []
+        fg_walked = bool(need_fg or fg_walked_before)
+        with self._cache_lock:
+            self._cache_key = key
+            self._cache_at = time.monotonic()
+            self._cache_tray = list(tray)
+            self._cache_fg = list(fg)
+            self._cache_fg_walked = fg_walked
+        return list(tray), list(fg)
+
     def _find_sync(
         self,
         auto,
@@ -387,24 +479,19 @@ class UiaResolver:
         # Taskbar first: pinned/running app buttons are frequent pointing targets.
         # A unique token/AutomationId match is already decisive; walking a huge
         # foreground browser tree after that only risked a timeout.
-        tray_controls: list[dict[str, Any]] = []
         try:
-            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
-            if tray:
-                tray_controls = self._walk(tray, 4, 120, 0.55)
-                hit = match_controls(tray_controls, target, display=display, frame_w=frame_w, frame_h=frame_h)
-                if hit is not None and hit.score >= 70.0:
-                    return hit
+            tray_controls, _ = self._snapshot(auto, root, need_fg=False)
         except Exception:
             tray_controls = []
+        if tray_controls:
+            hit = match_controls(tray_controls, target, display=display, frame_w=frame_w, frame_h=frame_h)
+            if hit is not None and hit.score >= 70.0:
+                return hit
 
         # Foreground window controls (buttons, links, tabs, menu items), with a
         # strict time budget so a huge web page tree can never time out UIA.
-        fg_controls: list[dict[str, Any]] = []
         try:
-            fg = auto.GetForegroundControl()
-            if fg is not None:
-                fg_controls = self._walk(fg, 3, 120, 0.65)
+            tray_controls, fg_controls = self._snapshot(auto, root, need_fg=True)
         except Exception:
             fg_controls = []
         if not fg_controls:
@@ -422,20 +509,10 @@ class UiaResolver:
         frame_w: int,
         frame_h: int,
     ) -> list[UiaTarget]:
-        tray_controls: list[dict[str, Any]] = []
         try:
-            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
-            if tray:
-                tray_controls = self._walk(tray, 4, 120, 0.55)
+            tray_controls, fg_controls = self._snapshot(auto, root, need_fg=True)
         except Exception:
-            tray_controls = []
-        fg_controls: list[dict[str, Any]] = []
-        try:
-            fg = auto.GetForegroundControl()
-            if fg is not None:
-                fg_controls = self._walk(fg, 3, 120, 0.65)
-        except Exception:
-            fg_controls = []
+            return []
         ranked = rank_controls(
             tray_controls + fg_controls,
             target,

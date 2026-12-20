@@ -44,11 +44,19 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        monitor=None,
+    ):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.monitor = monitor
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -56,8 +64,29 @@ class Executor:
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
 
+    def _stopped_error(self) -> str | None:
+        if self.killswitch.stopped:
+            return "stopped by kill switch"
+        monitor = self.monitor
+        if monitor is not None:
+            error = getattr(monitor, "error", None)
+            if error:
+                return f"input monitor failed: {error}"
+            try:
+                healthy = bool(monitor.is_healthy())
+            except Exception:
+                healthy = False
+            if not healthy:
+                return "input monitor is not healthy"
+        return None
+
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
+        stopped = self._stopped_error()
+        if stopped:
+            res.error = stopped
+            res.posted_t = self.clock.now()
+            return res
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
             res.error = "element commands need a client with an element table"
@@ -104,16 +133,18 @@ class Executor:
         before = count() if count is not None else 0
         posted = 0
         for index, ev in enumerate(res.events, 1):
-            if self.killswitch.stopped:
-                res.error = "stopped by kill switch"
+            stopped = self._stopped_error()
+            if stopped:
+                res.error = stopped
                 break
             if ev.kind == "sleep":
                 await asyncio.sleep(ev.ms / 1000.0)
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
-            if self.killswitch.stopped:
-                res.error = "stopped by kill switch"
+            stopped = self._stopped_error()
+            if stopped:
+                res.error = stopped
                 break
             self.backend.post(ev)
             posted = index
@@ -121,8 +152,9 @@ class Executor:
                 # Backends pace each chunk synchronously. Let queued stops run
                 # before the next chunk or a following command such as Enter.
                 await asyncio.sleep(0)
-                if self.killswitch.stopped:
-                    res.error = "stopped by kill switch"
+                stopped = self._stopped_error()
+                if stopped:
+                    res.error = stopped
                     break
                 if count is not None and count() != before:
                     res.error = "typing interrupted by user input"

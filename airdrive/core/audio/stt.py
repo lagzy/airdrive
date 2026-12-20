@@ -294,6 +294,18 @@ class LocalWhisper(OpenAITranscription):
         except RuntimeError:
             pass
 
+    def _auth_headers(self) -> dict[str, str]:
+        """Bearer token for AirDrive's authenticated loopback service, when one exists."""
+        try:
+            from ...services import service_token
+            try:
+                token = service_token(create=False)
+            except TypeError:
+                token = service_token()
+        except Exception:
+            token = ""
+        return {"authorization": f"Bearer {token}"} if token else {}
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         from .sources import resample
 
@@ -304,7 +316,8 @@ class LocalWhisper(OpenAITranscription):
         url = f"{self.base_url}/audio/transcriptions"
         try:
             resp = await self._client().post(
-                url, data=data, files={"file": ("audio.wav", wav, "audio/wav")}
+                url, data=data, files={"file": ("audio.wav", wav, "audio/wav")},
+                headers=self._auth_headers(),
             )
         except httpx.TransportError as exc:
             # The message is the whole hint the app's 40-character overlay
