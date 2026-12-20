@@ -15,6 +15,12 @@ winrt-Windows.Storage.Streams; sys_platform == "win32"
 winrt-Windows.Globalization; sys_platform == "win32"
 winrt-Windows.Foundation; sys_platform == "win32"
 winrt-Windows.Foundation.Collections; sys_platform == "win32"
+winrt-Windows.Graphics; sys_platform == "win32"
+winrt-Windows.Graphics.Capture; sys_platform == "win32"
+winrt-Windows.Graphics.Capture.Interop; sys_platform == "win32"
+winrt-Windows.Graphics.DirectX; sys_platform == "win32"
+winrt-Windows.Graphics.DirectX.Direct3D11; sys_platform == "win32"
+winrt-Windows.Graphics.DirectX.Direct3D11.Interop; sys_platform == "win32"
 python-xlib==0.33; sys_platform == "linux"
 httpx==0.29.0
 websockets==15.0.1

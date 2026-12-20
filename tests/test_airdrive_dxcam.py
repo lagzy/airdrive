@@ -117,9 +117,11 @@ def _fake_dxcam(
     return mod
 
 
-def _use_fake(monkeypatch, mod) -> None:
+def _use_fake(monkeypatch, mod, *, winrt: bool = False) -> None:
     monkeypatch.setattr(backends.sys, "platform", "win32")
     monkeypatch.setitem(sys.modules, "dxcam", mod)
+    # Keep legacy unit tests on the DXGI path; WinRT is covered explicitly.
+    monkeypatch.setattr(backends, "_winrt_capture_available", lambda: bool(winrt))
 
 
 # ------------------------------------------------------------------ selection
@@ -208,7 +210,7 @@ def test_grab_converts_bgra_to_rgb_and_uses_cached_dxcam_frame(monkeypatch):
     assert image.getpixel((0, 0)) == (30, 20, 10)
     assert image.getpixel((2, 1)) == (3, 2, 1)
     assert mod._creates == [
-        {"output_idx": 0, "output_color": "BGRA", "processor_backend": "numpy"}
+        {"backend": "dxgi", "output_idx": 0, "output_color": "RGB", "processor_backend": "numpy"}
     ]
     camera = mod._cameras[0]
     assert camera.grab_kwargs == [{"new_frame_only": False}]
@@ -349,6 +351,76 @@ def test_grab_repeated_failures_switch_to_mss_fallback(monkeypatch):
     assert len(mod._creates) == creates
     backend.close()
     assert closes == [True]
+
+
+def test_winrt_backend_uses_rgb_polling_for_fresh_frames(monkeypatch):
+    class SequenceCamera(FakeCamera):
+        def __init__(self, frames):
+            super().__init__()
+            self.frames = list(frames)
+
+        def grab(self, **kwargs):
+            self.grab_kwargs.append(kwargs)
+            if not self.frames:
+                return None
+            return self.frames.pop(0)
+
+    rgb = np.zeros((2, 3, 3), dtype=np.uint8)
+    rgb[0, 0] = (30, 20, 10)
+    rgb[1, 2] = (3, 2, 1)
+    camera = SequenceCamera([None, rgb, None, rgb])
+    mod = _fake_dxcam(
+        [[("\\\\.\\DISPLAY1", 0, 0, 3, 2, True)]],
+        create_camera=lambda _kwargs: camera,
+    )
+    _use_fake(monkeypatch, mod, winrt=True)
+
+    backend = DxCamBackend()
+    display = _display(display_id=1, width=3, height=2)
+    image = backend.grab(display, max_edge=1280)
+    assert image.size == (3, 2)
+    assert image.getpixel((0, 0)) == (30, 20, 10)
+    assert image.getpixel((2, 1)) == (3, 2, 1)
+    assert mod._creates[0]["backend"] == "winrt"
+    assert mod._creates[0]["output_color"] == "RGB"
+    assert camera.grab_kwargs == [{"new_frame_only": True}, {"new_frame_only": True}]
+
+    # Static screen: WinRT polls once with new_frame_only and returns None.
+    assert backend.grab(display, max_edge=1280) is None
+    assert camera.grab_kwargs[-1] == {"new_frame_only": True}
+    backend.close()
+    assert camera.release_calls == 1
+
+
+def test_winrt_create_failure_falls_back_to_dxgi(monkeypatch):
+    frame = np.zeros((2, 3, 3), dtype=np.uint8)
+    frame[:, :] = (7, 8, 9)
+    calls: list[dict] = []
+
+    def create(kwargs):
+        calls.append(kwargs)
+        if kwargs.get("backend") == "winrt":
+            raise RuntimeError("WinRT unavailable")
+        return FakeCamera(frame)
+
+    mod = _fake_dxcam(
+        [[("\\\\.\\DISPLAY1", 0, 0, 3, 2, True)]],
+        create_camera=create,
+    )
+    _use_fake(monkeypatch, mod, winrt=True)
+    backend = DxCamBackend()
+    image = backend.grab(_display(display_id=1, width=3, height=2), max_edge=1280)
+    assert image.getpixel((0, 0)) == (7, 8, 9)
+    assert [c["backend"] for c in calls] == ["winrt", "dxgi"]
+    assert backend._backend_preference == "dxgi"
+
+
+def test_rgb_frame_conversion_accepts_three_channels():
+    rgb = np.zeros((2, 3, 3), dtype=np.uint8)
+    rgb[0, 1] = (11, 22, 33)
+    image = backends._dxcam_frame_to_pil(rgb)
+    assert image.size == (3, 2)
+    assert image.getpixel((1, 0)) == (11, 22, 33)
 
 
 # ---------------------------------------------------------------------- close

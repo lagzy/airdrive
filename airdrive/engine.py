@@ -677,6 +677,10 @@ class AirDriveEngine:
         self._bootstrap_ok = False
         self._boot_done = False
         self._boot_pending_text: str | None = None
+        self._boot_pending_echoed = False
+        self._suppress_boot_echo = False
+        self._boot_t0: float | None = None
+        self._boot_ready_event: asyncio.Event | None = None
         self._switching_stt = False
         self._switching_stt_model: str | None = None
         self._voice_generation = 0
@@ -712,7 +716,12 @@ class AirDriveEngine:
         self._pi_service: PiService | None = None
         self._pi_start_lock: asyncio.Lock | None = None
         self._pi_warm_task: asyncio.Task | None = None
+        self._services_task: asyncio.Task | None = None
+        self._input_warm_task: asyncio.Task | None = None
         self._ticker: asyncio.Task | None = None
+        self._controller_capture_depth = 0
+        self._controller_capture_token: dict[str, Any] | None = None
+        self._controller_capture_prev_fps: float | None = None
 
         self._thread = threading.Thread(target=self._thread_main, daemon=True, name="airdrive-engine")
 
@@ -1406,6 +1415,7 @@ class AirDriveEngine:
         }
         if not getattr(self, "_boot_done", True):
             self._boot_pending_text = prompt
+            self._boot_pending_echoed = False
             return True
         self._submit_text(prompt)
         if self._adopt_checkpoint is not None and self._task_active:
@@ -1886,6 +1896,138 @@ class AirDriveEngine:
     def _capturer_idle_fps(self) -> None:
         self._set_capturer_fps(1.0)
 
+    # ---------------- controller capture sharing ----------------
+    async def begin_controller_capture(self) -> dict[str, Any] | None:
+        """Start high-fps shared frames for a local controller run.
+
+        Returns ``{"name": ..., "width": ..., "height": ...}`` or None when
+        shared frames are unavailable (the controller then falls back to its
+        own capture backend). Uses the same single DXGI consumer as the main
+        Capturer, so the controller is not forced onto the slow MSS fallback.
+        """
+        capturer = getattr(self, "capturer", None)
+        if capturer is None:
+            return None
+        if not hasattr(capturer, "begin_shared_frames"):
+            return None
+        if self._controller_capture_depth > 0 and self._controller_capture_token:
+            self._controller_capture_depth += 1
+            return dict(self._controller_capture_token)
+        prev_fps = None
+        try:
+            prev_fps = float(getattr(capturer, "fps", 6.0) or 6.0)
+        except Exception:
+            prev_fps = 6.0
+        try:
+            name = capturer.begin_shared_frames()
+        except Exception as exc:
+            _debug(f"controller shared capture unavailable: {type(exc).__name__}: {exc}")
+            return None
+        self._controller_capture_prev_fps = prev_fps
+        try:
+            capturer.set_fps(30.0)
+        except Exception:
+            pass
+        writer = getattr(capturer, "_shared_writer", None)
+        width = height = 0
+        if writer is not None:
+            try:
+                stats = writer.stats()
+                width = int(stats.get("width") or getattr(writer, "max_width", 0) or 0)
+                height = int(stats.get("height") or getattr(writer, "max_height", 0) or 0)
+            except Exception:
+                pass
+        token = {"name": name, "width": width, "height": height}
+        self._controller_capture_token = token
+        self._controller_capture_depth = 1
+        # Wait for the first published frame (up to 1.2s); controllers read
+        # frames directly from shared memory and should never start blind.
+        deadline = time.monotonic() + 1.2
+        seq = 0
+        try:
+            while time.monotonic() < deadline and not self._shutdown_requested:
+                writer = getattr(capturer, "_shared_writer", None)
+                try:
+                    seq = int((writer.stats() if writer is not None else {}).get("seq") or 0)
+                except Exception:
+                    seq = 0
+                if seq > 0:
+                    break
+                await asyncio.sleep(0.02)
+        except BaseException:
+            try:
+                capturer.end_shared_frames(name)
+            except Exception:
+                pass
+            if self._controller_capture_prev_fps is not None:
+                self._set_capturer_fps(self._controller_capture_prev_fps)
+            self._controller_capture_prev_fps = None
+            self._controller_capture_token = None
+            self._controller_capture_depth = 0
+            raise
+        if seq <= 0:
+            _debug("controller shared capture produced no initial frame; falling back")
+            try:
+                capturer.end_shared_frames(name)
+            except Exception:
+                pass
+            if self._controller_capture_prev_fps is not None:
+                self._set_capturer_fps(self._controller_capture_prev_fps)
+            self._controller_capture_prev_fps = None
+            self._controller_capture_token = None
+            self._controller_capture_depth = 0
+            return None
+        return token
+
+    async def end_controller_capture(self, token: dict[str, Any] | None = None) -> None:
+        """Stop shared controller capture and restore normal task capture."""
+        current = self._controller_capture_token
+        if (
+            isinstance(token, dict)
+            and token.get("name")
+            and isinstance(current, dict)
+            and current.get("name")
+            and str(token.get("name")) != str(current.get("name"))
+        ):
+            # A stale end from an earlier generation must not tear down the
+            # active controller's buffer.
+            return
+        if self._controller_capture_depth > 0:
+            self._controller_capture_depth -= 1
+        if self._controller_capture_depth > 0:
+            return
+        capturer = getattr(self, "capturer", None)
+        name = None
+        if isinstance(token, dict):
+            name = token.get("name")
+        if name is None and isinstance(self._controller_capture_token, dict):
+            name = self._controller_capture_token.get("name")
+        if capturer is not None and hasattr(capturer, "end_shared_frames"):
+            try:
+                capturer.end_shared_frames(name)
+            except Exception:
+                pass
+        prev_fps = self._controller_capture_prev_fps
+        self._controller_capture_prev_fps = None
+        self._controller_capture_token = None
+        if prev_fps is not None:
+            self._set_capturer_fps(prev_fps)
+        elif self._task_active:
+            self._capturer_high_fps()
+        # Let the normal change-gated loop publish at least one post-controller
+        # frame so the final screenshot reflects the live screen.
+        deadline = time.monotonic() + 0.8
+        ring = getattr(self, "ring", None)
+        while time.monotonic() < deadline and ring is not None and not self._shutdown_requested:
+            frame = None
+            try:
+                frame = ring.newest()
+            except Exception:
+                frame = None
+            if frame is not None and self._frame_is_fresh(frame):
+                break
+            await asyncio.sleep(0.025)
+
     def _idle_state(self) -> None:
         if self._task_active:
             return
@@ -1914,11 +2056,22 @@ class AirDriveEngine:
         self._ready.set()
         await self._bootstrap()
         self._boot_done = True
+        ready_event = self._boot_ready_event
+        if ready_event is not None:
+            ready_event.set()
         pending_boot = self._boot_pending_text
+        pending_echoed = self._boot_pending_echoed
         self._boot_pending_text = None
+        self._boot_pending_echoed = False
         if pending_boot:
             if self._bootstrap_ok:
-                self._submit_text(pending_boot)
+                # The pre-boot submit already showed this text optimistically;
+                # don't emit a duplicate transcript entry while starting it.
+                self._suppress_boot_echo = bool(pending_echoed)
+                try:
+                    self._submit_text(pending_boot)
+                finally:
+                    self._suppress_boot_echo = False
             else:
                 try:
                     self.bridge.error.emit("AirDrive engine did not start; check the log and restart.")
@@ -1934,8 +2087,73 @@ class AirDriveEngine:
         finally:
             await self._teardown()
 
+    def _boot_milestone(self, name: str) -> None:
+        t0 = getattr(self, "_boot_t0", None)
+        elapsed_ms = 0 if t0 is None else max(0, int((time.monotonic() - t0) * 1000))
+        self._log(f"{name} (+{elapsed_ms}ms)")
+
+    async def _ensure_boot_services(self, spec: dict, stt_language: str) -> None:
+        """Start local speech services in the background during bootstrap."""
+        try:
+            self._services_proc = await asyncio.to_thread(
+                services.ensure_services, self._log, 50.0, spec["engine"], spec["model"],
+                language=stt_language,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _debug(f"services: {exc}")
+            try:
+                self.bridge.error.emit(f"Local services: {exc}")
+            except Exception:
+                pass
+            return
+        self._boot_milestone("services ready")
+
+    def _schedule_input_prewarm(self) -> None:
+        """Optionally start OCR/UIA in the background once boot settles."""
+        ensures: list[tuple[str, Any]] = []
+        for name, attr in (
+            ("ocr", "_ensure_ocr_service_async"),
+            ("uia", "_ensure_uia_service_async"),
+        ):
+            ensure = getattr(self, attr, None)
+            if callable(ensure):
+                ensures.append((name, ensure))
+        if not ensures:
+            return
+        try:
+            self._input_warm_task = asyncio.create_task(self._warm_input_services(ensures))
+        except Exception as exc:
+            _debug(f"input prewarm task not scheduled: {exc}")
+
+    async def _warm_input_services(self, ensures: list[tuple[str, Any]]) -> None:
+        try:
+            ready = getattr(self, "_boot_ready_event", None)
+            if ready is not None and not getattr(self, "_boot_done", False):
+                await ready.wait()
+            if self._shutdown_requested or not self._bootstrap_ok:
+                return
+            for name, ensure in ensures:
+                if self._shutdown_requested:
+                    return
+                try:
+                    await ensure()
+                    _debug(f"{name} prewarmed")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _debug(f"{name} prewarm failed: {type(exc).__name__}: {exc}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _debug(f"input prewarm failed: {exc}")
+
     async def _bootstrap(self) -> None:
         self._bootstrap_ok = False
+        self._boot_t0 = time.monotonic()
+        self._boot_ready_event = asyncio.Event()
+        self._boot_milestone("boot start")
         try:
             self.cfg = load_config(self.config_path, None)
         except Exception as exc:
@@ -1961,13 +2179,23 @@ class AirDriveEngine:
         stt_language = self._stt_language()
         try:
             self._set_state("thinking", f"Starting local speech engine ({spec['label']})…")
-            self._services_proc = await asyncio.to_thread(
-                services.ensure_services, self._log, 50.0, spec["engine"], spec["model"],
-                language=stt_language,
+            self._services_task = asyncio.create_task(
+                self._ensure_boot_services(spec, stt_language)
             )
         except Exception as exc:
-            _debug(f"services: {exc}")
-            self.bridge.error.emit(f"Local services: {exc}")
+            _debug(f"services task not scheduled: {exc}")
+        # Schedule the Pi sidecar warm-up before the synchronous capture setup
+        # too. Yield once so both background tasks enter their subprocess /
+        # worker threads before provider+capture setup blocks the event loop.
+        try:
+            if self._pi_warm_task is None or self._pi_warm_task.done():
+                self._pi_warm_task = asyncio.create_task(self._warm_pi_sidecar())
+        except Exception as exc:
+            _debug(f"pi warm task not scheduled early: {exc}")
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
         if self.fps_override:
             self.cfg.fps = float(self.fps_override)
         try:
@@ -2032,17 +2260,38 @@ class AirDriveEngine:
         self.capturer.start()
         self._log(f"capture: {backend.name} display {self.display.display_id} "
                   f"{self.display.width_pt:.0f}x{self.display.height_pt:.0f} @{self.display.scale:g}x fps={self.cfg.fps}")
+        self._boot_milestone("capture ready")
 
-        # Warm the Pi sidecar in the background after capture starts so the
-        # first task does not pay the full Node cold-start latency. Failure
-        # is non-fatal: task execution retries/falls back to the legacy brain.
-        try:
-            self._pi_warm_task = asyncio.create_task(self._warm_pi_sidecar())
-        except Exception as exc:
-            _debug(f"pi warm task not scheduled: {exc}")
+        # Warm the Pi sidecar in the background (already scheduled early above,
+        # before capture setup, so Node cold start overlaps capture/services).
+        if self._pi_warm_task is None or self._pi_warm_task.done():
+            try:
+                self._pi_warm_task = asyncio.create_task(self._warm_pi_sidecar())
+            except Exception as exc:
+                _debug(f"pi warm task not scheduled: {exc}")
+
+        # OCR/UIA are optional and wait for boot to settle before starting so
+        # they don't compete with services/Pi startup. Failure is non-fatal.
+        self._schedule_input_prewarm()
 
         self._ticker = asyncio.create_task(self._tick_elapsed())
+
+        # Services start in the background while capture/Pi warm run; voice
+        # needs them ready before its STT calls, so await here before voice.
+        services_task = self._services_task
+        if services_task is not None:
+            try:
+                await services_task
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _debug(f"services task: {exc}")
+            finally:
+                if self._services_task is services_task:
+                    self._services_task = None
+
         self._start_voice()
+        self._boot_milestone("voice ready")
         self._idle_state()
         self._bootstrap_ok = True
 
@@ -2299,18 +2548,30 @@ class AirDriveEngine:
             await self._stop_task_async(force_after=3.0)
         except Exception:
             pass
-        warm = getattr(self, "_pi_warm_task", None)
-        self._pi_warm_task = None
-        if warm is not None and not warm.done():
-            warm.cancel()
-            try:
-                await asyncio.gather(warm, return_exceptions=True)
-            except Exception:
-                pass
-        if self._ticker:
-            self._ticker.cancel()
+        for attr in ("_pi_warm_task", "_services_task", "_input_warm_task", "_ticker"):
+            task = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.gather(task, return_exceptions=True)
+                except Exception:
+                    pass
         try:
             await self._stop_voice()
+        except Exception:
+            pass
+        try:
+            from . import script_runner as _script_runner
+
+            await _script_runner.close_controller_sessions()
+        except Exception:
+            pass
+        # Release any shared controller frame buffer before stopping capture.
+        try:
+            capturer = getattr(self, "capturer", None)
+            if capturer is not None and hasattr(capturer, "end_shared_frames"):
+                capturer.end_shared_frames()
         except Exception:
             pass
         try:
@@ -3211,13 +3472,34 @@ class AirDriveEngine:
         if self._shutdown_requested:
             return
         if not getattr(self, "_boot_done", True):
+            # Show the submission immediately while boot continues; the latest
+            # pending text is started once bootstrap finishes.
+            self.bridge.transcript.emit("you", text)
+            self._set_state("thinking", "Starting AirDrive…")
+            if self._task_active:
+                # Defensive: a task is already running during boot; steer it
+                # directly rather than deferring this text forever.
+                try:
+                    stt_session_context.remember_user_text(text)
+                except Exception:
+                    pass
+                brain = self._active_brain
+                if brain is not None and getattr(brain, "_running", False):
+                    brain.add_utterance(text)
+                else:
+                    self._queue_pending_input(text, brain=brain)
+                return
             self._boot_pending_text = text
+            self._boot_pending_echoed = True
             return
         try:
             stt_session_context.remember_user_text(text)
         except Exception:
             pass
-        self.bridge.transcript.emit("you", text)
+        suppress_echo = getattr(self, "_suppress_boot_echo", False)
+        self._suppress_boot_echo = False
+        if not suppress_echo:
+            self.bridge.transcript.emit("you", text)
         if self._task_active:
             brain = self._active_brain
             if brain is not None and getattr(brain, "_running", False):
@@ -4607,6 +4889,7 @@ class AirDriveEngine:
             service = await self._ensure_pi_service()
             if service is not None:
                 _debug("pi sidecar warmed for first task")
+                self._boot_milestone("pi ready")
         except asyncio.CancelledError:
             raise
         except Exception as exc:

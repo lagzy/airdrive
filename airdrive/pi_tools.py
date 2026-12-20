@@ -13,11 +13,13 @@ import base64
 import copy
 import ctypes
 import difflib
+import json
 import math
 import os
 import re
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -337,6 +339,7 @@ class PiToolHost:
         self.speculative = False
         self.mutated = False
         self.limit_check: Any = None
+        self._controller_runs = 0
         self._dispatch = {
             "desktop_observe": self.desktop_observe,
             "desktop_find_control": self.desktop_find_control,
@@ -2238,6 +2241,14 @@ class PiToolHost:
         It has no file/OS/network/game-internal access, and runs only in live
         Drive mode with confirmations off (YOLO).
         """
+        # Clear any earlier steer latch before the first await, so a new user
+        # instruction arriving during frame/shared-capture setup is not lost.
+        steer_signal = getattr(self, "steer_signal", None)
+        if steer_signal is not None:
+            try:
+                steer_signal.clear()
+            except Exception:
+                pass
         self._check_alive()
         self._ensure_mutating()
         if not self.live:
@@ -2293,13 +2304,136 @@ class PiToolHost:
             "display": display_cfg,
             "seconds": seconds,
             "owner_pid": os.getpid(),
+            "worker_key": f"airdrive-{os.getpid()}-{id(self.engine)}",
+            "reset_state": self._controller_runs == 0,
         }
+
+        # Use the main capturer's high-fps shared frame channel when the
+        # engine supports it. This avoids a second DXGI/dxcam consumer and
+        # its MSS fallback, keeping controller screen reads at capture speed.
         self._check_alive()
-        outcome = await script_runner.run_controller_subprocess(code, config, timeout_s=seconds + 8.0)
+        shared_token = None
+        begin_shared = getattr(self.engine, "begin_controller_capture", None)
+        if callable(begin_shared):
+            try:
+                shared = begin_shared()
+                if hasattr(shared, "__await__"):
+                    shared = await shared
+                if isinstance(shared, dict) and shared.get("name"):
+                    config["shared_frame_name"] = str(shared["name"])
+                    shared_token = shared
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                shared_token = None
+        try:
+            self._check_alive()
+        except BaseException:
+            end_now = getattr(self.engine, "end_controller_capture", None)
+            if callable(end_now) and shared_token is not None:
+                try:
+                    ended = end_now(shared_token)
+                    if hasattr(ended, "__await__"):
+                        await ended
+                except Exception:
+                    pass
+            raise
+        step_label = f"Controller: {_short(description, 30)}" if description else "Running local controller"
+        step_started = False
+        t0 = time.monotonic()
+        try:
+            self.engine._step_start(step_label)
+            step_started = True
+        except Exception:
+            pass
+        last_ui = 0.0
+        streamed_logs: deque[str] = deque(maxlen=40)
+        salvaged: dict[str, Any] | None = None
+
+        def progress_cb(event: dict[str, Any]) -> None:
+            nonlocal last_ui, salvaged
+            if not isinstance(event, dict):
+                return
+            kind = str(event.get("type") or "")
+            if kind == "log":
+                line = str(event.get("line") or "").strip()
+                if line:
+                    streamed_logs.append(line)
+            elif kind == "progress":
+                now = time.monotonic()
+                if now - last_ui < 0.3:
+                    return
+                last_ui = now
+                try:
+                    fps_v = float(event.get("fps") or 0.0)
+                except (TypeError, ValueError):
+                    fps_v = 0.0
+                try:
+                    keys_v = int(event.get("keys") or 0) + int(event.get("mouse") or 0)
+                except (TypeError, ValueError):
+                    keys_v = 0
+                try:
+                    elapsed_v = float(event.get("elapsed_s") or 0.0)
+                except (TypeError, ValueError):
+                    elapsed_v = 0.0
+                detail = f"Controller {elapsed_v:.1f}s · {fps_v:.0f} fps · {keys_v} inputs"
+                if streamed_logs:
+                    detail += f" · {_short(streamed_logs[-1], 32)}"
+                try:
+                    self.engine._set_state("working", detail)
+                except Exception:
+                    pass
+            elif kind == "salvage":
+                if isinstance(event.get("result"), dict):
+                    salvaged = event["result"]
+
+        ok = False
+        outcome: dict[str, Any] = {}
+        self._controller_runs += 1
+        try:
+            outcome = await script_runner.run_controller_subprocess(
+                code,
+                config,
+                timeout_s=seconds + 8.0,
+                progress_cb=progress_cb,
+                cancel_event=steer_signal,
+            )
+            ok = bool(outcome.get("ok"))
+        except asyncio.CancelledError:
+            if salvaged:
+                try:
+                    self.engine._log(
+                        "controller aborted; salvage: "
+                        + json.dumps(
+                            {
+                                "logs": list(salvaged.get("logs") or [])[-8:],
+                                "counts": salvaged.get("counts") or {},
+                                "stats": salvaged.get("stats") or {},
+                            },
+                            ensure_ascii=False,
+                        )[:1500]
+                    )
+                except Exception:
+                    pass
+            raise
+        finally:
+            if step_started:
+                try:
+                    self.engine._step_end(ok, time.monotonic() - t0)
+                except Exception:
+                    pass
+            end_shared = getattr(self.engine, "end_controller_capture", None)
+            if callable(end_shared):
+                try:
+                    ended = end_shared(shared_token)
+                    if hasattr(ended, "__await__"):
+                        await ended
+                except Exception:
+                    pass
         self.mutated = True
-        ok = bool(outcome.get("ok"))
         status = str(outcome.get("status") or ("done" if ok else "error"))
         counts = outcome.get("counts") if isinstance(outcome.get("counts"), dict) else {}
+        stats = outcome.get("stats") if isinstance(outcome.get("stats"), dict) else {}
         duration_s = float(outcome.get("duration_ms") or 0.0) / 1000.0
         head = f"Controller {status} in {duration_s:.2f}s"
         if description:
@@ -2312,6 +2446,15 @@ class PiToolHost:
             f"scrolls={int(counts.get('scrolls', 0) or 0)}."
         )
         lines = [head]
+        if stats:
+            lines.append(
+                "Telemetry: "
+                f"fps={stats.get('fps', 0)}, "
+                f"grab_p50={stats.get('grab_ms_p50', 0)}ms, "
+                f"grab_p95={stats.get('grab_ms_p95', 0)}ms, "
+                f"backend={stats.get('backend', '?')}, "
+                f"screen_changes={stats.get('screen_changes', '?')}."
+            )
         result_text = str(outcome.get("result") or "").strip()
         if result_text:
             lines.append("Result: " + result_text[:2_000])
@@ -2324,6 +2467,15 @@ class PiToolHost:
             if len(tail) > 4_000:
                 tail = tail[-4_000:]
             lines.append("Logs:\n" + tail)
+        events = outcome.get("input_events")
+        if isinstance(events, list) and events:
+            timeline = ", ".join(
+                f"{e.get('t')}s {e.get('kind')}({e.get('detail')})"
+                for e in events[-12:]
+                if isinstance(e, dict)
+            )
+            if timeline:
+                lines.append("Inputs (last 12): " + timeline[:1_500])
         stdout = str(outcome.get("stdout") or "").strip()
         if not logs and stdout:
             lines.append("Output:\n" + stdout[-2_000:])
@@ -2336,12 +2488,24 @@ class PiToolHost:
             + int(counts.get("scrolls", 0) or 0)
             + int(counts.get("typed_chars", 0) or 0)
         )
-        if duration_s >= 15.0 and inputs <= 3:
+        steered = status == "steered"
+        if steered:
+            lines.append(
+                "Controller stopped early because the user sent a new instruction. Do not retry it; "
+                "process the latest URGENT USER UPDATE next."
+            )
+        if not steered and duration_s >= 15.0 and inputs <= 3:
             lines.append(
                 f"Hint: only {inputs} input event(s) were sent in {duration_s:.0f}s. The controller "
                 "likely stalled, failed to recognize the live screen, or the target app/game was on "
                 "a start/menu/game-over prompt. Inspect the final screenshot, handle that state first, "
                 "add early-exit logging, and validate a short 10-20s run before retrying."
+            )
+        if not steered and ("stalled" in error_text.lower() or status == "stopped"):
+            lines.append(
+                "Hint: early-exit diagnostic - inspect Logs/Result/final screenshot, fix the expected "
+                "screen state (start/play/continue/game-over prompt, region, color) or exit early with "
+                "api.finish(...) instead of looping. Reuse your previous controller shape with small changes."
             )
         result: dict[str, Any] = {
             "text": "\n".join(lines),
@@ -2351,6 +2515,9 @@ class PiToolHost:
                 "seconds": seconds,
                 "duration_ms": outcome.get("duration_ms"),
                 "counts": counts,
+                "stats": stats,
+                "input_events": events if isinstance(events, list) else [],
+                "state_keys": list(outcome.get("state_keys") or []),
                 "exit_code": outcome.get("exit_code"),
                 "timed_out": bool(outcome.get("timed_out")),
                 "description": description,

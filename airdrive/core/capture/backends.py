@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import re
 import sys
 import threading
@@ -378,7 +380,7 @@ def _discover_dxcam_outputs(dxcam) -> list[_DxOutput]:
 
 
 def _dxcam_frame_to_pil(frame) -> Image.Image:
-    """Convert a BGRA dxcam frame to an RGB Pillow image."""
+    """Convert a dxcam RGB/BGRA frame to an RGB Pillow image."""
     shape = getattr(frame, "shape", None)
     if shape is None:
         raise CaptureError("dxcam returned a frame without a shape")
@@ -386,14 +388,36 @@ def _dxcam_frame_to_pil(frame) -> Image.Image:
         dims = tuple(int(value) for value in shape)
     except (TypeError, ValueError) as exc:
         raise CaptureError(f"dxcam frame has an invalid shape: {shape!r}") from exc
-    if len(dims) != 3 or dims[2] != 4 or dims[0] <= 0 or dims[1] <= 0:
-        raise CaptureError(f"dxcam frame must be BGRA (h, w, 4), got shape {dims}")
-    height, width, _ = dims
+    if len(dims) != 3 or dims[2] not in (3, 4) or dims[0] <= 0 or dims[1] <= 0:
+        raise CaptureError(f"dxcam frame must be RGB (h, w, 3) or BGRA (h, w, 4), got shape {dims}")
+    height, width, channels = dims
+    if channels == 3:
+        if getattr(frame, "dtype", None) is not None and str(getattr(frame, "dtype")) != "uint8":
+            raise CaptureError(f"dxcam frame has unsupported dtype {getattr(frame, 'dtype')!r}")
+        raw = frame.tobytes() if hasattr(frame, "tobytes") else bytes(frame)
+        if len(raw) != width * height * 3:
+            raise CaptureError(f"dxcam frame has {len(raw)} bytes, expected {width * height * 3}")
+        return Image.frombytes("RGB", (width, height), raw, "raw", "RGB")
     tobytes = getattr(frame, "tobytes", None)
     raw = tobytes() if callable(tobytes) else bytes(frame)
     if len(raw) != width * height * 4:
         raise CaptureError(f"dxcam frame has {len(raw)} bytes, expected {width * height * 4}")
     return Image.frombytes("RGB", (width, height), raw, "raw", "BGRX")
+
+
+def _winrt_capture_available() -> bool:
+    """Whether dxcam's WinRT (Windows Graphics Capture) backend can be used."""
+    try:
+        for name in (
+            "winrt.windows.graphics.capture",
+            "winrt.windows.graphics.capture.interop",
+            "winrt.windows.graphics.directx.direct3d11.interop",
+        ):
+            if importlib.util.find_spec(name) is None:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 class DxCamBackend:
@@ -419,8 +443,15 @@ class DxCamBackend:
             raise CaptureError(f"dxcam output discovery failed: {exc}") from exc
         if not self._outputs:
             raise CaptureError("dxcam found no DXGI outputs")
+        # Prefer Windows Graphics Capture (WinRT) when available: on hybrid /
+        # Optimus laptops DXGI Desktop Duplication often receives no frames,
+        # while WinRT is GPU-backed and ~6x faster than the MSS fallback.
+        # Hide the WGC capture-border indicator on Windows 11.
+        os.environ.setdefault("DXCAM_WINRT_BORDER_REQUIRED", "0")
+        self._backend_preference = "winrt" if _winrt_capture_available() else "dxgi"
         self._lock = threading.RLock()
         self._cameras: dict[tuple[int, int], object] = {}
+        self._camera_backends: dict[tuple[int, int], str] = {}
         # Outputs whose camera has not delivered a first frame yet: ask dxcam
         # for a fresh frame once so an idle screen does not look like failure.
         self._fresh: set[tuple[int, int]] = set()
@@ -527,22 +558,37 @@ class DxCamBackend:
             self._release_camera(camera)
         kwargs = {
             "output_idx": output.output_idx,
-            "output_color": "BGRA",
+            "output_color": "RGB",
             "processor_backend": "numpy",
         }
         if output.device_idx:
             kwargs["device_idx"] = output.device_idx
-        try:
-            camera = self._dxcam.create(**kwargs)
-        except Exception as exc:
-            raise CaptureError(f"dxcam camera init failed: {exc}") from exc
+        camera = None
+        chosen = None
+        last_exc: Exception | None = None
+        preferences = [self._backend_preference]
+        if self._backend_preference == "winrt":
+            preferences.append("dxgi")
+        for backend_name in preferences:
+            try:
+                camera = self._dxcam.create(backend=backend_name, **kwargs)
+                chosen = backend_name
+                break
+            except Exception as exc:
+                last_exc = exc
+        if camera is None:
+            raise CaptureError(f"dxcam camera init failed: {last_exc}") from None
+        if chosen:
+            self._backend_preference = chosen
         self._cameras[key] = camera
+        self._camera_backends[key] = chosen or "dxgi"
         self._fresh.add(key)
         return camera
 
     def _drop_camera(self, output: _DxOutput) -> None:
         key = (output.device_idx, output.output_idx)
         self._fresh.discard(key)
+        self._camera_backends.pop(key, None)
         camera = self._cameras.pop(key, None)
         self._release_camera(camera)
 
@@ -554,24 +600,50 @@ class DxCamBackend:
         with self._lock:
             camera = self._camera_for(output)
             fresh = key in self._fresh
-            # First grab on a new camera asks for the latest frame; after that
-            # DXGI's new_frame_only fast path returns None while the screen is
-            # unchanged (no PIL conversion at all).
-            new_frame_only = not (fresh or force_frame)
-            try:
-                frame = camera.grab(new_frame_only=new_frame_only)
-            except Exception as exc:
-                self._drop_camera(output)
-                raise CaptureError(f"dxcam grab failed: {exc}") from exc
-            if frame is None:
-                if not new_frame_only:
-                    self._drop_camera(output)
-            else:
+            backend_name = self._camera_backends.get(key, "dxgi")
+            frame = None
+            if backend_name == "winrt":
+                # WinRT polls the frame pool; wait briefly for a new frame
+                # (WinRT's update_frame wait is only ~2 ms).
+                if fresh or force_frame:
+                    deadline = time.monotonic() + (0.6 if fresh else 0.3)
+                    while True:
+                        try:
+                            frame = camera.grab(new_frame_only=True)
+                        except Exception as exc:
+                            self._drop_camera(output)
+                            raise CaptureError(f"dxcam grab failed: {exc}") from exc
+                        if frame is not None or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.002)
+                else:
+                    try:
+                        frame = camera.grab(new_frame_only=True)
+                    except Exception as exc:
+                        self._drop_camera(output)
+                        raise CaptureError(f"dxcam grab failed: {exc}") from exc
+                if frame is None:
+                    if not (fresh or force_frame):
+                        # Static screen: no new frame since the last grab.
+                        return None
+                    raise CaptureError(f"dxcam returned no frame for display {display.display_id}")
                 self._fresh.discard(key)
-        if frame is None:
-            if new_frame_only:
-                return None
-            raise CaptureError(f"dxcam returned no frame for display {display.display_id}")
+            else:
+                # First grab on a new camera asks for the latest frame; after
+                # that DXGI's new_frame_only fast path returns None while the
+                # screen is unchanged (no PIL conversion at all).
+                new_frame_only = not (fresh or force_frame)
+                try:
+                    frame = camera.grab(new_frame_only=new_frame_only)
+                except Exception as exc:
+                    self._drop_camera(output)
+                    raise CaptureError(f"dxcam grab failed: {exc}") from exc
+                if frame is None:
+                    if new_frame_only:
+                        return None
+                    self._drop_camera(output)
+                    raise CaptureError(f"dxcam returned no frame for display {display.display_id}")
+                self._fresh.discard(key)
         try:
             image = _dxcam_frame_to_pil(frame)
         except CaptureError:
@@ -633,6 +705,7 @@ class DxCamBackend:
         with self._lock:
             cameras = list(self._cameras.values())
             self._cameras.clear()
+            self._camera_backends.clear()
             self._fresh.clear()
             fallback = self._fallback
             self._fallback = None

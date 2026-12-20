@@ -467,6 +467,7 @@ def _fake_dxcam(outputs, *, create_camera, info=None, include_factory=True):
 def _use_fake(monkeypatch, mod):
     monkeypatch.setattr(backends.sys, "platform", "win32")
     monkeypatch.setitem(sys.modules, "dxcam", mod)
+    monkeypatch.setattr(backends, "_winrt_capture_available", lambda: False)
 
 
 def test_dxcam_new_frame_only_fast_path_and_grab_fresh(monkeypatch):
@@ -740,3 +741,52 @@ def test_config_defaults_and_cwd_config_cannot_disable_masking():
         cfg, {"sensitive_window_apps": ["my-secret-app"], "mask_sensitive_windows": False}
     )
     assert merged["sensitive_window_apps"] == [*cfg.sensitive_window_apps, "my-secret-app"]
+
+
+def test_capturer_controller_mode_grabs_native_and_downscales_nearest():
+    from airdrive.core.capture.shared import SharedFrameReader
+
+    class NativeBackend:
+        name = "native-fake"
+
+        def __init__(self):
+            self.max_edges = []
+            # Two-pixel checkerboard at native 2x scale so nearest vs bilinear
+            # sampling is observable after 2x downscale.
+            arr = np.zeros((360, 640, 3), dtype=np.uint8)
+            arr[0::2, 0::2] = (255, 0, 0)
+            arr[1::2, 1::2] = (0, 0, 255)
+            self.frame = Image.fromarray(arr, mode="RGB")
+
+        def grab(self, display, max_edge=0):
+            self.max_edges.append(max_edge)
+            return self.frame.copy()
+
+        def grab_fresh(self, display, max_edge=0):
+            return self.grab(display, max_edge)
+
+        def close(self):
+            pass
+
+    backend = NativeBackend()
+    disp = DisplayGeometry(1, 0.0, 0.0, 320.0, 180.0, 1.0)
+    cap = Capturer(backend, disp, SessionClock(), FrameRing(4), fps=30.0, max_edge=320)
+    name = cap.begin_shared_frames()
+    reader = None
+    try:
+        assert cap._controller_mode is True
+        cap.capture_once()
+        assert backend.max_edges == [0]
+        reader = SharedFrameReader(name)
+        snap = reader.read_latest(copy=True)
+        assert snap is not None
+        assert (snap.width, snap.height) == (320, 180)
+        expected = np.asarray(
+            backend.frame.resize((320, 180), Image.Resampling.NEAREST)
+        )
+        assert np.array_equal(snap.array, expected)
+    finally:
+        if reader is not None:
+            reader.close()
+        cap.end_shared_frames(name)
+        cap.stop()

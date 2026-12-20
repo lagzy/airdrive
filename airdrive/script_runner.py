@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import builtins
 import json
+import types
 import math
 import os
 import subprocess
@@ -26,6 +28,7 @@ import symtable
 import sys
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +48,11 @@ DEFAULT_HOLD_MS = 30
 # (start/menu/game-over prompt) or a broken detection loop. Stop it early so
 # the planner gets the final frame + diagnostics instead of waiting out 90s.
 NO_INPUT_STALL_SECONDS = 30.0
+# Faster static-screen detector: after the controller has sent input, a screen
+# that shows no change and receives no input for this long is dead (e.g. a
+# start/game-over menu it does not recognize). This applies to short validation
+# runs too; without it a 20s pilot can burn its whole budget on one menu.
+STATIC_STALL_SECONDS = 6.0
 
 ALLOWED_IMPORTS = frozenset(
     {
@@ -80,6 +88,7 @@ BLOCKED_NAMES = frozenset(
         "dir",
         "eval",
         "exec",
+        "format",
         "getattr",
         "globals",
         "help",
@@ -107,30 +116,359 @@ BLOCKED_ATTRS = frozenset(
     {
         "chmod",
         "chown",
+        "chdir",
+        "close",
         "connect",
         "ctypes",
+        "ctypeslib",
+        "DataSource",
+        "distutils",
+        "dump",
+        "environ",
         "eval",
         "exec",
+        "execl",
+        "execle",
+        "execlp",
+        "execv",
+        "execve",
+        "execvp",
+        "f2py",
+        "fdopen",
+        "fileno",
+        "fork",
+        "format",
+        "format_map",
         "fromfile",
+        "fromregex",
+        "genfromtxt",
+        "getcwd",
+        "getenv",
+        "getstate",
+        "glob",
+        "importlib",
+        "inspect",
+        "io",
+        "kill",
+        "link",
+        "listdir",
         "load",
+        "loadtxt",
+        "lstat",
+        "marshal",
+        "memmap",
+        "mkdir",
+        "mkdtemp",
+        "mkstemp",
         "open",
+        "os",
+        "pathlib",
+        "pickle",
+        "pkgload",
         "popen",
+        "putenv",
+        "read",
         "read_text",
+        "readlink",
+        "recfromcsv",
+        "recfromtxt",
         "remove",
         "rename",
         "replace",
         "rmdir",
         "save",
+        "savetxt",
+        "savez",
+        "savez_compressed",
+        "scandir",
         "sendall",
+        "setstate",
+        "shutil",
         "socket",
+        "source",
         "spawn",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "stat",
+        "subprocess",
+        "symlink",
+        "sys",
         "system",
+        "tempfile",
+        "testing",
+        "threading",
         "tofile",
+        "tmpfile",
         "unlink",
         "urlopen",
+        "walk",
+        "write",
         "write_text",
     }
 )
+SAFE_NUMPY_ATTRS = frozenset(
+    {
+        "abs",
+        "absolute",
+        "add",
+        "all",
+        "allclose",
+        "amax",
+        "amin",
+        "angle",
+        "any",
+        "arange",
+        "argmax",
+        "argmin",
+        "argpartition",
+        "argsort",
+        "argwhere",
+        "around",
+        "array",
+        "array_equal",
+        "array_split",
+        "asanyarray",
+        "asarray",
+        "asarray_chkfinite",
+        "ascontiguousarray",
+        "atleast_1d",
+        "atleast_2d",
+        "average",
+        "bincount",
+        "bitwise_and",
+        "bitwise_or",
+        "bitwise_xor",
+        "block",
+        "bool_",
+        "bool8",
+        "broadcast_to",
+        "ceil",
+        "clip",
+        "column_stack",
+        "concatenate",
+        "convolve",
+        "copy",
+        "corrcoef",
+        "count_nonzero",
+        "cross",
+        "cumprod",
+        "cumsum",
+        "deg2rad",
+        "diag",
+        "diagonal",
+        "diff",
+        "digitize",
+        "divide",
+        "dot",
+        "dstack",
+        "dtype",
+        "e",
+        "empty",
+        "empty_like",
+        "equal",
+        "exp",
+        "expand_dims",
+        "extract",
+        "eye",
+        "fabs",
+        "flatnonzero",
+        "flip",
+        "fliplr",
+        "flipud",
+        "float16",
+        "float32",
+        "float_",
+        "float64",
+        "double",
+        "half",
+        "int_",
+        "intp",
+        "linalg",
+        "longdouble",
+        "matrix",
+        "object_",
+        "single",
+        "str_",
+        "uint",
+        "uintp",
+        "void",
+        "complex_",
+        "complex64",
+        "complex128",
+        "floor",
+        "floor_divide",
+        "fmod",
+        "full",
+        "full_like",
+        "greater",
+        "greater_equal",
+        "hstack",
+        "hypot",
+        "identity",
+        "imag",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "interp",
+        "intersect1d",
+        "isclose",
+        "isfinite",
+        "isinf",
+        "isnan",
+        "isreal",
+        "isscalar",
+        "isin",
+        "kron",
+        "left_shift",
+        "less",
+        "less_equal",
+        "linspace",
+        "log",
+        "log10",
+        "log2",
+        "logical_and",
+        "logical_not",
+        "logical_or",
+        "logical_xor",
+        "matmul",
+        "max",
+        "maximum",
+        "mean",
+        "median",
+        "meshgrid",
+        "mgrid",
+        "min",
+        "minimum",
+        "mod",
+        "moveaxis",
+        "multiply",
+        "nanmax",
+        "nanmean",
+        "nanmedian",
+        "nanmin",
+        "nanstd",
+        "nansum",
+        "ndarray",
+        "negative",
+        "newaxis",
+        "nonzero",
+        "not_equal",
+        "ogrid",
+        "ones",
+        "ones_like",
+        "outer",
+        "pad",
+        "partition",
+        "percentile",
+        "pi",
+        "piecewise",
+        "polyfit",
+        "polyval",
+        "power",
+        "prod",
+        "ptp",
+        "quantile",
+        "rad2deg",
+        "ravel",
+        "real",
+        "remainder",
+        "repeat",
+        "reshape",
+        "right_shift",
+        "rint",
+        "roll",
+        "rollaxis",
+        "rot90",
+        "round",
+        "row_stack",
+        "searchsorted",
+        "select",
+        "setdiff1d",
+        "shape",
+        "sign",
+        "sin",
+        "sinh",
+        "sort",
+        "split",
+        "sqrt",
+        "square",
+        "squeeze",
+        "stack",
+        "std",
+        "subtract",
+        "sum",
+        "swapaxes",
+        "take",
+        "tan",
+        "tanh",
+        "tile",
+        "trace",
+        "transpose",
+        "tril",
+        "triu",
+        "true_divide",
+        "trunc",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "union1d",
+        "unique",
+        "unravel_index",
+        "unwrap",
+        "var",
+        "vdot",
+        "vstack",
+        "where",
+        "zeros",
+        "zeros_like",
+    }
+)
+SAFE_NUMPY_LINALG_ATTRS = frozenset(
+    {
+        "cholesky",
+        "det",
+        "eig",
+        "eigh",
+        "inv",
+        "lstsq",
+        "matrix_rank",
+        "multi_dot",
+        "norm",
+        "pinv",
+        "qr",
+        "solve",
+        "svd",
+        "tensordot",
+        "trace",
+    }
+)
+SAFE_NUMPY_RANDOM_ATTRS = frozenset(
+    {
+        "Generator",
+        "choice",
+        "default_rng",
+        "integers",
+        "normal",
+        "permutation",
+        "rand",
+        "randint",
+        "randn",
+        "random",
+        "seed",
+        "shuffle",
+        "uniform",
+    }
+)
+_PIL_SUBMODULES = ("Image", "ImageChops", "ImageDraw", "ImageFilter", "ImageOps", "ImageStat")
+_PIL_SUBMODULES_STR = frozenset(_PIL_SUBMODULES)
 
 
 class ControllerValidationError(ValueError):
@@ -252,31 +590,47 @@ def validate_controller_code(code: Any) -> str:
         line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if alias.name not in ALLOWED_IMPORTS and root not in ALLOWED_IMPORTS:
+                if str(alias.name) not in ALLOWED_IMPORTS:
                     raise ControllerValidationError(
                         f"line {line}: import {alias.name!r} is not allowed; only screen/input + math/imaging imports are available"
                     )
+                if alias.asname and str(alias.asname).startswith("_"):
+                    raise ControllerValidationError(f"line {line}: import alias {alias.asname!r} is not allowed")
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 raise ControllerValidationError(f"line {line}: relative imports are not allowed")
             mod = str(node.module or "")
-            root = mod.split(".", 1)[0]
-            if mod not in ALLOWED_IMPORTS and root not in ALLOWED_IMPORTS:
+            if mod not in ALLOWED_IMPORTS:
                 raise ControllerValidationError(
                     f"line {line}: import from {mod!r} is not allowed; only screen/input + math/imaging imports are available"
                 )
+            for alias in node.names:
+                name = str(alias.name)
+                if name == "*":
+                    raise ControllerValidationError(f"line {line}: star imports are not allowed")
+                if name.startswith("_") or name in BLOCKED_NAMES or name in BLOCKED_ATTRS:
+                    raise ControllerValidationError(f"line {line}: import name {name!r} is not allowed")
+                if alias.asname and str(alias.asname).startswith("_"):
+                    raise ControllerValidationError(f"line {line}: import alias {alias.asname!r} is not allowed")
+                if mod == "numpy" and name not in SAFE_NUMPY_ATTRS:
+                    raise ControllerValidationError(
+                        f"line {line}: numpy attribute {name!r} is not allowed in controllers"
+                    )
         elif isinstance(node, ast.AsyncFunctionDef):
             raise ControllerValidationError(
                 f"line {line}: async functions are not supported; define a synchronous def run(api):"
             )
         elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            if str(node.name).startswith("__"):
-                raise ControllerValidationError(f"line {line}: dunder name {node.name!r} is not allowed")
+            if str(node.name).startswith("_"):
+                raise ControllerValidationError(f"line {line}: private/dunder name {node.name!r} is not allowed")
         elif isinstance(node, ast.Attribute):
             attr = str(node.attr)
-            if attr.startswith("__") or attr in BLOCKED_ATTRS:
+            if attr.startswith("_") or attr in BLOCKED_ATTRS or attr in BLOCKED_NAMES:
                 raise ControllerValidationError(f"line {line}: attribute {attr!r} is not allowed")
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                raise ControllerValidationError(
+                    f"line {line}: attribute assignment/deletion is not allowed in controllers"
+                )
         elif isinstance(node, ast.Name):
             name = str(node.id)
             if name.startswith("__") or name in BLOCKED_NAMES:
@@ -303,11 +657,191 @@ def validate_controller_code(code: Any) -> str:
     return code
 
 
+class _ModuleFacade:
+    """Read-only facade over an allowed module; hides modules/OS/file APIs."""
+
+    __slots__ = ("_module", "_label", "_allow", "_nested")
+
+    def __init__(self, module, label: str, allow=None, nested=None) -> None:
+        object.__setattr__(self, "_module", module)
+        object.__setattr__(self, "_label", str(label))
+        object.__setattr__(self, "_allow", allow)
+        object.__setattr__(self, "_nested", nested or {})
+
+    def __getattr__(self, attr: str):
+        if (
+            not isinstance(attr, str)
+            or attr.startswith("_")
+            or attr in BLOCKED_ATTRS
+            or attr in BLOCKED_NAMES
+        ):
+            raise AttributeError(f"{self._label}.{attr} is not available")
+        nested = object.__getattribute__(self, "_nested")
+        if attr in nested:
+            return nested[attr]
+        allow = object.__getattribute__(self, "_allow")
+        if allow is not None and attr not in allow:
+            raise AttributeError(f"{self._label}.{attr} is not available")
+        val = getattr(self._module, attr)
+        if isinstance(val, types.ModuleType):
+            raise AttributeError(f"{self._label}.{attr} (module) is not available")
+        return val
+
+    def __setattr__(self, name, value) -> None:
+        raise AttributeError("module facades are read-only")
+
+    def __dir__(self):
+        allow = object.__getattribute__(self, "_allow")
+        if allow is None:
+            return []
+        nested = object.__getattribute__(self, "_nested")
+        return sorted(set(allow) | set(nested))
+
+
+_PUBLIC_API_ATTRS = frozenset(
+    {
+        "bfs",
+        "cell_fractions",
+        "click",
+        "color_mask",
+        "components",
+        "detect_grid",
+        "diff",
+        "drag",
+        "elapsed_s",
+        "find_color",
+        "finish",
+        "frame_height",
+        "frame_width",
+        "grab",
+        "grab_roi",
+        "log",
+        "match_template",
+        "move",
+        "press",
+        "press_edge",
+        "progress",
+        "range_mask",
+        "read_screen",
+        "sample_grid",
+        "scroll",
+        "sleep",
+        "state",
+        "stats",
+        "stop_requested",
+        "top_colors",
+        "type_text",
+    }
+)
+
+
+class _ControllerFacade:
+    """Read-only public API object handed to controller code."""
+
+    __slots__ = ("_api",)
+
+    def __init__(self, api) -> None:
+        object.__setattr__(self, "_api", api)
+
+    def __getattr__(self, name: str):
+        if not isinstance(name, str) or name.startswith("_") or name not in _PUBLIC_API_ATTRS:
+            raise AttributeError(name)
+        return getattr(self._api, name)
+
+    def __setattr__(self, name, value) -> None:
+        raise AttributeError("the controller api object is read-only")
+
+
+_FACADE_CACHE: dict[str, _ModuleFacade] = {}
+
+
+def _numpy_facade() -> _ModuleFacade:
+    key = "numpy"
+    cached = _FACADE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    import numpy as _np
+
+    random_facade = _ModuleFacade(
+        _np.random, "numpy.random", allow=SAFE_NUMPY_RANDOM_ATTRS
+    )
+    linalg_facade = _ModuleFacade(
+        _np.linalg, "numpy.linalg", allow=SAFE_NUMPY_LINALG_ATTRS
+    )
+    facade = _ModuleFacade(
+        _np,
+        "numpy",
+        allow=SAFE_NUMPY_ATTRS,
+        nested={"random": random_facade, "linalg": linalg_facade},
+    )
+    _FACADE_CACHE[key] = facade
+    return facade
+
+
+def _pil_root_facade() -> _ModuleFacade:
+    key = "PIL"
+    cached = _FACADE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    import PIL  # noqa: F401
+    import PIL.Image  # noqa: F401
+    import PIL.ImageChops  # noqa: F401
+    import PIL.ImageDraw  # noqa: F401
+    import PIL.ImageFilter  # noqa: F401
+    import PIL.ImageOps  # noqa: F401
+    import PIL.ImageStat  # noqa: F401
+
+    nested: dict[str, _ModuleFacade] = {}
+    for sub in _PIL_SUBMODULES:
+        module = getattr(PIL, sub)
+        nested[sub] = _ModuleFacade(module, f"PIL.{sub}", allow=None)
+    facade = _ModuleFacade(
+        PIL,
+        "PIL",
+        allow=_PIL_SUBMODULES_STR,
+        nested=nested,
+    )
+    _FACADE_CACHE[key] = facade
+    return facade
+
+
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
-    root = str(name or "").split(".", 1)[0]
-    if level != 0 or (name not in ALLOWED_IMPORTS and root not in ALLOWED_IMPORTS):
-        raise ImportError(f"import {name!r} is not allowed in an AirDrive controller")
-    return builtins.__import__(name, globals, locals, fromlist, level)
+    if level != 0:
+        raise ImportError("relative imports are not allowed in an AirDrive controller")
+    mod_name = str(name or "")
+    # NumPy/Pillow C helpers occasionally perform lazy internal imports using
+    # the caller frame's builtins (e.g. numpy._core._methods while converting
+    # a scalar). Allow those internal implementation modules through but never
+    # expose them to controller bytecode: validation rejects importing them,
+    # and module facades hide all submodule attributes.
+    if mod_name.startswith("numpy._") or mod_name.startswith("PIL._"):
+        return builtins.__import__(mod_name, globals, locals, fromlist or (), level)
+    if mod_name not in ALLOWED_IMPORTS:
+        raise ImportError(f"import {mod_name!r} is not allowed in an AirDrive controller")
+    fl = tuple(str(x) for x in (fromlist or ()))
+    if "*" in fl:
+        raise ImportError("star imports are not allowed in an AirDrive controller")
+    if mod_name == "__future__":
+        return builtins.__import__("__future__", globals, locals, fromlist or (), level)
+    if mod_name == "numpy":
+        return _numpy_facade()
+    if mod_name == "PIL" or mod_name.startswith("PIL."):
+        root = _pil_root_facade()
+        if mod_name == "PIL":
+            return root
+        sub = mod_name[len("PIL."):]
+        if fl:
+            return getattr(root, sub)
+        # ``import PIL.Image`` binds through the top-level package; Python
+        # then resolves the submodule attribute on the returned root.
+        return root
+    cached = _FACADE_CACHE.get(mod_name)
+    if cached is not None:
+        return cached
+    real = builtins.__import__(mod_name, globals, locals, fromlist or (), level)
+    facade = _ModuleFacade(real, mod_name, allow=None)
+    _FACADE_CACHE[mod_name] = facade
+    return facade
 
 
 def _safe_builtins(print_fn) -> dict[str, Any]:
@@ -336,7 +870,6 @@ def _safe_builtins(print_fn) -> dict[str, Any]:
         "enumerate",
         "filter",
         "float",
-        "format",
         "frozenset",
         "hash",
         "hex",
@@ -440,6 +973,8 @@ class ControllerAPI:
         backend: Any = None,
         capture: Any = None,
         clock=time.monotonic,
+        state: dict[str, Any] | None = None,
+        event_cb=None,
     ) -> None:
         self.frame_width = int(config.get("frame_width", 1280) or 1280)
         self.frame_height = int(config.get("frame_height", 720) or 720)
@@ -456,11 +991,37 @@ class ControllerAPI:
         self._backend = backend
         self._capture = capture
         self._capture_created_here = False
+        self._safety_gate = None
+        self._stop_flag = False
+        self._stop_reason = "stopped by user"
+        self._event_cb = event_cb
+        # Persistent plain-data workspace shared by controller runs in the
+        # same AirDrive task (e.g. learned board geometry/thresholds).
+        self.state: dict[str, Any] = state if isinstance(state, dict) else {}
+        self._shared_name = str(config.get("shared_frame_name") or "")
+        self._shared_reader = None
+        self._shared_failed = not bool(self._shared_name)
+        self._shared_last_seq: int | None = None
+        self._last_seq_seen: int | None = None
+        try:
+            self._frame_wait_s = max(0.0, min(0.25, float(config.get("frame_wait_s", 0.04) or 0.04)))
+        except (TypeError, ValueError):
+            self._frame_wait_s = 0.04
         self.logs: list[str] = []
         self.result: str = ""
         self.finished_message: str = ""
         self._inputs_sent = 0
         self._last_input_at = self._start
+        self._last_frame_at = self._start
+        self._first_frame_at: float | None = None
+        self._frame_times: list[float] = []
+        self._grab_ms: deque[float] = deque(maxlen=240)
+        self._input_events: deque[dict[str, Any]] = deque(maxlen=200)
+        self._last_frame_sig: bytes | None = None
+        self._last_change_at = self._start
+        self._screen_changes = 0
+        self._capture_backend = "shared" if self._shared_name else "unknown"
+        self._last_press_edge: str | None = None
         self.counts: dict[str, int] = {
             "frames": 0,
             "keys": 0,
@@ -470,11 +1031,25 @@ class ControllerAPI:
         }
 
     # -------------------------------------------------------------- lifecycle
-    def _mark_input(self) -> None:
+    def request_stop(self, reason: str = "stopped by user") -> None:
+        self._stop_flag = True
+        if reason:
+            self._stop_reason = str(reason)
+
+    def _mark_input(self, kind: str = "input", detail: str = "") -> None:
         self._inputs_sent += 1
-        self._last_input_at = float(self._clock())
+        now = float(self._clock())
+        self._last_input_at = now
+        try:
+            self._input_events.append(
+                {"t": round(now - self._start, 2), "kind": kind, "detail": str(detail)[:80]}
+            )
+        except Exception:
+            pass
 
     def check_stop(self) -> None:
+        if self._stop_flag:
+            raise ControllerStopped(self._stop_reason or "stopped by user")
         if self._stop_file is not None:
             try:
                 if self._stop_file.exists():
@@ -498,9 +1073,30 @@ class ControllerAPI:
                 "(start/menu/game-over prompt?) or the controller got stuck on an unchanged "
                 "screen. Handle that state or exit early with api.finish(...) instead of looping."
             )
+        # Short but dead runs: at least two frames seen, the controller has
+        # already sent input, and since then neither the screen changed nor has
+        # any new input been sent. Catches a missed start/game-over menu in
+        # ~6s instead of burning a 20s pilot.
+        if (
+            self._inputs_sent > 0
+            and self._last_frame_sig is not None
+            and self.counts["frames"] >= 2
+            and elapsed >= STATIC_STALL_SECONDS
+        ):
+            static_idle = now - max(self._last_change_at, self._last_input_at)
+            if static_idle >= STATIC_STALL_SECONDS:
+                raise ControllerStopped(
+                    f"controller stalled: screen unchanged and no input for {static_idle:.1f}s "
+                    f"after {self._inputs_sent} input action(s) ({self.counts['frames']} frames). "
+                    "The app/game is probably showing a start/menu/game-over prompt or the "
+                    "controller is looking at the wrong area. Inspect the final screenshot, "
+                    "handle that state, and exit early with api.finish(...) if needed."
+                )
 
     @property
     def stop_requested(self) -> bool:
+        if self._stop_flag:
+            return True
         if self._stop_file is not None:
             try:
                 if self._stop_file.exists():
@@ -519,6 +1115,41 @@ class ControllerAPI:
                 "AirDrive's own window has keyboard focus; skipped controller keyboard input "
                 "so it does not type into itself. Focus the target app and retry."
             )
+
+    def _check_controller_safety(self, cmd) -> None:
+        """Apply AirDrive's rules-only safety policy to controller input.
+
+        Hard-deny rules (dangerous shell text, typed-line rules, close/system
+        combos) still apply in YOLO/full-Drive mode. Controllers get no
+        confirmation UI, so any rule that would need confirmation is refused.
+        """
+        try:
+            if self._safety_gate is None:
+                from .core.safety.gate import SafetyGate
+
+                self._safety_gate = SafetyGate(confirmations=False, live=False)
+            from .core.safety.gate import Verdict
+
+            gate = self._safety_gate
+            verdict = gate.ordered_verdict(
+                cmd, Verdict("allow", "", None, 0.0, "controller")
+            )
+            if verdict.action == "deny":
+                raise RuntimeError(
+                    f"Blocked by safety: {verdict.reason or 'not allowed'}"
+                )
+            if verdict.action == "confirm":
+                raise RuntimeError(
+                    "Confirmation required but not granted: "
+                    f"{verdict.reason or 'confirmation declined'}"
+                )
+            gate.track_line(cmd)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                f"Safety check failed: {type(exc).__name__}: {exc}"
+            ) from None
 
     def _check_not_own_window(self, gx: float, gy: float, action: str = "input") -> None:
         if self._owner_pid and point_is_own_window(gx, gy, self._owner_pid):
@@ -544,6 +1175,15 @@ class ControllerAPI:
         return self._capture
 
     def close(self) -> None:
+        reader = self._shared_reader
+        self._shared_reader = None
+        if reader is not None:
+            try:
+                close_reader = getattr(reader, "close", None)
+                if callable(close_reader):
+                    close_reader()
+            except Exception:
+                pass
         cap = self._capture
         if cap is not None and self._capture_created_here:
             try:
@@ -599,8 +1239,10 @@ class ControllerAPI:
         if not math.isfinite(hold) or hold < 0 or hold > MAX_HOLD_MS:
             raise ValueError(f"hold_ms must be between 0 and {MAX_HOLD_MS}")
         self._check_keyboard_focus()
+        cmd = Command("press", {"keys": combo.split("+")}, f"press {combo}")
+        self._check_controller_safety(cmd)
         held = HeldState()
-        events = plan_events(Command("press", {"keys": combo.split("+")}, f"press {combo}"), None, held)
+        events = plan_events(cmd, None, held)
         downs = [ev for ev in events if ev.kind == "key_down"]
         ups = [ev for ev in events if ev.kind == "key_up"]
         backend = self._get_backend()
@@ -619,7 +1261,22 @@ class ControllerAPI:
                     except Exception:
                         pass
         self.counts["keys"] += 1
-        self._mark_input()
+        self._mark_input("key", combo)
+
+    def press_edge(self, key: str, hold_ms: float = DEFAULT_HOLD_MS) -> bool:
+        """Press ``key`` only when it differs from the last edge-pressed key.
+
+        Avoids flip-flopping a held direction on every frame; returns True when
+        a key was actually sent and False when it was coalesced. Coalesced calls
+        still honor stop/time limits and a failed press does not poison state.
+        """
+        self.check_stop()
+        combo = self._keys_for_press(key)
+        if combo == self._last_press_edge:
+            return False
+        self.press(combo, hold_ms=hold_ms)
+        self._last_press_edge = combo
+        return True
 
     def sleep(self, ms: float) -> None:
         """Sleep up to 5000 ms while remaining responsive to stop requests."""
@@ -645,7 +1302,7 @@ class ControllerAPI:
         self._check_not_own_window(gx, gy, "mouse move")
         self._get_backend().post(OSEvent("mouse_move", x=gx, y=gy))
         self.counts["mouse"] += 1
-        self._mark_input()
+        self._mark_input("move", f"{float(x):.0f},{float(y):.0f}")
 
     def click(
         self,
@@ -674,7 +1331,7 @@ class ControllerAPI:
             backend.post(OSEvent("mouse_down", x=gx, y=gy, button=btn))
             backend.post(OSEvent("mouse_up", x=gx, y=gy, button=btn))
             self.counts["mouse"] += 1
-            self._mark_input()
+            self._mark_input("click", f"{float(x):.0f},{float(y):.0f} {btn}")
             if k + 1 < n:
                 self.sleep(40)
 
@@ -728,7 +1385,7 @@ class ControllerAPI:
             except Exception:
                 pass
         self.counts["mouse"] += 1
-        self._mark_input()
+        self._mark_input("drag", f"{float(x1):.0f},{float(y1):.0f}->{float(x2):.0f},{float(y2):.0f}")
 
     def scroll(
         self,
@@ -762,7 +1419,7 @@ class ControllerAPI:
             )
         )
         self.counts["scrolls"] += 1
-        self._mark_input()
+        self._mark_input("scroll", f"{float(x):.0f},{float(y):.0f} dy={dy:g} dx={dx:g}")
 
     def type_text(self, text: str) -> None:
         """Type literal text via Unicode keyboard input."""
@@ -775,31 +1432,255 @@ class ControllerAPI:
         if len(value) > MAX_TYPED_CHARS:
             raise ValueError(f"text is too long ({len(value)} characters; max {MAX_TYPED_CHARS} per call)")
         self._check_keyboard_focus()
+        from .core.commands import Command
+
+        self._check_controller_safety(Command("type", {"text": value}, "type"))
         backend = self._get_backend()
         for i in range(0, len(value), 20):
             self.check_stop()
             backend.post(OSEvent("unicode", text=value[i : i + 20]))
         self.counts["typed_chars"] += len(value)
         if value:
-            self._mark_input()
+            self._mark_input("type", f"{len(value)} chars")
 
     # ------------------------------------------------------------- perception
-    def grab(self):
-        """Return the current screen as an RGB numpy array (frame_height, frame_width, 3)."""
+    def _get_shared_reader(self):
+        if self._shared_failed:
+            return None
+        if self._shared_reader is not None:
+            return self._shared_reader
+        try:
+            from .core.capture.shared import SharedFrameReader
+
+            self._shared_reader = SharedFrameReader(self._shared_name)
+        except Exception:
+            self._shared_failed = True
+            self._shared_reader = None
+        return self._shared_reader
+
+    def _record_frame(self, frame, *, grab_ms: float, seq: int | None = None) -> None:
+        import numpy as np
+
+        if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] < 3:
+            raise RuntimeError("screen frame has an unexpected shape")
+        now = float(self._clock())
+        self.counts["frames"] += 1
+        self._last_frame_at = now
+        if self._first_frame_at is None:
+            self._first_frame_at = now
+        # Only count a new shared-memory sequence as a new frame; repeated
+        # waits on the same seq must not inflate the reported FPS.
+        if seq is None or self._last_seq_seen is None or int(seq) != self._last_seq_seen:
+            self._frame_times.append(now)
+            if len(self._frame_times) > 500:
+                del self._frame_times[:250]
+        if seq is not None:
+            self._last_seq_seen = int(seq)
+        self._grab_ms.append(float(grab_ms))
+        try:
+            step_y = max(1, frame.shape[0] // 72)
+            step_x = max(1, frame.shape[1] // 128)
+            sig = np.ascontiguousarray(frame[::step_y, ::step_x, :3]).tobytes()
+        except Exception:
+            sig = b""
+        if sig:
+            if self._last_frame_sig is None or sig != self._last_frame_sig:
+                self._last_frame_sig = sig
+                self._last_change_at = now
+                self._screen_changes += 1
+
+    def _capture_rgb(self):
+        """Return an RGB uint8 ndarray from shared capture or fallback backend."""
         self.check_stop()
+        import time as _time
         import numpy as np
         from PIL import Image
 
-        cap = self._get_capture()
-        img = cap.grab_fresh(self._display, max_edge=max(self.frame_width, self.frame_height))
-        if img is None:
-            raise RuntimeError("screen capture returned no frame")
-        if getattr(img, "mode", "") != "RGB":
-            img = img.convert("RGB")
-        if img.size != (self.frame_width, self.frame_height):
-            img = img.resize((self.frame_width, self.frame_height), Image.Resampling.BILINEAR)
-        self.counts["frames"] += 1
-        return np.array(img, dtype=np.uint8, copy=True)
+        t0 = _time.perf_counter()
+        frame = None
+        seq = None
+        reader = self._get_shared_reader()
+        if reader is not None:
+            try:
+                snap = reader.read_latest(
+                    wait_seq_after=self._shared_last_seq,
+                    timeout_s=self._frame_wait_s,
+                    copy=False,
+                )
+                if snap is None:
+                    snap = reader.read_latest(copy=False)
+                if snap is not None:
+                    ts = float(getattr(snap, "timestamp", 0.0) or 0.0)
+                    if ts > 1_000_000_000.0 and (time.time() - ts) > 3.0:
+                        raise RuntimeError(
+                            "shared screen frames are stale (capture loop stopped updating)"
+                        )
+                    frame = snap.array
+                    seq = int(snap.seq)
+                    self._shared_last_seq = seq
+                    self._capture_backend = "shared"
+            except Exception:
+                self._shared_failed = True
+                self._shared_reader = None
+        if frame is None:
+            cap = self._get_capture()
+            self._capture_backend = str(getattr(cap, "name", None) or "backend")
+            img = cap.grab_fresh(self._display, max_edge=max(self.frame_width, self.frame_height))
+            if img is None:
+                raise RuntimeError("screen capture returned no frame")
+            if getattr(img, "mode", "") != "RGB":
+                img = img.convert("RGB")
+            if img.size != (self.frame_width, self.frame_height):
+                img = img.resize((self.frame_width, self.frame_height), Image.Resampling.BILINEAR)
+            frame = np.asarray(img, dtype=np.uint8)
+        else:
+            if frame.ndim != 3 or frame.shape[2] < 3:
+                raise RuntimeError("shared frame has an unexpected shape")
+            if frame.shape[:2] != (self.frame_height, self.frame_width):
+                img = Image.fromarray(frame[:, :, :3], mode="RGB")
+                img = img.resize((self.frame_width, self.frame_height), Image.Resampling.BILINEAR)
+                frame = np.asarray(img, dtype=np.uint8)
+        grab_ms = (_time.perf_counter() - t0) * 1000.0
+        self._record_frame(frame, grab_ms=grab_ms, seq=seq)
+        return frame
+
+    def grab(self, copy: bool = True):
+        """Return the current screen as an RGB numpy array (frame_height, frame_width, 3)."""
+        frame = self._capture_rgb()
+        if copy:
+            import numpy as np
+
+            return np.array(frame, dtype=np.uint8, copy=True)
+        return frame
+
+    def grab_roi(self, x0: float, y0: float, x1: float, y1: float, copy: bool = True):
+        """Grab only a rectangular region (frame coordinates) for faster vision."""
+        frame = self._capture_rgb()
+        h, w = int(frame.shape[0]), int(frame.shape[1])
+        try:
+            ax = max(0, min(w, int(round(float(x0)))))
+            ay = max(0, min(h, int(round(float(y0)))))
+            bx = max(0, min(w, int(round(float(x1)))))
+            by = max(0, min(h, int(round(float(y1)))))
+        except (TypeError, ValueError):
+            raise ValueError("grab_roi coordinates must be numbers") from None
+        if bx <= ax or by <= ay:
+            raise ValueError("grab_roi rectangle is empty or outside the frame")
+        roi = frame[ay:by, ax:bx]
+        if copy:
+            import numpy as np
+
+            return np.array(roi, dtype=np.uint8, copy=True)
+        return roi
+
+    def stats(self) -> dict[str, Any]:
+        """Runtime telemetry for controller code (fps, grab latency, inputs)."""
+        grabs = sorted(self._grab_ms)
+        p50 = p95 = 0.0
+        if grabs:
+            p50 = grabs[int((len(grabs) - 1) * 0.50)]
+            p95 = grabs[int((len(grabs) - 1) * 0.95)]
+        times = self._frame_times
+        fps = 0.0
+        if len(times) >= 2 and times[-1] > times[0]:
+            fps = (len(times) - 1) / (times[-1] - times[0])
+        elif self.counts["frames"] > 0:
+            fps = self.counts["frames"] / max(self.elapsed_s, 1e-6)
+        return {
+            "frames": int(self.counts["frames"]),
+            "fps": round(float(fps), 1),
+            "grab_ms_p50": round(float(p50), 2),
+            "grab_ms_p95": round(float(p95), 2),
+            "inputs": int(self._inputs_sent),
+            "keys": int(self.counts["keys"]),
+            "mouse": int(self.counts["mouse"]),
+            "elapsed_s": round(float(self.elapsed_s), 2),
+            "backend": self._capture_backend,
+            "screen_changes": int(self._screen_changes),
+        }
+
+    # Generic, app-agnostic vision helpers (pure numpy; implemented in
+    # airdrive.vision_kit so controller code stays short and fast).
+    def color_mask(self, frame, rgb, tol: int = 40, region=None):
+        from . import vision_kit
+
+        return vision_kit.rgb_mask(frame, rgb, tol=tol, region=region)
+
+    def range_mask(self, frame, low, high, region=None):
+        from . import vision_kit
+
+        return vision_kit.range_mask(frame, low, high, region=region)
+
+    def components(self, mask, min_area: int = 4, max_components: int = 64):
+        from . import vision_kit
+
+        return vision_kit.connected_components(mask, min_area=min_area, max_components=max_components)
+
+    def find_color(self, frame, rgb, tol: int = 40, min_area: int = 6, region=None):
+        from . import vision_kit
+
+        return vision_kit.find_color(frame, rgb, tol=tol, min_area=min_area, region=region)
+
+    def top_colors(self, frame, count: int = 8, quantize: int = 16, region=None):
+        from . import vision_kit
+
+        return vision_kit.top_colors(frame, count=count, quantize=quantize, region=region)
+
+    def diff(self, prev, cur, threshold: int = 24, region=None):
+        from . import vision_kit
+
+        return vision_kit.frame_diff(prev, cur, threshold=threshold, region=region)
+
+    def sample_grid(self, frame, rect, cols: int, rows: int):
+        from . import vision_kit
+
+        return vision_kit.sample_grid(frame, rect, cols, rows)
+
+    def cell_fractions(self, frame, rect, cols: int, rows: int, rgb, tol: int = 40):
+        from . import vision_kit
+
+        return vision_kit.color_fraction_grid(frame, rect, cols, rows, rgb, tol=tol)
+
+    def detect_grid(self, frame, rect, min_cell: float = 8.0, max_cols: int = 64, max_rows: int = 64):
+        from . import vision_kit
+
+        return vision_kit.detect_grid(
+            frame, rect, min_cell=min_cell, max_cols=max_cols, max_rows=max_rows
+        )
+
+    def bfs(self, start, goal, blocked, width: int | None = None, height: int | None = None):
+        from . import vision_kit
+
+        if callable(blocked):
+            if width is None or height is None:
+                raise ValueError("pass width and height when blocked is callable")
+            w, h = int(width), int(height)
+            if w <= 0 or h <= 0 or w * h > vision_kit.MAX_BFS_CELLS:
+                raise ValueError(
+                    f"path grid is too large ({h}x{w}); max {vision_kit.MAX_BFS_CELLS} cells"
+                )
+            # Common controller idiom: blocked=lambda y, x: (y, x) in walls
+            import numpy as np
+
+            blocked = np.array(
+                [[bool(blocked(y, x)) for x in range(w)] for y in range(h)],
+                dtype=bool,
+            )
+        else:
+            if width is None or height is None:
+                import numpy as np
+
+                arr = np.asarray(blocked)
+                if arr.ndim != 2:
+                    raise ValueError("blocked must be a 2D [y][x] array")
+                height, width = int(arr.shape[0]), int(arr.shape[1])
+            w, h = int(width), int(height)
+        return vision_kit.bfs_path(start, goal, blocked, w, h)
+
+    def match_template(self, frame, template, threshold: float = 0.85, region=None):
+        from . import vision_kit
+
+        return vision_kit.match_template(frame, template, threshold=threshold, region=region)
 
     # --------------------------------------------------------------- reporting
     def log(self, *args: Any) -> None:
@@ -809,6 +1690,12 @@ class ControllerAPI:
         self.logs.append(text)
         if len(self.logs) > MAX_LOGS:
             del self.logs[: MAX_LOGS // 2]
+        if self._event_cb is not None:
+            try:
+                self._event_cb({"type": "log", "line": text, "elapsed_s": round(self.elapsed_s, 2)})
+            except Exception:
+                pass
+            return
         try:
             print(text, flush=True)
         except Exception:
@@ -821,6 +1708,10 @@ class ControllerAPI:
     def read_screen(self):
         """Alias for grab() for readability in controller code."""
         return self.grab()
+
+    def progress(self, note: Any = "") -> None:
+        """Emit a lightweight progress line (useful for long look/waits)."""
+        self.log(note if str(note).strip() else f"progress {self.elapsed_s:.1f}s")
 
 
 def _controller_env() -> dict[str, str]:
@@ -928,18 +1819,32 @@ async def run_controller_subprocess(
     script_path: Path | None = None,
     result_path: Path | None = None,
     stop_file: Path | None = None,
+    progress_cb=None,
+    cancel_event=None,
 ) -> dict[str, Any]:
     """Run validated controller source in an isolated subprocess.
 
-    Returns a result dict with ok/status/error/result/logs/counts/stdout/
-    stderr/exit_code/duration_ms/timed_out. On task cancellation the child is
-    asked to stop and then killed if it does not exit promptly.
+    When ``config["worker_key"]`` is present, a persistent warm controller
+    worker handles the call (and streams logs/progress via ``progress_cb``).
+    Without it, a one-shot hidden process is used for standalone callers/tests.
+
+    Returns a result dict with ok/status/error/result/logs/counts/stats/
+    stdout/stderr/exit_code/duration_ms/timed_out. On cancellation the child
+    is asked to stop and partial diagnostics are salvaged where possible.
     """
-    import asyncio
     import shutil
     import tempfile
 
     validate_controller_code(code)
+    worker_key = str(config.get("worker_key") or "")
+    if worker_key:
+        return await _session_for(worker_key).run(
+            code,
+            config,
+            timeout_s=timeout_s,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
     work = script_path.parent if script_path is not None else Path(tempfile.mkdtemp(prefix="airdrive-controller-"))
     owns_work = script_path is None
     work.mkdir(parents=True, exist_ok=True)
@@ -1064,12 +1969,567 @@ async def run_controller_subprocess(
         "error": str(data.get("error") or ""),
         "logs": list(data.get("logs") or []),
         "counts": dict(data.get("counts") or {}),
+        "stats": dict(data.get("stats") or {}),
+        "input_events": list(data.get("input_events") or []),
+        "state_keys": list(data.get("state_keys") or []),
         "stdout": (out or b"").decode("utf-8", "replace"),
         "stderr": (err or b"").decode("utf-8", "replace"),
         "exit_code": exit_code,
         "duration_ms": float(data.get("duration_ms") or duration_ms),
         "timed_out": timed_out,
     }
+
+
+class ControllerSession:
+    """Persistent, warm controller worker on the Python side.
+
+    Keeps one hidden ``airdrive.controller_worker`` process alive across
+    controller calls so numpy/PIL/input/capture setup is paid once. Each run
+    still executes in a fresh sandboxed namespace with the same AST/import
+    allowlist. Streams logs/progress while running and can stop/cancel with
+    salvage instead of losing all diagnostics.
+    """
+
+    IDLE_CLOSE_S = 90.0
+
+    def __init__(self, key: str = "default", *, ready_timeout_s: float = 20.0) -> None:
+        self.key = str(key or "default")
+        self.ready_timeout_s = float(ready_timeout_s)
+        self._last_used = time.monotonic()
+        self._idle_task: asyncio.Task | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._ready = asyncio.Event()
+        self._ready_info: dict[str, Any] = {}
+        self._read_task: asyncio.Task | None = None
+        self._err_task: asyncio.Task | None = None
+        self._send_lock = asyncio.Lock()
+        self._run_lock = asyncio.Lock()
+        self._pending: dict[str, asyncio.Queue] = {}
+        self._seq = 0
+        self._stderr_tail: deque[str] = deque(maxlen=30)
+        self.last_result: dict[str, Any] | None = None
+        self._start_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------ process
+    async def _start(self) -> None:
+        async with self._start_lock:
+            proc = self._proc
+            if proc is not None and proc.returncode is None and self._ready.is_set():
+                return
+            await self._kill()
+            self._ready = asyncio.Event()
+            self._ready_info = {}
+            self._stderr_tail.clear()
+            args = [_python_exe(), "-m", "airdrive.controller_worker"]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=str(Path(__file__).resolve().parent.parent),
+                    env=_controller_env(),
+                    limit=16 * 1024 * 1024,
+                    **_hidden_process_options(),
+                )
+            except Exception as exc:
+                raise RuntimeError(f"could not start controller worker: {type(exc).__name__}: {exc}") from None
+            self._proc = proc
+            self._read_task = asyncio.create_task(self._read_stdout(proc), name="controller-worker-stdout")
+            self._err_task = asyncio.create_task(self._read_stderr(proc), name="controller-worker-stderr")
+            try:
+                await asyncio.wait_for(self._ready.wait(), timeout=self.ready_timeout_s)
+            except asyncio.TimeoutError:
+                tail = " | ".join(list(self._stderr_tail)[-4:])
+                await self._kill()
+                raise RuntimeError(
+                    "controller worker startup timed out"
+                    + (f" ({tail})" if tail else "")
+                ) from None
+            except Exception:
+                await self._kill()
+                raise
+            if self._idle_task is None or self._idle_task.done():
+                try:
+                    self._idle_task = asyncio.create_task(
+                        self._idle_reap(), name="controller-worker-idle-reaper"
+                    )
+                except Exception:
+                    self._idle_task = None
+
+    async def _read_stderr(self, proc) -> None:
+        try:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    return
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    self._stderr_tail.append(line[:500])
+        except Exception:
+            return
+
+    async def _read_stdout(self, proc) -> None:
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    raise EOFError("controller worker closed stdout")
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                kind = str(msg.get("type") or "")
+                if kind == "ready":
+                    self._ready_info = msg
+                    self._ready.set()
+                    continue
+                rid = str(msg.get("id") or "")
+                q = self._pending.get(rid)
+                if q is not None:
+                    q.put_nowait(msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._ready.is_set():
+                self._ready.set()
+            for rid, q in list(self._pending.items()):
+                try:
+                    q.put_nowait(
+                        {
+                            "type": "result",
+                            "id": rid,
+                            "ok": False,
+                            "status": "error",
+                            "error": f"controller worker stopped: {type(exc).__name__}: {exc}",
+                        }
+                    )
+                except Exception:
+                    pass
+            if self._proc is proc:
+                self._proc = None
+            # Never leave a wedged worker blocked on stdout after a protocol
+            # parse/limit error: kill and reap it so its pipes close.
+            try:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+            except Exception:
+                pass
+            if proc is not None:
+                try:
+                    asyncio.create_task(self._reap_proc(proc))
+                except Exception:
+                    pass
+
+    @staticmethod
+    async def _reap_proc(proc) -> None:
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+
+    async def _send(self, record: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.returncode is not None:
+            raise RuntimeError("controller worker is not running")
+        data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        async with self._send_lock:
+            try:
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+            except Exception as exc:
+                raise RuntimeError(f"lost connection to controller worker: {type(exc).__name__}") from None
+
+    async def _kill(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
+        for task in (self._read_task, self._err_task):
+            if task is not None and not task.done():
+                task.cancel()
+        tasks = [t for t in (self._read_task, self._err_task) if t is not None]
+        if tasks:
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            except Exception:
+                pass
+        self._read_task = None
+        self._err_task = None
+        # Drain any waiters so cancelled callers do not hang.
+        for rid, q in list(self._pending.items()):
+            try:
+                q.put_nowait(
+                    {
+                        "type": "result",
+                        "id": rid,
+                        "ok": False,
+                        "status": "stopped",
+                        "error": "controller worker stopped",
+                    }
+                )
+            except Exception:
+                pass
+
+    async def _idle_reap(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                proc = self._proc
+                if (proc is None or proc.returncode is not None) and not self._pending:
+                    return
+                if self._pending:
+                    self._last_used = time.monotonic()
+                    continue
+                if time.monotonic() - self._last_used >= self.IDLE_CLOSE_S:
+                    _SESSIONS.pop(self.key, None)
+                    await self.close()
+                    return
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def close(self) -> None:
+        try:
+            idle = self._idle_task
+            self._idle_task = None
+            if idle is not None and idle is not asyncio.current_task() and not idle.done():
+                idle.cancel()
+        except Exception:
+            pass
+        proc = self._proc
+        if proc is not None and proc.stdin is not None and proc.returncode is None:
+            try:
+                await self._send({"op": "shutdown"})
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.2)
+            except Exception:
+                pass
+        await self._kill()
+
+    # ------------------------------------------------------------ running
+    async def _drain_result(self, q: asyncio.Queue, budget_s: float) -> dict[str, Any] | None:
+        """Collect the real worker result within an absolute deadline.
+
+        Streaming log/progress frames may arrive faster than a per-message
+        timeout, so each iteration must use the remaining overall budget.
+        """
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=min(remaining, 0.2))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+            if isinstance(msg, dict) and msg.get("type") == "result":
+                return msg
+
+    async def run(
+        self,
+        code: str,
+        config: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+        progress_cb=None,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        async with self._run_lock:
+            return await self._run_unlocked(
+                code,
+                config,
+                timeout_s=timeout_s,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+
+    async def _run_unlocked(
+        self,
+        code: str,
+        config: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+        progress_cb=None,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        validate_controller_code(code)
+        await self._start()
+        self._seq += 1
+        rid = f"{self.key}-{self._seq}"
+        self._last_used = time.monotonic()
+        q: asyncio.Queue = asyncio.Queue()
+        self._pending[rid] = q
+        started = time.monotonic()
+        limit = float(
+            timeout_s if timeout_s is not None else float(config.get("seconds", 20.0) or 20.0) + 10.0
+        )
+        partial: dict[str, Any] = {
+            "logs": [],
+            "counts": {},
+            "stats": {},
+            "input_events": [],
+        }
+        timed_out = False
+
+        def _notify(event: dict[str, Any]) -> None:
+            if progress_cb is None:
+                return
+            try:
+                progress_cb(event)
+            except Exception:
+                pass
+
+        try:
+            await self._send({"op": "run", "id": rid, "code": code, "config": config})
+        except Exception as exc:
+            self._pending.pop(rid, None)
+            return self._error_outcome(str(exc), partial, started)
+
+        result: dict[str, Any] | None = None
+        steered = False
+        try:
+            while True:
+                if cancel_event is not None:
+                    try:
+                        if cancel_event.is_set():
+                            steered = True
+                            break
+                    except Exception:
+                        pass
+                remaining = limit - (time.monotonic() - started)
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=min(remaining, 0.05))
+                except asyncio.TimeoutError:
+                    continue
+                kind = str(msg.get("type") or "")
+                if kind == "log":
+                    line = str(msg.get("line") or "")
+                    partial["logs"].append(line)
+                    if len(partial["logs"]) > MAX_LOGS:
+                        del partial["logs"][: MAX_LOGS // 2]
+                    _notify(msg)
+                    continue
+                if kind == "progress":
+                    partial["stats"] = {
+                        k: msg.get(k)
+                        for k in (
+                            "frames",
+                            "fps",
+                            "grab_ms_p50",
+                            "grab_ms_p95",
+                            "inputs",
+                            "keys",
+                            "mouse",
+                            "elapsed_s",
+                            "backend",
+                            "screen_changes",
+                        )
+                        if k in msg
+                    }
+                    partial["counts"].update(
+                        {
+                            "frames": msg.get("frames", partial["counts"].get("frames", 0)),
+                            "keys": msg.get("keys", partial["counts"].get("keys", 0)),
+                            "mouse": msg.get("mouse", partial["counts"].get("mouse", 0)),
+                        }
+                    )
+                    _notify(msg)
+                    continue
+                if kind == "result":
+                    result = msg
+                    break
+        except asyncio.CancelledError:
+            # Stop the child promptly and try to salvage its logs/diagnostics.
+            try:
+                await asyncio.wait_for(
+                    self._send({"op": "stop", "reason": "cancelled", "id": rid}), timeout=0.5
+                )
+            except Exception:
+                pass
+            try:
+                salvage = await self._drain_result(q, 0.8)
+            except asyncio.CancelledError:
+                self._pending.pop(rid, None)
+                await self._kill()
+                raise
+            if salvage is not None:
+                self.last_result = salvage
+                _notify({"type": "salvage", "result": salvage})
+            else:
+                _notify({"type": "salvage", "result": {"logs": partial["logs"], "counts": partial["counts"]}})
+            self._pending.pop(rid, None)
+            if salvage is None:
+                await self._kill()
+            raise
+
+        if steered:
+            # New user instruction arrived mid-controller: stop the local loop
+            # promptly so Pi's agent loop can consume the queued URGENT steer
+            # on the very next turn instead of waiting out a 20-90s run.
+            try:
+                await asyncio.wait_for(
+                    self._send({"op": "stop", "reason": "new user instruction", "id": rid}),
+                    timeout=0.5,
+                )
+            except Exception:
+                pass
+            try:
+                salvage = await self._drain_result(q, 1.2)
+            except asyncio.CancelledError:
+                self._pending.pop(rid, None)
+                raise
+            if salvage is not None:
+                result = salvage
+            else:
+                await self._kill()
+                result = {
+                    "type": "result",
+                    "id": rid,
+                    "ok": True,
+                    "status": "steered",
+                    "result": "",
+                    "error": "",
+                    "logs": list(partial["logs"]),
+                    "counts": dict(partial["counts"]),
+                    "stats": dict(partial["stats"]),
+                    "input_events": list(partial["input_events"]),
+                    "exit_code": 0,
+                    "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
+                    "timed_out": False,
+                }
+            result["status"] = "steered"
+            result["ok"] = True
+            result["error"] = ""
+            result["timed_out"] = False
+        elif timed_out or result is None:
+            try:
+                await asyncio.wait_for(
+                    self._send({"op": "stop", "reason": "timeout", "id": rid}), timeout=0.5
+                )
+            except Exception:
+                pass
+            try:
+                salvage = await self._drain_result(q, 1.0)
+            except asyncio.CancelledError:
+                self._pending.pop(rid, None)
+                raise
+            if salvage is not None:
+                result = salvage
+                result["status"] = "timeout"
+                result["ok"] = False
+                result["timed_out"] = True
+            else:
+                # Worker is wedged in pure computation; kill so the next call
+                # gets a fresh process instead of an unusable one.
+                await self._kill()
+                result = {
+                    "type": "result",
+                    "id": rid,
+                    "ok": False,
+                    "status": "timeout",
+                    "result": "",
+                    "error": f"Controller timed out after {limit:.1f}s",
+                    "logs": list(partial["logs"]),
+                    "counts": dict(partial["counts"]),
+                    "stats": dict(partial["stats"]),
+                    "input_events": list(partial["input_events"]),
+                    "exit_code": None,
+                    "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
+                    "timed_out": True,
+                }
+
+        duration_ms = float(result.get("duration_ms") or 0.0)
+        if duration_ms <= 0.0:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+        outcome = {
+            "ok": bool(result.get("ok")),
+            "status": str(result.get("status") or ("done" if result.get("ok") else "error")),
+            "result": str(result.get("result") or ""),
+            "error": str(result.get("error") or ""),
+            "logs": list(result.get("logs") or partial["logs"]),
+            "counts": dict(result.get("counts") or partial["counts"]),
+            "stats": dict(result.get("stats") or partial["stats"]),
+            "input_events": list(result.get("input_events") or []),
+            "state_keys": list(result.get("state_keys") or []),
+            "stdout": "",
+            "stderr": "",
+            "exit_code": result.get("exit_code"),
+            "duration_ms": duration_ms,
+            "timed_out": bool(result.get("timed_out") or timed_out),
+        }
+        self._pending.pop(rid, None)
+        self.last_result = outcome
+        self._last_used = time.monotonic()
+        _notify({"type": "done", "outcome": outcome})
+        return outcome
+
+    def _error_outcome(self, error: str, partial: dict[str, Any], started: float) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "error",
+            "result": "",
+            "error": error,
+            "logs": list(partial.get("logs") or []),
+            "counts": dict(partial.get("counts") or {}),
+            "stats": dict(partial.get("stats") or {}),
+            "input_events": [],
+            "state_keys": [],
+            "stdout": "",
+            "stderr": "",
+            "exit_code": None,
+            "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
+            "timed_out": False,
+        }
+
+
+_SESSIONS: dict[str, ControllerSession] = {}
+
+
+def _session_for(key: str) -> ControllerSession:
+    key = str(key or "default")
+    session = _SESSIONS.get(key)
+    if session is None:
+        session = ControllerSession(key)
+        _SESSIONS[key] = session
+    return session
+
+
+async def close_controller_sessions(key: str | None = None) -> None:
+    """Gracefully stop persistent controller workers (engine teardown)."""
+    keys = [key] if key is not None else list(_SESSIONS.keys())
+    for k in keys:
+        session = _SESSIONS.pop(str(k or "default"), None)
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
 
 
 def _run_script(
@@ -1109,7 +2569,7 @@ def _run_script(
         run = namespace.get("run")
         if not callable(run):
             raise ControllerValidationError("controller source must define def run(api):")
-        returned = run(api)
+        returned = run(_ControllerFacade(api))
         if returned is not None:
             result_text = str(returned)[:2_000]
         ok = True
@@ -1140,6 +2600,9 @@ def _run_script(
         "error": error_text[:4_000],
         "logs": list(api.logs[-80:]),
         "counts": dict(api.counts),
+        "stats": api.stats() if hasattr(api, "stats") else {},
+        "input_events": list(getattr(api, "_input_events", []) or [])[-40:],
+        "state_keys": sorted(str(k) for k in (getattr(api, "state", {}) or {}).keys()),
         "elapsed_ms": elapsed_ms,
     }
 

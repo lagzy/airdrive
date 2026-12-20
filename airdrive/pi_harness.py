@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -256,6 +257,10 @@ def models_config(base_url: str = PROXY_BASE_URL) -> dict[str, Any]:
         for effort in efforts:
             if effort in VALID_THINKING and effort != "off":
                 tmap[effort] = effort
+            elif effort in ("none", "off"):
+                # Pi's thinking level for this state is "off"; map it to the
+                # provider's explicit no-reasoning value (e.g. hy4-flash).
+                tmap["off"] = "none"
         models.append(
             {
                 "id": mid,
@@ -329,6 +334,12 @@ def _child_env(*, model: str, effort: str) -> dict[str, str]:
     session_dir = pi_session_dir()
     cwd.mkdir(parents=True, exist_ok=True)
     session_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        for private_dir in (cwd, session_dir, pi_state_dir()):
+            try:
+                os.chmod(private_dir, 0o700)
+            except OSError:
+                pass
     try:
         prune_pi_sessions(session_dir)
     except Exception:
@@ -473,6 +484,11 @@ class PiService:
         self.ready_info = ready
         self.session_id = ready.get("sessionId")
         self.session_file = ready.get("sessionFile")
+        if os.name != "nt" and self.session_file:
+            try:
+                os.chmod(str(self.session_file), 0o600)
+            except OSError:
+                pass
         try:
             prune_pi_sessions(keep_active=self.session_file)
         except Exception:
@@ -877,7 +893,12 @@ class PiHarness:
         self._last_steer: tuple[str, float] | None = None
         self._last_urgent_steer: tuple[str, float] | None = None
         self._urgent_inflight: set[str] = set()
+        self._steer_signal = threading.Event()
         if host is not None:
+            try:
+                setattr(host, "steer_signal", self._steer_signal)
+            except Exception:
+                pass
             binder = getattr(host, "set_limit_check", None)
             if callable(binder):
                 try:
@@ -937,10 +958,10 @@ class PiHarness:
             return
         urgent = self._last_urgent_steer
         if urgent is not None and urgent[0] == text and time.monotonic() - urgent[1] <= 6.0:
-            _debug(f"duplicate add_utterance after steer_urgent ignored: {text[:80]!r}")
+            _debug("duplicate add_utterance after steer_urgent ignored")
             return
         if text in self._urgent_inflight:
-            _debug(f"duplicate add_utterance during steer_urgent ignored: {text[:80]!r}")
+            _debug("duplicate add_utterance during steer_urgent ignored")
             return
         steered = _steering_text(text)
         try:
@@ -948,6 +969,12 @@ class PiHarness:
         except RuntimeError:
             self._queue_late(text)
             return
+        # Stop any long-running local controller promptly so Pi can consume
+        # this steer on the next turn instead of waiting for the controller.
+        try:
+            self._steer_signal.set()
+        except Exception:
+            pass
         record = {"raw": text, "resolved": False, "ok": None}
         task = loop.create_task(self._steer(steered, record))
         self._steer_records[task] = record
@@ -965,13 +992,13 @@ class PiHarness:
         try:
             ack = await self.service.steer(text=text)
             if ack.get("ok"):
-                _debug(f"steer accepted: {text[:80]!r}")
+                _debug("steer accepted")
                 record["resolved"] = True
                 record["ok"] = True
                 self._last_steer = (str(record.get("raw") or ""), time.monotonic())
                 return
             if ack.get("idle"):
-                _debug(f"steer idle; queued as follow-up: {record.get('raw', '')[:80]!r}")
+                _debug("steer idle; queued as follow-up")
             else:
                 _debug(f"steer failed: {ack.get('error')}")
             record["resolved"] = True
@@ -1028,6 +1055,10 @@ class PiHarness:
             now = time.monotonic()
             self._last_steer = (raw, now)
             self._last_urgent_steer = (raw, now)
+            try:
+                self._steer_signal.set()
+            except Exception:
+                pass
             return True
         return False
 
@@ -1091,7 +1122,7 @@ class PiHarness:
     def draw_event(self, kind: str, ids: list[str], source: str = "user") -> None:
         return
 
-    def _compose_prompt(self, task_text: str, frame) -> str:
+    def _compose_prompt(self, task_text: str, frame, scene_lines: list[str] | None = None) -> str:
         mode = str(self.mode or "drive").strip().lower()
         mode_line = {
             "drive": "Drive — live actions are allowed on the user's real screen.",
@@ -1115,6 +1146,13 @@ class PiHarness:
             lines.append(
                 f"Foreground: {win.get('app') or 'unknown'} — {win.get('title') or 'no window title'}."
             )
+        if frame is not None and mode == "drive":
+            try:
+                if scene_lines is None:
+                    scene_lines = self._scene_summary(frame)
+                lines.extend(scene_lines or [])
+            except Exception:
+                pass
         if mode == "guide":
             lines.extend(
                 [
@@ -1141,15 +1179,34 @@ class PiHarness:
             if mode == "drive":
                 lines.append(
                     "- For fast games, drawing or repetitive real-time input, use desktop_controller instead of one model turn "
-                    "per action. Before a long run, handle any start/play/continue/game-over/menu/permission prompt visible in "
-                    "the current screenshot so the app is actually active; if the target app is visible but not focused, click "
-                    "inside it (even as the controller's first action) instead of spending a separate focus turn. Keep the "
-                    "controller compact (about 100 lines max), import everything you use (e.g. import numpy as np), estimate and "
-                    "verify regions/moving targets from live pixels each frame instead of brittle hardcoded guesses, log detected "
-                    "state, and avoid sleeps inside active loops (api.grab() already paces ~30fps). Exit early with api.finish(...) "
-                    "and a diagnostic if the expected state is missing, tracking is unstable, or no progress occurs - never spin "
-                    "until timeout. Validate new/unverified controller logic with a short 10-20s run and inspect its logs/final "
-                    "screenshot before a longer run (up to 90s). Never target AirDrive's own orb, menu or Stop button."
+                    "per action. It is a persistent warm headless worker with shared live frames (~20-30 fps) and fast vectorized "
+                    "vision helpers on api: grab/grab_roi, find_color, color_mask, components, top_colors, diff, sample_grid, "
+                    "cell_fractions, bfs, match_template; api.state persists across controller calls in this task. Handle any "
+                    "start/play/continue/game-over/menu prompt visible in the current screenshot first (click inside the target "
+                    "app to focus it if needed - keyboard is skipped while AirDrive has focus) and verify the game actually moves "
+                    "after your first action. Keep controllers compact (~60 lines), derive regions/colors from live pixels, log "
+                    "state, use grab_roi/vectorized helpers, no sleeps in active loops, and reuse the previous controller shape on "
+                    "retries. Exit early with api.finish(...) if expected state is missing, tracking is unstable, or no progress; "
+                    "a run that sent input and leaves the screen unchanged for ~6s is auto-stopped as stalled. Validate new logic "
+                    "with a 10-15s run and inspect Telemetry/Logs/Inputs/final screenshot before a longer run (up to 90s). Never "
+                    "target AirDrive's own orb, menu or Stop button."
+                )
+                lines.append(
+                    "- Grid/board games: call api.detect_grid(frame, rect) on the board rectangle to infer cols/rows "
+                    "instead of guessing; derive the board rectangle from the playfield color/scene blobs, pass it as "
+                    "region= to every find_color/components/cell_fractions call, and never scan window chrome or other "
+                    "windows for the player's color. Build occupancy with api.cell_fractions(frame, rect, cols, rows, rgb, "
+                    "tol=40) for each scene color, plan with api.bfs(start, goal, blocked) (blocked is [y][x], row-first), "
+                    "and use api.press_edge for direction changes. Track the moving head between frames; never greedy-steer "
+                    "blindly when a body or obstacles can block."
+                )
+                lines.append(
+                    "- Moving/real-time games: never calibrate one key per global desktop_keys turn while the game runs on "
+                    "its own. Inside a single desktop_controller call, grab a fresh frame, press a key, grab again to "
+                    "verify the motion, map each direction, then immediately loop decision -> press -> fresh grab (no "
+                    "sleeps in the active loop) steering toward targets and away from hazards. Controller frames are "
+                    "fresh shared frames (~15-30 fps): if state jumps, that is real game motion or a reset, not stale "
+                    "capture - confirm with api.diff or a second grab instead of leaving the controller for desktop_observe."
                 )
         lines.extend(
             [
@@ -1194,6 +1251,59 @@ class PiHarness:
             )
         lines.extend(["", "User request:", task_text])
         return "\n".join(lines)
+
+    def _scene_summary(self, frame) -> list[str]:
+        """Compact generic color/blob summary of the attached screenshot.
+
+        Gives the planner exact quantized RGB values and bounding boxes to use
+        with desktop_controller/desktop_find_control instead of eyeballing
+        colors from the image. Pure pixel statistics; no app/game knowledge.
+        """
+        try:
+            import io
+
+            import numpy as np
+            from PIL import Image
+
+            from . import vision_kit
+
+            img = Image.open(io.BytesIO(bytes(frame.jpeg))).convert("RGB")
+            arr = np.asarray(img)
+            rows = vision_kit.describe_scene(arr, max_colors=14, max_components=2)
+        except Exception:
+            return []
+        if not isinstance(rows, list) or not rows:
+            return []
+        out = [
+            "Scene colors (quantized RGB, coverage%, largest blobs: bbox=(x0,y0,x1,y1) center=(x,y) area) — "
+            "use these exact values with api.find_color/cell_fractions/bfs instead of guessing colors:"
+        ]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rgb = row.get("rgb")
+            if not isinstance(rgb, (list, tuple)) or len(rgb) != 3:
+                continue
+            try:
+                frac = float(row.get("fraction") or 0.0) * 100.0
+            except (TypeError, ValueError):
+                frac = 0.0
+            parts = []
+            for blob in (row.get("blobs") or [])[:2]:
+                if not isinstance(blob, dict):
+                    continue
+                bbox = blob.get("bbox") or (0, 0, 0, 0)
+                center = blob.get("center") or (0, 0)
+                try:
+                    x0, y0, x1, y1 = [int(v) for v in bbox]
+                    cx, cy = [float(v) for v in center]
+                    area = int(blob.get("area") or 0)
+                except (TypeError, ValueError):
+                    continue
+                parts.append(f"bbox=({x0},{y0},{x1},{y1}) c=({cx:.0f},{cy:.0f}) area={area}")
+            if parts:
+                out.append(f"  rgb=({int(rgb[0])},{int(rgb[1])},{int(rgb[2])}) {frac:.1f}% " + "; ".join(parts))
+        return out if len(out) > 1 else []
 
     async def _frame_image(self) -> tuple[Any, list[dict[str, str]]]:
         try:
@@ -1268,7 +1378,9 @@ class PiHarness:
         kind = ev.get("kind")
         if kind == "tool_start":
             self._turns += 1
-            _debug(f"tool_start {ev.get('tool')} {ev.get('args')}")
+            raw_args = ev.get("args")
+            arg_keys = sorted(str(k) for k in raw_args.keys()) if isinstance(raw_args, dict) else []
+            _debug(f"tool_start {ev.get('tool')} args={arg_keys}")
             if self._limit_reason is None:
                 sig = self._tool_signature(ev)
                 if sig == self._last_tool_sig:
@@ -1340,7 +1452,13 @@ class PiHarness:
         self._repeat_count = 0
         _debug(f"task start mode={self.mode} model={self.model} effort={self.effort}")
         frame, images = await self._frame_image()
-        prompt_text = self._compose_prompt(task_text, frame)
+        scene_lines: list[str] = []
+        if frame is not None and str(self.mode or "drive").strip().lower() == "drive":
+            try:
+                scene_lines = await asyncio.to_thread(self._scene_summary, frame)
+            except Exception:
+                scene_lines = []
+        prompt_text = self._compose_prompt(task_text, frame, scene_lines=scene_lines)
         self._watch_task = asyncio.create_task(self._watch_stop(), name="airdrive-pi-watch")
         try:
             if self._stopped or (self._stopped_event is not None and self._stopped_event.is_set()):

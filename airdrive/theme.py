@@ -107,8 +107,17 @@ WDA_NONE = 0x0
 
 
 def capture_visible() -> bool:
-    """Dev/test escape hatch: AIRDRIVE_CAPTURE_VISIBLE=1 shows UI in captures."""
-    return bool(os.environ.get("AIRDRIVE_CAPTURE_VISIBLE"))
+    """Whether AirDrive's UI is allowed in screen captures.
+
+    Windows' WDA_EXCLUDEFROMCAPTURE hides a window from *every* capture client,
+    including remote desktop / RustDesk viewers, so the default is visible.
+    Set AIRDRIVE_CAPTURE_VISIBLE=0 (or pass --hide-from-capture) to opt into
+    hiding AirDrive's own UI from AirDrive's planner screenshots and sharing.
+    """
+    raw = os.environ.get("AIRDRIVE_CAPTURE_VISIBLE")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
 def exclude_from_capture(hwnd: int) -> bool:

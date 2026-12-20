@@ -1,0 +1,1143 @@
+"""Generic, app-agnostic vision helpers for controller scripts.
+
+Pure numpy (no filesystem, OS, network, cv2 or scipy access). Frames are
+expected to be RGB arrays shaped ``(height, width, 3)``, normally uint8.
+
+Coordinate conventions
+----------------------
+* Regions and bounding boxes use half-open coordinates ``(x0, y0, x1, y1)``:
+  pixel ``(x, y)`` is inside when ``x0 <= x < x1`` and ``y0 <= y < y1``.
+  ``width = x1 - x0`` and ``height = y1 - y0``.
+* A region passed to a mask helper crops the returned mask to the region.
+  ``find_color`` and ``match_template`` always report full-frame coordinates,
+  even when ``region`` is set.
+* A blob/template ``center`` is the pixel-centroid (x, y).  For a solid
+  rectangle spanning ``[x0, x1)`` that is ``((x0 + x1 - 1) / 2, ...)``.
+"""
+from __future__ import annotations
+
+from collections import deque
+import math
+
+import numpy as np
+
+__all__ = [
+    "rgb_mask",
+    "range_mask",
+    "connected_components",
+    "find_color",
+    "top_colors",
+    "describe_scene",
+    "frame_diff",
+    "sample_grid",
+    "color_fraction_grid",
+    "mask_fraction_grid",
+    "detect_grid",
+    "bfs_path",
+    "match_template",
+]
+
+
+# ---------------------------------------------------------------------------
+# Internal geometry helpers
+# ---------------------------------------------------------------------------
+def _clip_region(shape, region):
+    """Clip ``(x0, y0, x1, y1)`` to an image shape; returns ints, may be empty."""
+    height = int(shape[0]) if len(shape) >= 1 else 0
+    width = int(shape[1]) if len(shape) >= 2 else 0
+    if region is None:
+        return 0, 0, width, height
+    x0, y0, x1, y1 = (int(v) for v in region)
+    x0 = max(0, min(width, x0))
+    x1 = max(0, min(width, x1))
+    y0 = max(0, min(height, y0))
+    y1 = max(0, min(height, y1))
+    if x1 < x0:
+        x1 = x0
+    if y1 < y0:
+        y1 = y0
+    return x0, y0, x1, y1
+
+
+def _cell_edges(length, cells):
+    """Split ``[0, length]`` into ``cells`` contiguous integer spans."""
+    cells = int(cells)
+    if cells <= 0:
+        raise ValueError("grid rows/cols must be positive")
+    return (np.arange(cells + 1, dtype=np.int64) * int(length)) // cells
+
+
+MAX_GRID_CELLS = 512
+MAX_GRID_TOTAL = 262_144
+MAX_BFS_CELLS = 1_000_000
+
+
+def _validate_grid(cols, rows):
+    cols = int(cols)
+    rows = int(rows)
+    if cols <= 0 or rows <= 0:
+        raise ValueError("grid rows/cols must be positive")
+    if cols > MAX_GRID_CELLS or rows > MAX_GRID_CELLS or cols * rows > MAX_GRID_TOTAL:
+        raise ValueError(
+            f"grid is too large ({rows}x{cols}); max {MAX_GRID_CELLS} per axis and {MAX_GRID_TOTAL} cells"
+        )
+    return cols, rows
+
+
+def _rgb_mask_roi(roi, rgb, tol):
+    """Color tolerance mask on an already-cropped RGB array."""
+    if roi.ndim != 3 or roi.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    tol = max(0, int(tol))
+    r, g, b = (int(v) for v in rgb)
+    channels = (roi[..., 0], roi[..., 1], roi[..., 2])
+    values = (r, g, b)
+    mask = None
+    for channel, value in zip(channels, values):
+        if roi.dtype == np.uint8:
+            lo = max(0, value - tol)
+            hi = min(255, value + tol)
+        else:
+            lo = value - tol
+            hi = value + tol
+        cond = (channel >= lo) & (channel <= hi)
+        if mask is None:
+            mask = cond
+        else:
+            mask &= cond
+    return mask
+
+
+def _integral_bool(mask):
+    """Integral image of a 2-D boolean mask (int32, one extra row/column)."""
+    height, width = mask.shape
+    out = np.zeros((height + 1, width + 1), dtype=np.int32)
+    if height == 0 or width == 0:
+        return out
+    cs = np.cumsum(mask, axis=0, dtype=np.int32)
+    cs = np.cumsum(cs, axis=1, dtype=np.int32)
+    out[1:, 1:] = cs
+    return out
+
+
+def _mask_fraction_grid_roi(mask, cols, rows):
+    """Fraction of True pixels per cell for an already-cropped boolean ROI."""
+    cols, rows = _validate_grid(cols, rows)
+    height, width = mask.shape
+    xs = _cell_edges(width, cols)
+    ys = _cell_edges(height, rows)
+    out = np.zeros((rows, cols), dtype=np.float32)
+    if height == 0 or width == 0:
+        return out
+    ii = _integral_bool(mask)
+    corner = ii[np.ix_(ys, xs)]
+    sums = (
+        corner[1:, 1:]
+        - corner[:-1, 1:]
+        - corner[1:, :-1]
+        + corner[:-1, :-1]
+    )
+    areas = np.diff(ys)[:, None] * np.diff(xs)[None, :]
+    np.divide(sums, areas, out=out, where=areas > 0, casting="unsafe")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Color masks
+# ---------------------------------------------------------------------------
+def rgb_mask(frame, rgb, tol=40, region=None):
+    """Boolean mask of pixels within inclusive per-channel ``tol`` of ``rgb``.
+
+    When ``region=(x0, y0, x1, y1)`` is given the mask is cropped to the
+    clipped region; use the region origin to map coordinates back to the frame.
+    """
+    frame = np.asarray(frame)
+    if frame.ndim < 2:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    x0, y0, x1, y1 = _clip_region(frame.shape, region)
+    roi = frame[y0:y1, x0:x1]
+    if roi.size == 0:
+        return np.zeros((y1 - y0, x1 - x0), dtype=bool)
+    return _rgb_mask_roi(roi, rgb, tol)
+
+
+def range_mask(frame, low, high, region=None):
+    """Boolean mask of pixels with ``low <= pixel <= high`` per channel."""
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    x0, y0, x1, y1 = _clip_region(frame.shape, region)
+    roi = frame[y0:y1, x0:x1]
+    if roi.size == 0:
+        return np.zeros((y1 - y0, x1 - x0), dtype=bool)
+    if roi.dtype == np.uint8:
+        lows = [max(0, min(255, int(v))) for v in low]
+        highs = [max(0, min(255, int(v))) for v in high]
+    else:
+        lows = [int(v) for v in low]
+        highs = [int(v) for v in high]
+    mask = None
+    for index in range(3):
+        channel = roi[..., index]
+        cond = (channel >= lows[index]) & (channel <= highs[index])
+        if mask is None:
+            mask = cond
+        else:
+            mask &= cond
+    return mask
+
+
+# ---------------------------------------------------------------------------
+# Connected components / blobs
+# ---------------------------------------------------------------------------
+def connected_components(mask, min_area=4, max_components=64):
+    """Find 4-connected components using vectorized run-length union-find.
+
+    Supports bool or 0/1 (any nonzero) 2-D arrays.  Returned dicts have keys
+    ``area``, ``center``, ``bbox``, ``width`` and ``height``, sorted by area
+    descending.  ``bbox`` is half-open ``(x0, y0, x1, y1)``.
+    """
+    m = np.asarray(mask)
+    if m.ndim != 2:
+        raise ValueError("mask must be a 2-D array")
+    if max_components is not None and int(max_components) <= 0:
+        return []
+    if m.dtype != np.bool_:
+        m = m != 0
+    height, width = m.shape
+    if height == 0 or width == 0:
+        return []
+
+    # Extract horizontal runs for all rows in one vectorized pass.
+    padded = np.zeros((height, width + 2), dtype=np.int8)
+    padded[:, 1:-1] = m
+    diff = np.diff(padded, axis=1)
+    start_y, start_x = np.nonzero(diff == 1)
+    _, end_x = np.nonzero(diff == -1)
+    n_runs = start_x.size
+    if n_runs == 0:
+        return []
+
+    # Padded transition columns map directly to half-open x spans:
+    # the boundary between padded columns c-1/c is original column c.
+    sx = start_x.astype(np.int32, copy=False)
+    ex = end_x.astype(np.int32, copy=False)
+    sy = start_y.astype(np.int32, copy=False)
+
+    # Build the run-overlap graph between consecutive non-empty rows.
+    row_offsets = np.searchsorted(sy, np.arange(height + 1), side="left")
+    edge_u = []
+    edge_v = []
+    counts_per_row = np.diff(row_offsets)
+    max_runs_per_row = int(counts_per_row.max()) if counts_per_row.size else 0
+    if max_runs_per_row <= 64:
+        # Ragged rows are small enough to pad and compare all adjacent row
+        # pairs in one vectorized pass.
+        row_ids = np.repeat(
+            np.arange(height, dtype=np.int32), counts_per_row
+        )
+        pos_in_row = (
+            np.arange(n_runs, dtype=np.int32)
+            - row_offsets[row_ids].astype(np.int32)
+        )
+        p_sx = np.zeros((height, max_runs_per_row), dtype=np.int32)
+        p_ex = np.zeros((height, max_runs_per_row), dtype=np.int32)
+        p_sx[row_ids, pos_in_row] = sx
+        p_ex[row_ids, pos_in_row] = ex
+        if height > 1:
+            prev_sx = p_sx[:-1, None, :]
+            prev_ex = p_ex[:-1, None, :]
+            cur_sx = p_sx[1:, :, None]
+            cur_ex = p_ex[1:, :, None]
+            overlap = (prev_ex > cur_sx) & (cur_ex > prev_sx)
+            rows, cur_pos, prev_pos = np.nonzero(overlap)
+            if rows.size:
+                edge_u.append(row_offsets[rows + 1].astype(np.int32) + cur_pos)
+                edge_v.append(row_offsets[rows].astype(np.int32) + prev_pos)
+    else:
+        for y in range(1, height):
+            prev_start = int(row_offsets[y - 1])
+            prev_end = int(row_offsets[y])
+            cur_start = prev_end
+            cur_end = int(row_offsets[y + 1])
+            if prev_start == prev_end or cur_start == cur_end:
+                continue
+            p_sx = sx[prev_start:prev_end]
+            p_ex = ex[prev_start:prev_end]
+            c_sx = sx[cur_start:cur_end]
+            c_ex = ex[cur_start:cur_end]
+            # Overlapping previous runs for each current run form a contiguous
+            # index range [lo, hi), found with vectorized binary searches.
+            lo = np.searchsorted(p_ex, c_sx, side="right")
+            hi = np.searchsorted(p_sx, c_ex, side="left")
+            counts = hi - lo
+            nonempty = counts > 0
+            if not nonempty.any():
+                continue
+            cts = counts[nonempty]
+            starts = lo[nonempty]
+            current_ids = np.repeat(np.flatnonzero(nonempty), cts)
+            offsets = np.repeat(np.cumsum(cts) - cts, cts)
+            previous_ids = np.repeat(starts, cts) + np.arange(cts.sum()) - offsets
+            edge_u.append(cur_start + current_ids)
+            edge_v.append(prev_start + previous_ids)
+
+    # Connected components of the run graph via vectorized hooking plus
+    # pointer jumping.  parent[x] is always a root after each jump pass.
+    parent = np.arange(n_runs, dtype=np.int32)
+    if edge_u:
+        u = np.concatenate(edge_u)
+        v = np.concatenate(edge_v)
+        while True:
+            root_u = parent[u]
+            root_v = parent[v]
+            differs = root_u != root_v
+            if not differs.any():
+                break
+            lower = np.minimum(root_u, root_v)[differs]
+            higher = np.maximum(root_u, root_v)[differs]
+            np.minimum.at(parent, higher, lower)
+            while True:
+                jumped = parent[parent]
+                if np.array_equal(jumped, parent):
+                    break
+                parent = jumped
+
+    roots = parent.astype(np.int64, copy=False)
+    _, inverse = np.unique(roots, return_inverse=True)
+    n_comp = int(inverse.max()) + 1
+
+    lengths = (ex - sx).astype(np.int64)
+    areas = np.bincount(inverse, weights=lengths, minlength=n_comp).astype(np.int64)
+    sum_x = np.bincount(
+        inverse,
+        weights=(sx.astype(np.int64) + ex - 1) * lengths / 2.0,
+        minlength=n_comp,
+    )
+    sum_y = np.bincount(inverse, weights=sy.astype(np.int64) * lengths, minlength=n_comp)
+
+    order = np.argsort(inverse, kind="stable")
+    sorted_inv = inverse[order]
+    first = np.searchsorted(sorted_inv, np.arange(n_comp), side="left")
+    sx_sorted = sx[order]
+    ex_sorted = ex[order]
+    sy_sorted = sy[order]
+    min_x = np.minimum.reduceat(sx_sorted, first)
+    max_x = np.maximum.reduceat(ex_sorted, first)
+    min_y = np.minimum.reduceat(sy_sorted, first)
+    max_y = np.maximum.reduceat(sy_sorted, first) + 1
+
+    min_area = int(min_area)
+    if max_components is None:
+        limit = n_comp
+    else:
+        limit = min(n_comp, int(max_components))
+    keep = np.flatnonzero(areas >= min_area)
+    if keep.size == 0:
+        return []
+    keep = keep[np.argsort(-areas[keep], kind="stable")]
+    if keep.size > limit:
+        keep = keep[:limit]
+
+    out = []
+    for idx in keep:
+        idx = int(idx)
+        area = int(areas[idx])
+        bx0 = int(min_x[idx])
+        by0 = int(min_y[idx])
+        bx1 = int(max_x[idx])
+        by1 = int(max_y[idx])
+        cx = float(sum_x[idx] / area)
+        cy = float(sum_y[idx] / area)
+        out.append(
+            {
+                "area": area,
+                "center": (cx, cy),
+                "bbox": (bx0, by0, bx1, by1),
+                "width": bx1 - bx0,
+                "height": by1 - by0,
+            }
+        )
+    return out
+
+
+def find_color(frame, rgb, tol=40, min_area=6, region=None):
+    """Return the largest blob matching ``rgb`` (full-frame coordinates)."""
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    x0, y0, x1, y1 = _clip_region(frame.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    mask = _rgb_mask_roi(frame[y0:y1, x0:x1], rgb, tol)
+    comps = connected_components(mask, min_area=min_area, max_components=1)
+    if not comps:
+        return None
+    comp = comps[0]
+    cx, cy = comp["center"]
+    bx0, by0, bx1, by1 = comp["bbox"]
+    comp["center"] = (cx + x0, cy + y0)
+    comp["bbox"] = (bx0 + x0, by0 + y0, bx1 + x0, by1 + y0)
+    return comp
+
+
+# ---------------------------------------------------------------------------
+# Color statistics
+# ---------------------------------------------------------------------------
+def top_colors(frame, count=8, quantize=16, region=None):
+    """Dominant RGB colors and their pixel fractions.
+
+    Colors are grouped into ``quantize``-wide bins; the reported RGB for each
+    bin is the mean actual color of its pixels (rounded to ints).
+    """
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    count = int(count)
+    if count <= 0:
+        return []
+    x0, y0, x1, y1 = _clip_region(frame.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return []
+    pixels = frame[y0:y1, x0:x1, :3].reshape(-1, 3)
+    total = int(pixels.shape[0])
+    if total == 0:
+        return []
+
+    q = max(1, min(256, int(quantize)))
+    n_bins_per_channel = 255 // q + 1 if q < 256 else 1
+    if (
+        pixels.dtype == np.uint8
+        and 3 <= q < 256
+        and n_bins_per_channel ** 3 <= (1 << 20)
+    ):
+        # Compact quantized bins allow direct histogramming via bincount,
+        # avoiding the full np.unique sort for common quantize values.
+        bins = pixels // np.uint8(q)
+        nb = n_bins_per_channel
+        b0 = bins[:, 0].astype(np.int32)
+        b1 = bins[:, 1].astype(np.int32)
+        b2 = bins[:, 2].astype(np.int32)
+        keys = (b0 * nb + b1) * nb + b2
+        counts_all = np.bincount(keys, minlength=nb * nb * nb)
+        present = np.flatnonzero(counts_all)
+        if present.size == 0:
+            return []
+        order = np.argsort(-counts_all[present], kind="stable")[:count]
+        chosen = present[order]
+        counts = counts_all[chosen]
+        sums = np.empty((chosen.size, 3), dtype=np.float64)
+        for channel in range(3):
+            sums[:, channel] = np.bincount(
+                keys, weights=pixels[:, channel]
+            )[chosen]
+        means = np.rint(sums / counts[:, None]).astype(np.int32)
+        return [
+            (
+                (int(means[i, 0]), int(means[i, 1]), int(means[i, 2])),
+                float(counts[i] / total),
+            )
+            for i in range(chosen.size)
+        ]
+    if q == 1:
+        bins = pixels
+    elif q < 256:
+        bins = pixels // np.uint8(q)
+    else:
+        bins = np.zeros_like(pixels)
+    keys = (
+        (bins[:, 0].astype(np.uint32) << 16)
+        | (bins[:, 1].astype(np.uint32) << 8)
+        | bins[:, 2].astype(np.uint32)
+    )
+    uniq, inverse, counts = np.unique(
+        keys, return_inverse=True, return_counts=True
+    )
+    n_bins = int(uniq.size)
+    sums = np.empty((n_bins, 3), dtype=np.float64)
+    for channel in range(3):
+        sums[:, channel] = np.bincount(
+            inverse, weights=pixels[:, channel], minlength=n_bins
+        )
+    means = np.rint(sums / counts[:, None]).astype(np.int32)
+    order = np.argsort(-counts, kind="stable")[:count]
+    return [
+        (
+            (int(means[i, 0]), int(means[i, 1]), int(means[i, 2])),
+            float(counts[i] / total),
+        )
+        for i in order
+    ]
+
+
+def describe_scene(frame, max_colors=6, max_components=2):
+    """Summarize the scene: top colors with their largest connected blobs.
+
+    Uses :func:`top_colors` with ``quantize=16``, then for each of the top
+    ``max_colors`` colors builds an :func:`rgb_mask` with ``tol=24`` and finds
+    up to ``max_components`` blobs of at least 80 pixels via
+    :func:`connected_components`.  Colors without such blobs are omitted.
+    Returned entries (in top-color order) have ``rgb``, ``fraction`` and
+    ``blobs`` (each with ``area``, ``bbox`` and ``center``).
+    """
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    max_colors = int(max_colors)
+    max_components = int(max_components)
+    if max_colors <= 0 or max_components <= 0 or arr.size == 0:
+        return []
+    # JPEG noise often splits one solid UI/game color across several 16-wide
+    # quantization bins; inspect extra candidates, merge near-identical bins,
+    # then keep the largest distinct colors. This also finds small accent
+    # colors (e.g. an apple/target) that would otherwise fall below the top-N.
+    raw = top_colors(arr, count=max(32, max_colors * 6), quantize=16)
+    clusters: list[list[Any]] = []
+    for rgb, fraction in raw:
+        merged = None
+        for cluster in clusters:
+            crgb = cluster[0]
+            if (
+                abs(int(rgb[0]) - int(crgb[0])) <= 32
+                and abs(int(rgb[1]) - int(crgb[1])) <= 32
+                and abs(int(rgb[2]) - int(crgb[2])) <= 32
+            ):
+                merged = cluster
+                break
+        if merged is not None:
+            old_w = float(merged[1])
+            new_w = old_w + float(fraction)
+            if new_w > 0:
+                merged[0] = tuple(
+                    int(round((int(merged[0][i]) * old_w + int(rgb[i]) * float(fraction)) / new_w))
+                    for i in range(3)
+                )
+            merged[1] = new_w
+        else:
+            clusters.append([tuple(int(v) for v in rgb), float(fraction)])
+    clusters.sort(key=lambda item: -float(item[1]))
+    out = []
+    for rgb, fraction in clusters[:max_colors]:
+        mask = rgb_mask(arr, rgb, tol=24)
+        comps = connected_components(
+            mask, min_area=80, max_components=max_components
+        )
+        if not comps:
+            continue
+        out.append(
+            {
+                "rgb": (int(rgb[0]), int(rgb[1]), int(rgb[2])),
+                "fraction": float(fraction),
+                "blobs": [
+                    {
+                        "area": int(comp["area"]),
+                        "bbox": tuple(int(v) for v in comp["bbox"]),
+                        "center": (
+                            float(comp["center"][0]),
+                            float(comp["center"][1]),
+                        ),
+                    }
+                    for comp in comps
+                ],
+            }
+        )
+    return out
+
+
+def frame_diff(prev, cur, threshold=24, region=None):
+    """Pixel-change summary between two frames.
+
+    A pixel is changed when its maximum absolute channel delta exceeds
+    ``threshold``.  ``mean_delta`` is the mean absolute channel delta over the
+    compared region.  Mismatched shapes are treated as a full-frame change.
+    """
+    p = np.asarray(prev)
+    c = np.asarray(cur)
+    if p.shape != c.shape:
+        if c.ndim >= 2:
+            height, width = int(c.shape[0]), int(c.shape[1])
+            total = height * width
+        else:
+            height = width = total = 0
+        return {
+            "changed_fraction": 1.0 if total else 0.0,
+            "changed_pixels": total,
+            "bbox": (0, 0, width, height) if total else None,
+            "mean_delta": 255.0 if total else 0.0,
+        }
+    if p.ndim < 2:
+        return {
+            "changed_fraction": 0.0,
+            "changed_pixels": 0,
+            "bbox": None,
+            "mean_delta": 0.0,
+        }
+    x0, y0, x1, y1 = _clip_region(p.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return {
+            "changed_fraction": 0.0,
+            "changed_pixels": 0,
+            "bbox": None,
+            "mean_delta": 0.0,
+        }
+    ps = p[y0:y1, x0:x1]
+    cs = c[y0:y1, x0:x1]
+    if ps.dtype == np.uint8 and cs.dtype == np.uint8:
+        diff = np.maximum(ps, cs) - np.minimum(ps, cs)
+    else:
+        diff = np.abs(ps.astype(np.float64) - cs.astype(np.float64))
+
+    if diff.ndim == 2:
+        pixel_delta = diff
+    elif diff.shape[2] > 0:
+        pixel_delta = diff.max(axis=2)
+    else:
+        pixel_delta = np.zeros(diff.shape[:2], dtype=diff.dtype)
+
+    changed = pixel_delta > threshold
+    changed_pixels = int(np.count_nonzero(changed))
+    total = int(changed.size)
+    mean_delta = float(diff.mean()) if diff.size else 0.0
+    if changed_pixels:
+        ys = np.flatnonzero(np.any(changed, axis=1))
+        xs = np.flatnonzero(np.any(changed, axis=0))
+        bbox = (
+            x0 + int(xs[0]),
+            y0 + int(ys[0]),
+            x0 + int(xs[-1]) + 1,
+            y0 + int(ys[-1]) + 1,
+        )
+    else:
+        bbox = None
+    return {
+        "changed_fraction": float(changed_pixels / total) if total else 0.0,
+        "changed_pixels": changed_pixels,
+        "bbox": bbox,
+        "mean_delta": mean_delta,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Grid sampling
+# ---------------------------------------------------------------------------
+def sample_grid(frame, rect, cols, rows):
+    """Mean RGB per cell over ``rect=(x0, y0, x1, y1)``.
+
+    Returns a float32 array shaped ``(rows, cols, 3)``.  Empty cells are 0.
+    """
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    cols, rows = _validate_grid(cols, rows)
+    out = np.zeros((rows, cols, 3), dtype=np.float32)
+    frame_h, frame_w = frame.shape[:2]
+    x0, y0, x1, y1 = _clip_region((frame_h, frame_w), rect)
+    if x1 <= x0 or y1 <= y0:
+        return out
+    roi = frame[y0:y1, x0:x1, :3]
+    xs = _cell_edges(roi.shape[1], cols)
+    ys = _cell_edges(roi.shape[0], rows)
+    for r in range(rows):
+        ya = int(ys[r])
+        yb = int(ys[r + 1])
+        if yb <= ya:
+            continue
+        for c in range(cols):
+            xa = int(xs[c])
+            xb = int(xs[c + 1])
+            if xb <= xa:
+                continue
+            out[r, c] = roi[ya:yb, xa:xb].mean(axis=(0, 1))
+    return out
+
+
+def mask_fraction_grid(mask, rect, cols, rows):
+    """Fraction of nonzero pixels per cell over ``rect``; shape ``(rows, cols)``."""
+    m = np.asarray(mask)
+    if m.ndim != 2:
+        raise ValueError("mask must be a 2-D array")
+    if m.dtype != np.bool_:
+        m = m != 0
+    cols, rows = _validate_grid(cols, rows)
+    out = np.zeros((rows, cols), dtype=np.float32)
+    x0, y0, x1, y1 = _clip_region(m.shape, rect)
+    if x1 <= x0 or y1 <= y0:
+        return out
+    return _mask_fraction_grid_roi(m[y0:y1, x0:x1], cols, rows)
+
+
+def color_fraction_grid(frame, rect, cols, rows, rgb, tol=40):
+    """Per-cell fraction of pixels matching ``rgb``; shape ``(rows, cols)``.
+
+    Uses an integral image over the clipped ROI, so it is vectorized and fast.
+    """
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    cols, rows = _validate_grid(cols, rows)
+    out = np.zeros((rows, cols), dtype=np.float32)
+    frame_h, frame_w = frame.shape[:2]
+    x0, y0, x1, y1 = _clip_region((frame_h, frame_w), rect)
+    if x1 <= x0 or y1 <= y0:
+        return out
+    mask = _rgb_mask_roi(frame[y0:y1, x0:x1], rgb, tol)
+    return _mask_fraction_grid_roi(mask, cols, rows)
+
+
+# ---------------------------------------------------------------------------
+# Grid detection
+# ---------------------------------------------------------------------------
+def _autocorrelation(profile):
+    """Normalized autocorrelation of a 1-D profile for lags ``0..n//2``."""
+    n = int(profile.size)
+    max_lag = n // 2
+    out = np.zeros(max_lag + 1, dtype=np.float64)
+    if n < 2 or max_lag < 1:
+        return out
+    centered = profile.astype(np.float64) - float(profile.mean())
+    if float(np.dot(centered, centered)) <= 1e-12:
+        return out
+    raw = np.correlate(centered, centered, "full")[n - 1 : n + max_lag]
+    csum = np.empty(n + 1, dtype=np.float64)
+    csum[0] = 0.0
+    np.cumsum(centered * centered, out=csum[1:])
+    lags = np.arange(1, max_lag + 1)
+    denom = np.sqrt(
+        np.maximum(csum[n - lags] * (csum[n] - csum[lags]), 0.0)
+    )
+    valid = denom > 1e-12
+    out[1:] = np.where(valid, raw[1:] / np.maximum(denom, 1e-12), 0.0)
+    return out
+
+
+def _ac_at(ac, lag):
+    """Peak autocorrelation near a (possibly fractional) lag."""
+    max_lag = int(ac.size) - 1
+    center = int(round(lag))
+    lo = max(1, center - 1)
+    hi = min(max_lag, center + 1)
+    if lo > hi:
+        return 0.0
+    return float(ac[lo : hi + 1].max())
+
+
+def _fold_variance_ratio(profile, length, cols):
+    """Variance retained when folding the profile into cell-phase bins."""
+    n = int(profile.size)
+    variance = float(profile.var())
+    if n < 2 or variance <= 1e-12 or cols < 2:
+        return 0.0
+    bins = min(16, max(4, int(length / cols)))
+    coords = np.arange(1, n + 1, dtype=np.float64)
+    phase = (coords * cols) % length
+    idx = np.minimum((phase / length * bins).astype(np.int64), bins - 1)
+    weights = np.bincount(idx, weights=profile, minlength=bins)
+    counts = np.bincount(idx, minlength=bins).astype(np.float64)
+    populated = counts > 0
+    means = weights[populated] / counts[populated]
+    between = float(
+        np.sum(counts[populated] * (means - profile.mean()) ** 2) / n
+    )
+    return float(min(1.0, between / variance))
+
+
+def _detect_axis(profile, length, min_cell, max_cells):
+    """Detect the cell count along one axis; returns ``(cells, quality)``."""
+    n = int(profile.size)
+    if n < 2 or length < 2 * min_cell:
+        return None
+    total = float(profile.sum())
+    if total <= 1e-9:
+        return None
+    max_candidate = min(int(max_cells), int(length // min_cell))
+    if max_candidate < 2:
+        return None
+    ac = _autocorrelation(profile)
+    max_lag = int(ac.size) - 1
+    if max_lag < 1:
+        return None
+
+    # Boundary window; width <= min_cell keeps adjacent windows disjoint.
+    if min_cell >= 6:
+        radius = 2
+    elif min_cell >= 3:
+        radius = 1
+    else:
+        radius = 0
+    width = 2 * radius + 1
+    if radius > 0:
+        padded = np.pad(profile, (radius, radius), mode="constant")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, width)
+        win_max = windows.max(axis=1).astype(np.float64)
+        win_sum = windows.sum(axis=1).astype(np.float64)
+    else:
+        win_max = profile.astype(np.float64)
+        win_sum = win_max
+
+    best_boundary = None
+    for cols in range(2, max_candidate + 1):
+        cell = length / cols
+        centers = np.rint(np.arange(1, cols) * cell).astype(np.int64) - 1
+        centers = np.clip(centers, 0, n - 1)
+        peaks = win_max[centers]
+        captured = float(win_sum[centers].sum())
+        bmean = captured / ((cols - 1) * width)
+        interior_count = n - (cols - 1) * width
+        if interior_count <= 0:
+            continue
+        imean = max(0.0, (total - captured) / interior_count)
+        contrast = bmean / (imean + 1e-9)
+        recall = captured / total
+        med_peak = float(np.median(peaks))
+        if med_peak <= 0.0:
+            support = 0.0
+        else:
+            threshold = max(1.5 * imean, 0.25 * med_peak)
+            support = float((peaks >= threshold).mean())
+        edge_norm = min(1.0, max(0.0, (contrast - 1.2) / 2.5))
+        recall_norm = min(1.0, recall / 0.35)
+        if support < 0.8 or edge_norm <= 0.0 or recall_norm <= 0.0:
+            continue
+        period_ac = max(0.0, _ac_at(ac, cell))
+        if period_ac < 0.12:
+            continue
+        # Reject harmonics: a candidate is not fundamental if a smaller
+        # sub-period carries comparable autocorrelation.  Check below min_cell
+        # (down to 8px) so coarse aliases of grids below min_cell are rejected
+        # too, while 1-3px line-width correlation cannot trigger it.
+        max_sub = 0.0
+        divisor = 2
+        sub_floor = min(min_cell, 8.0)
+        while cell / divisor >= sub_floor:
+            sub = max(0.0, _ac_at(ac, cell / divisor))
+            if sub > max_sub:
+                max_sub = sub
+            divisor += 1
+        fundamental = 1.0
+        if period_ac > 0.2 and max_sub > 0.5 * period_ac:
+            ratio = max_sub / period_ac
+            fundamental = min(1.0, max(0.0, (0.85 - ratio) / 0.35))
+        if fundamental <= 0.0:
+            continue
+        ac_factor = min(1.0, max(0.0, (period_ac - 0.15) / 0.55))
+        quality = (
+            support
+            * edge_norm
+            * recall_norm
+            * fundamental
+            * (0.7 + 0.3 * ac_factor)
+        )
+        if quality > 0.0 and (
+            best_boundary is None or quality > best_boundary[1]
+        ):
+            best_boundary = (cols, float(quality))
+
+    if best_boundary is not None and best_boundary[1] >= 0.45:
+        return best_boundary
+
+    # Fallback for repeated cell textures whose transitions sit inside cells
+    # rather than on cell borders.  Requires strong autocorrelation and
+    # meaningful gradient magnitude so flat/photo-like regions are rejected.
+    fallback = None
+    # Search from a low lag so a smaller true period below min_cell is found
+    # and rejected instead of being aliased to a coarser multiple.
+    start_lag = max(1, min(int(math.floor(min_cell)) - 1, 7))
+    if (
+        profile.size
+        and float(profile.max()) >= 1.5
+        and start_lag <= max_lag
+    ):
+        max_ac = float(ac[start_lag:].max())
+        if max_ac >= 0.5:
+            threshold = max(0.5, 0.85 * max_ac)
+            period_lag = None
+            for lag in range(start_lag, max_lag + 1):
+                if ac[lag] >= threshold:
+                    period_lag = lag
+                    break
+            if period_lag is not None:
+                cols = int(round(length / period_lag))
+                if 2 <= cols <= max_candidate:
+                    cell = length / cols
+                    if (
+                        cell >= min_cell - 1e-9
+                        and abs(cell - period_lag)
+                        <= max(1.0, 0.08 * period_lag)
+                    ):
+                        ac_cell = max(0.0, _ac_at(ac, cell))
+                        if ac_cell >= 0.75 * max_ac:
+                            fold = _fold_variance_ratio(
+                                profile, length, cols
+                            )
+                            if fold >= 0.08:
+                                ac_factor = min(
+                                    1.0,
+                                    max(0.0, (ac_cell - 0.3) / 0.5),
+                                )
+                                fold_factor = min(1.0, fold / 0.25)
+                                quality = ac_factor * (
+                                    0.5 + 0.5 * fold_factor
+                                )
+                                if quality >= 0.45:
+                                    fallback = (cols, float(quality))
+    return fallback
+
+
+def detect_grid(frame, rect, min_cell=8.0, max_cols=64, max_rows=64):
+    """Infer a regular grid inside ``rect=(x0, y0, x1, y1)`` from pixels.
+
+    Works for checkerboards, alternating tiles, grid-line boards and tiled
+    cell textures.  Adjacent-row/column color-difference profiles are scored
+    for boundary alignment and periodicity (autocorrelation, with a phase
+    folding fallback for textured cells).  Returns ``None`` when no reliable
+    periodic grid exists or when the clipped ROI is too small for at least
+    two cells of ``min_cell`` pixels per axis.
+
+    On success returns ``cols``, ``rows``, ``cell_w``, ``cell_h``,
+    ``confidence`` in ``0..1``, and the clipped rect bounds ``x0, y0, x1,
+    y1``.  Cell sizes are exactly ``(x1 - x0) / cols`` and
+    ``(y1 - y0) / rows``.
+    """
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    if arr.size == 0:
+        return None
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    min_cell = float(min_cell)
+    max_cols = int(max_cols)
+    max_rows = int(max_rows)
+    if (
+        not math.isfinite(min_cell)
+        or min_cell < 1.0
+        or max_cols < 2
+        or max_rows < 2
+    ):
+        return None
+    x0, y0, x1, y1 = _clip_region((height, width), rect)
+    roi_w = x1 - x0
+    roi_h = y1 - y0
+    if roi_w < 2 * min_cell or roi_h < 2 * min_cell:
+        return None
+
+    roi = arr[y0:y1, x0:x1].astype(np.float32)
+    dx = np.abs(np.diff(roi, axis=1)).mean(axis=(0, 2))
+    dy = np.abs(np.diff(roi, axis=0)).mean(axis=(1, 2))
+    x_result = _detect_axis(dx, roi_w, min_cell, max_cols)
+    if x_result is None:
+        return None
+    y_result = _detect_axis(dy, roi_h, min_cell, max_rows)
+    if y_result is None:
+        return None
+    cols, qx = x_result
+    rows, qy = y_result
+    confidence = float(
+        min(1.0, max(0.0, math.sqrt(max(0.0, qx * qy))))
+    )
+    return {
+        "cols": int(cols),
+        "rows": int(rows),
+        "cell_w": float(roi_w / cols),
+        "cell_h": float(roi_h / rows),
+        "confidence": confidence,
+        "x0": int(x0),
+        "y0": int(y0),
+        "x1": int(x1),
+        "y1": int(y1),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Grid pathfinding
+# ---------------------------------------------------------------------------
+def bfs_path(start, goal, blocked, width, height):
+    """4-neighbor shortest path from ``start`` to ``goal`` on a boolean grid.
+
+    ``blocked`` is indexed ``[y][x]`` and may be bool or 0/1 (any nonzero is
+    blocked).  Coordinates are ``(x, y)`` ints.  Returns the list of cells
+    including both endpoints, or ``[]`` if unreachable / invalid.  Inputs are
+    never mutated.
+    """
+    width = int(width)
+    height = int(height)
+    if width <= 0 or height <= 0:
+        return []
+    if width * height > MAX_BFS_CELLS:
+        raise ValueError(
+            f"path grid is too large ({height}x{width}); max {MAX_BFS_CELLS} cells"
+        )
+    grid = np.asarray(blocked)
+    if grid.ndim != 2 or grid.shape != (height, width):
+        return []
+    try:
+        sx, sy = int(start[0]), int(start[1])
+        gx, gy = int(goal[0]), int(goal[1])
+    except (TypeError, IndexError, ValueError):
+        return []
+    if not (0 <= sx < width and 0 <= sy < height):
+        return []
+    if not (0 <= gx < width and 0 <= gy < height):
+        return []
+
+    flat = np.ascontiguousarray(grid != 0, dtype=np.bool_).reshape(-1).tobytes()
+    start_idx = sy * width + sx
+    goal_idx = gy * width + gx
+    if flat[start_idx] or flat[goal_idx]:
+        return []
+    if start_idx == goal_idx:
+        return [(sx, sy)]
+
+    total = width * height
+    parent = [-1] * total
+    parent[start_idx] = start_idx
+    queue = deque([start_idx])
+    popleft = queue.popleft
+    append = queue.append
+    found = False
+    while queue:
+        idx = popleft()
+        x = idx % width
+        y = idx // width
+        # Neighbor order: up, down, left, right (deterministic).
+        if y > 0:
+            ni = idx - width
+            if parent[ni] == -1 and not flat[ni]:
+                parent[ni] = idx
+                if ni == goal_idx:
+                    found = True
+                    break
+                append(ni)
+        if y + 1 < height:
+            ni = idx + width
+            if parent[ni] == -1 and not flat[ni]:
+                parent[ni] = idx
+                if ni == goal_idx:
+                    found = True
+                    break
+                append(ni)
+        if x > 0:
+            ni = idx - 1
+            if parent[ni] == -1 and not flat[ni]:
+                parent[ni] = idx
+                if ni == goal_idx:
+                    found = True
+                    break
+                append(ni)
+        if x + 1 < width:
+            ni = idx + 1
+            if parent[ni] == -1 and not flat[ni]:
+                parent[ni] = idx
+                if ni == goal_idx:
+                    found = True
+                    break
+                append(ni)
+    if not found:
+        return []
+
+    path = []
+    idx = goal_idx
+    while idx != start_idx:
+        path.append((idx % width, idx // width))
+        idx = parent[idx]
+    path.append((sx, sy))
+    path.reverse()
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Template matching
+# ---------------------------------------------------------------------------
+def _to_gray(image):
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        return arr.astype(np.float64, copy=False)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        gray = (
+            0.299 * arr[..., 0].astype(np.float64)
+            + 0.587 * arr[..., 1].astype(np.float64)
+            + 0.114 * arr[..., 2].astype(np.float64)
+        )
+        return gray
+    raise ValueError("image/template must be HxW or HxWx3")
+
+
+def match_template(frame, template, threshold=0.85, region=None):
+    """Normalized cross-correlation template match on grayscale.
+
+    Exact FFT-based NCC over the (clipped) search region, returning
+    ``{"center": (x, y), "bbox": (x0, y0, x1, y1), "score": float}`` in
+    full-frame coordinates for the best match, or ``None`` if no position
+    reaches ``threshold`` (or the template is constant / larger than the
+    region).
+    """
+    frame = np.asarray(frame)
+    template = np.asarray(template)
+    if frame.ndim not in (2, 3):
+        raise ValueError("frame must be HxW or HxWx3")
+    if template.ndim not in (2, 3):
+        raise ValueError("template must be HxW or HxWx3")
+    x0, y0, x1, y1 = _clip_region(frame.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    roi = frame[y0:y1, x0:x1]
+    height, width = roi.shape[:2]
+    t_height, t_width = template.shape[:2]
+    if t_height < 1 or t_width < 1 or t_height > height or t_width > width:
+        return None
+
+    image = _to_gray(roi)
+    templ = _to_gray(template)
+    templ = templ - templ.mean()
+    t_energy = float(np.sum(templ * templ))
+    if t_energy <= 1e-12:
+        return None
+
+    out_h = height - t_height + 1
+    out_w = width - t_width + 1
+
+    # Numerator: cross-correlation sum I[y+u, x+v] * T_zm[u, v].
+    # Zero-padding T to the image size makes circular correlation exact for
+    # all valid top-left positions (no wrap-around reaches them).
+    t_pad = np.zeros((height, width), dtype=np.float64)
+    t_pad[:t_height, :t_width] = templ
+    spectrum = np.fft.rfft2(image) * np.conj(np.fft.rfft2(t_pad))
+    corr = np.fft.irfft2(spectrum, s=(height, width))
+    numerator = corr[:out_h, :out_w]
+
+    # Window sums and sums-of-squares via integral images.
+    ii = np.zeros((height + 1, width + 1), dtype=np.float64)
+    ii[1:, 1:] = image.cumsum(axis=0).cumsum(axis=1)
+    ii2 = np.zeros((height + 1, width + 1), dtype=np.float64)
+    ii2[1:, 1:] = (image * image).cumsum(axis=0).cumsum(axis=1)
+    window_sum = (
+        ii[t_height:, t_width:]
+        - ii[:-t_height, t_width:]
+        - ii[t_height:, :-t_width]
+        + ii[:-t_height, :-t_width]
+    )
+    window_sum2 = (
+        ii2[t_height:, t_width:]
+        - ii2[:-t_height, t_width:]
+        - ii2[t_height:, :-t_width]
+        + ii2[:-t_height, :-t_width]
+    )
+    n = float(t_height * t_width)
+    variance = window_sum2 - (window_sum * window_sum) / n
+    np.maximum(variance, 0.0, out=variance)
+    denom = np.sqrt(variance * t_energy)
+
+    scores = np.zeros_like(numerator)
+    np.divide(numerator, denom, out=scores, where=denom > 1e-9)
+    np.clip(scores, -1.0, 1.0, out=scores)
+
+    flat_index = int(np.argmax(scores))
+    best = float(scores.flat[flat_index])
+    if not math.isfinite(best) or best < float(threshold):
+        return None
+    by, bx = divmod(flat_index, out_w)
+    bbox = (x0 + bx, y0 + by, x0 + bx + t_width, y0 + by + t_height)
+    center = (
+        x0 + bx + (t_width - 1) / 2.0,
+        y0 + by + (t_height - 1) / 2.0,
+    )
+    return {"center": center, "bbox": bbox, "score": best}

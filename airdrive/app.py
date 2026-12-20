@@ -250,7 +250,8 @@ def parse_args(argv=None):
     p.add_argument("--voice-file", help="feed a WAV file into the voice pipeline (testing)")
     p.add_argument("--mode", choices=["drive", "dry-run", "guide"])
     p.add_argument("--config", help="AirDrive config.toml path")
-    p.add_argument("--capture-visible", action="store_true", help="show AirDrive UI in screen captures (testing)")
+    p.add_argument("--capture-visible", action="store_true", help="show AirDrive UI in screen captures (default)")
+    p.add_argument("--hide-from-capture", action="store_true", help="hide AirDrive UI from screen captures/remote viewers")
     p.add_argument("--no-single-instance", action="store_true")
     p.add_argument("--doctor", action="store_true", help="print read-only diagnostics and exit")
     p.add_argument("--version", action="version", version=f"AirDrive {__version__}")
@@ -285,6 +286,8 @@ def main(argv=None) -> int:
         return 0
     if args.capture_visible:
         os.environ["AIRDRIVE_CAPTURE_VISIBLE"] = "1"
+    if args.hide_from_capture:
+        os.environ["AIRDRIVE_CAPTURE_VISIBLE"] = "0"
     load_user_env()
 
     from PySide6.QtCore import Qt, QTimer, QObject, Signal, Slot

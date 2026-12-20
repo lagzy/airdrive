@@ -12,7 +12,7 @@ from PIL import Image
 
 from ..clock import SessionClock
 from ..types import DisplayGeometry, Frame
-from .gate import ChangeGate, encode_jpeg
+from .gate import ChangeGate, encode_jpeg, fit_size
 from .ring import FrameRing
 
 _MISSING = object()
@@ -103,6 +103,15 @@ class Capturer:
         # path (native_png grab, mask/gate/encode failure). The next capture
         # then forces a fresh grab so a stale ring frame is not marked verified.
         self._force_fresh = False
+        # Optional controller shared-memory frame channel. While enabled the
+        # capture loop publishes raw RGB frames at high fps without running
+        # the change gate / JPEG encode / ring push, so a sandboxed controller
+        # process can read live frames without opening a second DXGI consumer.
+        self._shared_lock = threading.RLock()
+        self._shared_writer = None
+        self._controller_mode = False
+        self._last_shared_img = None
+        self._last_shared_heartbeat = 0.0
 
     def _record_grab_ms(self, value: float) -> None:
         self.stats["last_grab_ms"] = value
@@ -115,6 +124,101 @@ class Capturer:
     def set_fps(self, fps: float) -> None:
         """Change the capture cadence; the loop reads `self.fps` every pass."""
         self.fps = max(0.1, float(fps))
+
+    def begin_shared_frames(self, width: int | None = None, height: int | None = None) -> str:
+        """Start publishing raw frames to a shared-memory buffer.
+
+        Uses the current ring frame's dimensions when available (the exact
+        screenshot pixel space controllers receive), otherwise computes the
+        downscaled display size. Returns the shared-memory name.
+        """
+        from .gate import fit_size
+        from .shared import SharedFrameWriter
+
+        with self._shared_lock:
+            if self._shared_writer is not None:
+                return self._shared_writer.name
+            w = h = 0
+            latest = None
+            try:
+                latest = self.ring.newest()
+            except Exception:
+                latest = None
+            if latest is not None:
+                try:
+                    w, h = int(latest.width), int(latest.height)
+                except Exception:
+                    w = h = 0
+            if w <= 0 or h <= 0:
+                nw = max(1, int(round(float(self.display.native_width))))
+                nh = max(1, int(round(float(self.display.native_height))))
+                if self.max_edge and int(self.max_edge) > 0:
+                    w, h = fit_size(nw, nh, int(self.max_edge))
+                else:
+                    w, h = nw, nh
+            if width and width > w:
+                w = int(width)
+            if height and height > h:
+                h = int(height)
+            writer = SharedFrameWriter.create(max_width=int(w), max_height=int(h), slots=3)
+            self._shared_writer = writer
+            self._controller_mode = True
+            self._last_shared_img = None
+            self._last_shared_heartbeat = 0.0
+            # Force one fresh grab on the very next loop pass so a static
+            # screen still publishes a first frame for the controller.
+            self._force_fresh = True
+            return writer.name
+
+    def _publish_shared_heartbeat(self, t: float) -> None:
+        """Republish the last image at <=2 Hz while the screen is static.
+
+        Lets controller readers distinguish a static screen from a wedged
+        capture loop (seq would otherwise freeze forever).
+        """
+        now = time.monotonic()
+        with self._shared_lock:
+            writer = self._shared_writer
+            img = self._last_shared_img
+            if writer is None or img is None:
+                return
+            if now - self._last_shared_heartbeat < 0.5:
+                return
+            try:
+                if getattr(img, "mode", "") != "RGB":
+                    img = img.convert("RGB")
+                writer.write(img, time.time())
+            except Exception as exc:
+                self.last_error = f"shared heartbeat write failed: {type(exc).__name__}: {exc}"
+            self._last_shared_heartbeat = now
+
+    def end_shared_frames(self, name: str | None = None) -> None:
+        """Stop publishing shared frames and release the shared memory."""
+        with self._shared_lock:
+            writer = self._shared_writer
+            if writer is None:
+                self._controller_mode = False
+                return
+            if name is not None and str(name) != str(writer.name):
+                # A newer buffer was already installed; leave it untouched.
+                return
+            self._shared_writer = None
+            self._controller_mode = False
+            self._last_shared_img = None
+            self._last_shared_heartbeat = 0.0
+            # The ring still holds pre-controller pixels. Force the next normal
+            # capture to grab a fresh frame and drop any stale verified mark.
+            self._force_fresh = True
+            try:
+                newest = self.ring.newest()
+                if newest is not None:
+                    newest.meta.pop("verified_t", None)
+            except Exception:
+                pass
+            try:
+                writer.close()
+            except Exception:
+                pass
 
     def _mask(self, img: Image.Image) -> Image.Image:
         masker = self.masker
@@ -184,17 +288,23 @@ class Capturer:
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
         force_fresh = bool(self._force_fresh)
+        with self._shared_lock:
+            controller_mode = bool(self._controller_mode)
+        # Controllers receive a 30 fps shared stream; skip the backend's
+        # bilinear resize and downscale with nearest-neighbour below instead
+        # (much faster than PIL bilinear while remaining accurate for vision).
+        target_max_edge = 0 if controller_mode else self.max_edge
         t0 = time.monotonic()
         try:
             if force_fresh:
                 fresh = getattr(self.backend, "grab_fresh", None)
                 if callable(fresh):
-                    img: Image.Image | None = fresh(self.display, self.max_edge)
+                    img: Image.Image | None = fresh(self.display, target_max_edge)
                 else:
-                    img = self.backend.grab(self.display, self.max_edge)
+                    img = self.backend.grab(self.display, target_max_edge)
                 self._force_fresh = False
             else:
-                img = self.backend.grab(self.display, self.max_edge)
+                img = self.backend.grab(self.display, target_max_edge)
         except Exception:
             # A failed grab may have consumed or lost the pending frame.
             self._force_fresh = True
@@ -208,6 +318,19 @@ class Capturer:
                 # A forced grab returned no image: do not claim the previously
                 # consumed/stale ring frame was verified just now.
                 return None
+            with self._shared_lock:
+                shared_mode = bool(self._controller_mode)
+                forced_after = bool(self._force_fresh)
+            if forced_after:
+                # end_shared_frames() ran concurrently and wants a fresh grab
+                # before this ring frame may be trusted.
+                return None
+            if shared_mode:
+                # Static screen in controller mode: keep the shared sequence
+                # alive as a heartbeat and never mark the pre-controller ring
+                # frame as freshly verified.
+                self._publish_shared_heartbeat(t)
+                return None
             # DXGI new_frame_only fast path: nothing changed since the last
             # delivered frame. Record that the screen was verified now without
             # converting pixels or touching the change gate.
@@ -217,6 +340,33 @@ class Capturer:
             return None
         try:
             img = self._mask(img)
+            if self._controller_mode:
+                with self._shared_lock:
+                    writer = self._shared_writer
+                    if writer is not None:
+                        try:
+                            if getattr(img, "mode", "") != "RGB":
+                                img = img.convert("RGB")
+                            if self.max_edge and int(self.max_edge) > 0:
+                                target_size = fit_size(img.width, img.height, int(self.max_edge))
+                                if img.size != target_size:
+                                    img = img.resize(target_size, Image.Resampling.NEAREST)
+                            if img.width > writer.max_width or img.height > writer.max_height:
+                                raise ValueError(
+                                    f"controller frame {img.width}x{img.height} exceeds "
+                                    f"shared buffer {writer.max_width}x{writer.max_height}"
+                                )
+                            writer.write(img, time.time())
+                            self._last_shared_img = img
+                            self._last_shared_heartbeat = time.monotonic()
+                        except Exception as exc:
+                            # Shared-memory publish failure must not kill the
+                            # main capture loop; the controller will report a
+                            # stale/missing frame instead.
+                            self.last_error = f"shared frame write failed: {type(exc).__name__}: {exc}"
+                # Skip change gate, JPEG encoding and ring update while the
+                # controller owns the screen at high fps.
+                return None
             prev_thumb = getattr(self.gate, "last_thumb", _MISSING)
             prev_kept_t = getattr(self.gate, "last_kept_t", _MISSING)
             keep, changed, score = self.gate.check(img, t)
@@ -367,6 +517,10 @@ class Capturer:
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
+        try:
+            self.end_shared_frames()
+        except Exception:
+            pass
         with self._native_lock:
             self._native_png = None
             self._native_at = -1.0

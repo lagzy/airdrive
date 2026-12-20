@@ -59,8 +59,10 @@ def test_bridge_and_catalog_expose_controller_and_cheap_models():
     source = (root / "airdrive" / "pi_runtime" / "bridge.mjs").read_text(encoding="utf-8")
     assert 'name: "desktop_controller"' in source
     assert "api.grab()" in source and "api.press(key" in source
-    assert "goes 30s without input is stopped as stalled" in source
-    assert "short 10-20s run" in source
+    assert "shared live screen frames" in source
+    assert "auto-stopped as stalled" in source
+    assert "10-15s run" in source
+    assert "api.find_color" in source and "api.bfs" in source
     from airdrive.llm import PLANNER_MODELS, normalize_planner_model
 
     assert "hy4-flash" in PLANNER_MODELS
