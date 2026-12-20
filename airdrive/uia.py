@@ -875,13 +875,36 @@ class UiaResolver:
         except Exception:
             return 0
 
-    def _walk_tray(self, root) -> list[dict[str, Any]]:
+    @staticmethod
+    def _control_class(ch) -> str:
         try:
-            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
-            if tray:
-                return self._walk(tray, 4, 120, 0.55)
+            return str(getattr(ch, "ClassName", "") or "")
         except Exception:
-            pass
+            return ""
+
+    @classmethod
+    def _top_level_children(cls, root) -> list[Any]:
+        """Enumerate root children once.
+
+        Never call ``root.Control(ClassName=...)`` for optional windows: a
+        missing class makes uiautomation poll for its 10 s search timeout,
+        stalling the single UIA worker and starving every later lookup.
+        """
+        getter = getattr(root, "GetChildren", None)
+        if not callable(getter):
+            return []
+        try:
+            children = getter()
+        except Exception:
+            return []
+        return [child for child in (children or []) if child is not None]
+
+    def _walk_tray(self, root, children: list[Any] | None = None) -> list[dict[str, Any]]:
+        if children is None:
+            children = self._top_level_children(root)
+        for child in children:
+            if self._control_class(child) == "Shell_TrayWnd":
+                return self._walk(child, 4, 120, 0.55)
         return []
 
     def _walk_fg(self, auto) -> list[dict[str, Any]]:
@@ -899,42 +922,43 @@ class UiaResolver:
         "TopLevelWindowForOverflowXamlIsland",
         "TaskListThumbnailWnd",
     )
+    _DESKTOP_CLASSES = ("Progman", "WorkerW")
 
-    def _extra_roots(self, root) -> list[Any]:
+    def _desktop_roots(self, root, children: list[Any] | None = None) -> list[Any]:
+        """Explorer's desktop shell window(s) that own the icon list view."""
+        if children is None:
+            children = self._top_level_children(root)
+        return [child for child in children if self._control_class(child) in self._DESKTOP_CLASSES]
+
+    def _walk_desktop(self, root, children: list[Any] | None = None) -> list[dict[str, Any]]:
+        roots = self._desktop_roots(root, children)
+        if not roots:
+            return []
+        # Progman/WorkerW -> SHELLDLL_DefView -> SysListView32 -> icon items.
+        return self._walk_many(roots, 3, 240, 0.8)
+
+    def _extra_roots(self, root, children: list[Any] | None = None) -> list[Any]:
         """Showing tray siblings, overflow popups and top-level windows."""
+        if children is None:
+            children = self._top_level_children(root)
         roots: list[Any] = []
-        tray = None
-        try:
-            tray = root.Control(searchDepth=2, ClassName="Shell_TrayWnd")
-        except Exception:
-            pass
-        for cls in self._EXTRA_TRAY_CLASSES:
+        for child in children:
+            cls = self._control_class(child)
+            if cls in ("Shell_TrayWnd",) or cls in self._DESKTOP_CLASSES:
+                continue
+            if cls in self._EXTRA_TRAY_CLASSES:
+                roots.append(child)
+                continue
             try:
-                c = root.Control(searchDepth=2, ClassName=cls)
+                offscreen = bool(getattr(child, "IsOffscreen", False))
             except Exception:
-                c = None
-            if c is not None and c is not tray and all(c is not x for x in roots):
-                roots.append(c)
-        getter = getattr(root, "GetChildren", None)
-        if callable(getter):
-            try:
-                children = getter()
-            except Exception:
-                children = None
-            for child in children or []:
-                if child is None or child is tray or any(child is x for x in roots):
-                    continue
-                try:
-                    offscreen = bool(getattr(child, "IsOffscreen", False))
-                except Exception:
-                    offscreen = False
-                if offscreen:
-                    continue
+                offscreen = False
+            if not offscreen:
                 roots.append(child)
         return roots
 
-    def _walk_extra(self, auto, root) -> list[dict[str, Any]]:
-        roots = self._extra_roots(root)
+    def _walk_extra(self, auto, root, children: list[Any] | None = None) -> list[dict[str, Any]]:
+        roots = self._extra_roots(root, children)
         if not roots:
             return []
         return self._walk_many(roots, 4, 220, 0.75)
@@ -966,16 +990,22 @@ class UiaResolver:
             fg = list(self._cache_fg) if fresh and self._cache_fg_walked else None
             fg_walked_before = fresh and self._cache_fg_walked
 
+        children: list[Any] | None = None
+        if tray is None or (need_fg and fg is None):
+            children = self._top_level_children(root)
         if tray is None:
-            tray = self._walk_tray(root)
+            tray = self._walk_tray(root, children)
         if need_fg and fg is None:
+            try:
+                desktop = self._walk_desktop(root, children)
+            except Exception:
+                desktop = []
             fg = self._walk_fg(auto)
             try:
-                extra = self._walk_extra(auto, root)
+                extra = self._walk_extra(auto, root, children)
             except Exception:
                 extra = []
-            if extra:
-                fg = list(fg) + list(extra)
+            fg = list(desktop) + list(fg) + list(extra)
         elif fg is None:
             fg = []
         fg_walked = bool(need_fg or fg_walked_before)
@@ -1094,28 +1124,15 @@ class UiaResolver:
             if obj is not None and all(obj is not x for x in roots):
                 roots.append(obj)
 
-        try:
-            add(root.Control(searchDepth=2, ClassName="Shell_TrayWnd"))
-        except Exception:
-            pass
-        for cls in self._EXTRA_TRAY_CLASSES:
+        for child in self._top_level_children(root):
+            cls = self._control_class(child)
             try:
-                add(root.Control(searchDepth=2, ClassName=cls))
+                offscreen = bool(getattr(child, "IsOffscreen", False))
             except Exception:
-                pass
-        getter = getattr(root, "GetChildren", None)
-        if callable(getter):
-            try:
-                children = getter()
-            except Exception:
-                children = None
-            for child in children or []:
-                try:
-                    offscreen = bool(getattr(child, "IsOffscreen", False))
-                except Exception:
-                    offscreen = False
-                if not offscreen:
-                    add(child)
+                offscreen = False
+            if offscreen and cls not in self._EXTRA_TRAY_CLASSES:
+                continue
+            add(child)
         try:
             add(auto.GetForegroundControl())
         except Exception:

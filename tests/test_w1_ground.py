@@ -62,8 +62,10 @@ class _Ctrl:
         scroll_to: tuple[float, float, float, float] | None = None,
         focus_ok: bool = True,
         focus_property: bool = True,
+        class_name: str = "",
     ):
         self.Name = name
+        self.ClassName = class_name
         self.ControlTypeName = ctype
         self.AutomationId = aid
         self.rect = _Rect(*rect)
@@ -106,8 +108,12 @@ class _Root:
         self._children = list(children or [])
         self._tray = tray
         self._popups = dict(popups or {})
+        if tray is not None and all(tray is not child for child in self._children):
+            self._children.insert(0, tray)
+        self.control_calls = 0
 
     def Control(self, **kwargs):
+        self.control_calls += 1
         cls = kwargs.get("ClassName")
         if cls == "Shell_TrayWnd":
             return self._tray
@@ -188,7 +194,13 @@ def test_uia_walk_scrolls_offscreen_into_view_and_keeps_metadata():
 def test_uia_find_searches_all_showing_windows_trays_and_popups():
     tray_button = _Ctrl("Chrome", "ButtonControl", (10, 1040, 40, 40), aid="Appid: Chrome")
     popup_item = _Ctrl("Quit VPN", "MenuItemControl", (900, 700, 140, 32))
-    popup = _Ctrl("NotifyIconOverflowWindow", "WindowControl", (880, 660, 200, 200), children=[popup_item])
+    popup = _Ctrl(
+        "Overflow",
+        "WindowControl",
+        (880, 660, 200, 200),
+        children=[popup_item],
+        class_name="NotifyIconOverflowWindow",
+    )
     other_button = _Ctrl("Cancel", "ButtonControl", (500, 300, 80, 30))
     other_window = _Ctrl("Other Window", "WindowControl", (450, 250, 300, 200), children=[other_button])
     hidden_button = _Ctrl("Hidden Target", "ButtonControl", (100, 100, 80, 30))
@@ -196,9 +208,14 @@ def test_uia_find_searches_all_showing_windows_trays_and_popups():
     fg_button = _Ctrl("Save", "ButtonControl", (700, 400, 80, 30))
 
     root = _Root(
-        children=[other_window, hidden_window],
-        tray=_Ctrl("Tray", "GroupControl", (0, 1020, 1920, 60), children=[tray_button]),
-        popups={"NotifyIconOverflowWindow": popup},
+        children=[popup, other_window, hidden_window],
+        tray=_Ctrl(
+            "Tray",
+            "GroupControl",
+            (0, 1020, 1920, 60),
+            children=[tray_button],
+            class_name="Shell_TrayWnd",
+        ),
     )
     auto = _Auto(fg=_Ctrl("Foreground", "WindowControl", (0, 0, 1920, 1000), children=[fg_button]))
     resolver = uia.UiaResolver()
@@ -212,6 +229,43 @@ def test_uia_find_searches_all_showing_windows_trays_and_popups():
 
     cands = resolver._candidates_sync(auto, root, "Save", display=display, frame_w=1280, frame_h=720)
     assert any(c.text == "Save" for c in cands)
+    # Never use root.Control(ClassName=...) for optional tray classes: missing
+    # classes block uiautomation for its 10 s search timeout.
+    assert root.control_calls == 0
+
+
+def test_uia_desktop_icons_found_without_missing_class_searches():
+    """Desktop icon names resolve via Progman -> SHELLDLL_DefView -> list items."""
+    viber = _Ctrl("Viber", "ListItemControl", (380, 493, 94, 87))
+    blender = _Ctrl("Blender 5.3", "ListItemControl", (380, 737, 94, 87))
+    listview = _Ctrl("Desktop", "ListControl", (0, 0, 1920, 1080), children=[viber, blender])
+    defview = _Ctrl("SHELLDLL_DefView", "PaneControl", (0, 0, 1920, 1080), children=[listview])
+    desktop = _Ctrl(
+        "Program Manager",
+        "PaneControl",
+        (0, 0, 1920, 1080),
+        children=[defview],
+        class_name="Progman",
+    )
+    other_button = _Ctrl("Save", "ButtonControl", (500, 300, 80, 30))
+    other_window = _Ctrl("Other Window", "WindowControl", (450, 250, 300, 200), children=[other_button])
+    tray = _Ctrl("Tray", "GroupControl", (0, 1020, 1920, 60), class_name="Shell_TrayWnd")
+    root = _Root(children=[other_window, desktop], tray=tray)
+    auto = _Auto(fg=other_window)
+    resolver = uia.UiaResolver()
+    display = (0.0, 0.0, 1920.0, 1080.0)
+
+    cands = resolver._candidates_sync(auto, root, "Viber", display=display, frame_w=1280, frame_h=720)
+    assert len(cands) == 1
+    assert cands[0].text == "Viber" and cands[0].control_type == "ListItemControl"
+    # Screen rect (380,493,94,87) -> frame center on a 1920x1080 display in 1280x720.
+    cx, cy = cands[0].center
+    assert abs(cx - 284.6667) < 0.01 and abs(cy - 357.6667) < 0.01
+
+    hit = resolver._find_sync(auto, root, "Blender", display=display, frame_w=1280, frame_h=720)
+    assert hit is not None and hit.text == "Blender 5.3"
+    assert abs(hit.center[0] - 284.6667) < 0.01 and abs(hit.center[1] - 520.3333) < 0.01
+    assert root.control_calls == 0
 
 
 def test_uia_ranking_skips_disabled_and_uses_help_description_and_focus():

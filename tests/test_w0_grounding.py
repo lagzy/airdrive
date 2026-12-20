@@ -29,7 +29,10 @@ class _FakeRoot:
         self._tray = tray
 
     def Control(self, **kwargs):
-        return self._tray
+        raise AssertionError("UIA optional-class Control search must not be used")
+
+    def GetChildren(self):
+        return [self._tray] if self._tray is not None else []
 
 
 class _FakeAuto:
@@ -58,8 +61,8 @@ def _row(name: str, x: float, y: float, w: float = 80.0, h: float = 30.0, aid: s
 def _resolver_with_fakes(monkeypatch, tray_rows, fg_rows, *, key=lambda: 4242):
     resolver = uia.UiaResolver()
     monkeypatch.setattr(resolver, "_foreground_key", key)
-    tray = SimpleNamespace(kind="tray")
-    fg = SimpleNamespace(kind="fg")
+    tray = SimpleNamespace(kind="tray", ClassName="Shell_TrayWnd")
+    fg = SimpleNamespace(kind="fg", ClassName="ForegroundWindow")
     calls: list[tuple[str, int, int, float]] = []
 
     def fake_walk(ctrl, max_depth, limit, budget):
