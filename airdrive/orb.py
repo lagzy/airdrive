@@ -1978,6 +1978,7 @@ class OrbWindow(QWidget):
     SIZE = 152
     BASE = 76.0
     RADIUS = 24.5
+    TRANSITION_S = 0.45
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1995,6 +1996,10 @@ class OrbWindow(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._state = "idle"
+        self._prev_state: str | None = None
+        self._prev_age = 0.0
+        self._prev_done_env = 0.0
+        self._transition = 1.0
         self._t = 0.0
         self._state_age = 0.0
         self._last_tick = time.monotonic()
@@ -2026,6 +2031,13 @@ class OrbWindow(QWidget):
 
     def set_state(self, state: str) -> None:
         key = _ORB_STATE_ALIASES.get(str(state or "").strip().lower(), "idle")
+        if key != self._state:
+            self._prev_state = self._state
+            self._prev_age = self._state_age
+            self._prev_done_env = (
+                self._done_envelope(self._state_age) if self._state == "done" else 0.0
+            )
+            self._transition = 0.0
         self._state = key
         self._state_age = 0.0
         self._flash_gen += 1
@@ -2036,15 +2048,17 @@ class OrbWindow(QWidget):
 
     def _finish_done_flash(self, gen: int) -> None:
         if gen == self._flash_gen and self._state == "done":
-            self._state = "idle"
-            self._state_age = 0.0
-            self.update()
+            self.set_state("idle")
 
     def set_preview_time(
         self, t: float, state_age: float | None = None, level: float | None = None
     ) -> None:
         """Freeze the animation clock for deterministic preview renders."""
         self._preview_time = float(t)
+        self._prev_state = None
+        self._prev_age = 0.0
+        self._prev_done_env = 0.0
+        self._transition = 1.0
         if state_age is not None:
             self._state_age = float(state_age)
         if level is not None:
@@ -2102,6 +2116,11 @@ class OrbWindow(QWidget):
         self._last_tick = now
         self._t += dt
         self._state_age += dt
+        if self._prev_state is not None:
+            self._transition = min(1.0, self._transition + dt / self.TRANSITION_S)
+            if self._transition >= 1.0:
+                self._prev_state = None
+                self._prev_done_env = 0.0
         self._step_level(now)
         self.update()
 
@@ -2251,17 +2270,50 @@ class OrbWindow(QWidget):
         else:
             level = self._level
         done_env = self._done_envelope(age) if state == "done" else 0.0
-        _paint_fluid_orb(
-            p,
-            state=state,
-            t=t,
-            age=age,
-            level=level,
-            cx=cx,
-            cy=cy,
-            R=R,
-            done_env=done_env,
-        )
+        prev = self._prev_state
+        if prev is not None and self._transition < 1.0:
+            # Fluid state change: paint the previous liquid fully, then dissolve
+            # the new state over it with smoothstep opacity.
+            _paint_fluid_orb(
+                p,
+                state=prev,
+                t=t,
+                age=self._prev_age,
+                level=level,
+                cx=cx,
+                cy=cy,
+                R=R,
+                done_env=self._prev_done_env,
+            )
+            k = max(0.0, min(1.0, self._transition))
+            blend = k * k * (3.0 - 2.0 * k)
+            if blend > 0.0:
+                p.save()
+                p.setOpacity(blend)
+                _paint_fluid_orb(
+                    p,
+                    state=state,
+                    t=t,
+                    age=age,
+                    level=level,
+                    cx=cx,
+                    cy=cy,
+                    R=R,
+                    done_env=done_env,
+                )
+                p.restore()
+        else:
+            _paint_fluid_orb(
+                p,
+                state=state,
+                t=t,
+                age=age,
+                level=level,
+                cx=cx,
+                cy=cy,
+                R=R,
+                done_env=done_env,
+            )
         p.end()
 
 

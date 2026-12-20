@@ -3,8 +3,8 @@
 The orb is a glassy sphere filled with overlapping colour currents that flow on
 Lissajous paths (no orbiting particles/asteroids and no rings around the orb).
 Its silhouette gently morphs like a liquid drop. In the listening state real
-microphone level drives the swell, surface wobble, brightness and internal
-sound-wave ribbons through :func:`paint_orb`.
+microphone level drives the swell, surface wobble, light bloom and colour
+brightness through :func:`paint_orb`.
 """
 from __future__ import annotations
 
@@ -66,7 +66,6 @@ class _OrbSpec:
     core_alpha: int
     phase_boost: float = 1.0
     swell: float = 0.0
-    wave: bool = False
 
 
 def _spec(state: str, level: float) -> _OrbSpec:
@@ -84,7 +83,6 @@ def _spec(state: str, level: float) -> _OrbSpec:
             core="#b8f6ff",
             core_alpha=int(64 + 52 * lv),
             swell=0.045 * lv,
-            wave=True,
         )
     if state == "processing":
         return _OrbSpec(
@@ -190,39 +188,6 @@ def _liquid_path(cx: float, cy: float, R: float, t: float, spec: _OrbSpec) -> QP
     return path
 
 
-def _paint_sound_waves(p: QPainter, cx: float, cy: float, R: float, t: float, level: float) -> None:
-    """Soft internal liquid wave ribbons driven by real microphone level."""
-    lv = _clamp(level)
-    for w in range(3):
-        y_mid = cy + R * (-0.46 + 0.46 * w) + R * 0.045 * math.sin(t * 1.4 + w * 1.3)
-        amp = R * (0.032 + 0.150 * lv) * (0.78 + 0.22 * math.sin(t * 2.2 + w * 0.9))
-        phase = t * 2.1 + w * 1.9
-        path = QPainterPath()
-        pts = 34
-        for j in range(pts):
-            u = j / float(pts - 1)
-            x = cx + (u * 2.0 - 1.0) * R * 1.16
-            y = (
-                y_mid
-                + math.sin(u * 2.0 * math.pi * 1.35 + phase) * amp
-                + math.sin(u * 2.0 * math.pi * 2.2 - phase * 0.55 + w * 0.8) * amp * 0.34
-            )
-            if j == 0:
-                path.moveTo(x, y)
-            else:
-                path.lineTo(x, y)
-        alpha = int((22 + 118 * lv) * (0.82 + 0.18 * math.sin(t * 2.7 + w * 1.1)))
-        alpha = max(0, min(210, alpha))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        # soft wide halo + crisp thin liquid highlight
-        p.setPen(QPen(_c("#d8fbff", int(alpha * 0.25)), R * 0.18, Qt.PenStyle.SolidLine,
-                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawPath(path)
-        p.setPen(QPen(_c("#f2feff" if w == 1 else "#a9f5ff", alpha), R * 0.052, Qt.PenStyle.SolidLine,
-                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawPath(path)
-
-
 def paint_orb(
     p: QPainter,
     *,
@@ -293,6 +258,18 @@ def paint_orb(
         p.setBrush(QBrush(grad))
         p.drawEllipse(QPointF(fx, fy), rr, rr)
 
+    # listening: soft internal light bloom that expands/brightens with the
+    # real microphone level (no white wave lines or rings)
+    if state == "listening":
+        bloom_r = R * (0.42 + 0.48 * sound)
+        bloom = QRadialGradient(QPointF(cx, cy - R * 0.04), bloom_r)
+        bloom.setColorAt(0.0, _c("#ecfeff", int(30 + 78 * sound)))
+        bloom.setColorAt(0.46, _c("#63e3ff", int(18 + 48 * sound)))
+        bloom.setColorAt(1.0, _c("#4fe0ff", 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(bloom))
+        p.drawEllipse(QPointF(cx, cy), bloom_r, bloom_r)
+
     # drifting liquid sheen inside the sphere
     shx = cx + R * 0.34 * math.cos(t * spec.flow * 0.48 + 0.7)
     shy = cy + R * 0.28 * math.sin(t * spec.flow * 0.56 + 1.1)
@@ -317,9 +294,6 @@ def paint_orb(
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QBrush(core))
     p.drawEllipse(QPointF(cx, cy + R * 0.08), core_r, core_r)
-
-    if spec.wave:
-        _paint_sound_waves(p, cx, cy, R, t, sound)
 
     # depth toward the glass rim
     shade = QRadialGradient(QPointF(cx - R * 0.20, cy - R * 0.24), R * 1.62)

@@ -58,6 +58,39 @@ def test_fluid_orb_states_render_without_outer_rings(qapp):
             assert ((img.pixel(x, y) >> 24) & 0xFF) == 0, (state, i)
 
 
+def test_orb_state_transition_blends_old_and_new(qapp):
+    orb = OrbWindow()
+    orb.set_state("idle")
+    orb.set_preview_time(1.7)
+    old = orb.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    orb.set_state("working")
+    assert orb._prev_state == "idle" and orb._transition == 0.0
+    orb._transition = 0.5
+    mid = orb.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    orb._transition = 1.0
+    new = orb.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    old_px, mid_px, new_px = _pixels(old), _pixels(mid), _pixels(new)
+    assert sum(1 for a, b in zip(mid_px, old_px) if a != b) > 300
+    assert sum(1 for a, b in zip(mid_px, new_px) if a != b) > 300
+    assert sum(1 for a, b in zip(old_px, new_px) if a != b) > 500
+    orb.close()
+    orb.deleteLater()
+
+    orb2 = OrbWindow()
+    orb2.set_state("idle")
+    orb2.set_state("working")
+    orb2._transition = 0.0
+    orb2._last_tick = time.monotonic() - 0.03
+    orb2._tick()
+    assert 0.0 < orb2._transition < 1.0
+    orb2._transition = 0.99
+    orb2._last_tick = time.monotonic() - 0.1
+    orb2._tick()
+    assert orb2._prev_state is None and orb2._transition == 1.0
+    orb2.close()
+    orb2.deleteLater()
+
+
 def test_listening_orb_reacts_to_real_level(qapp):
     calm = _render("listening", t=1.7, level=0.0)
     loud = _render("listening", t=1.7, level=0.85)
