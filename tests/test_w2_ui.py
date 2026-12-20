@@ -687,6 +687,65 @@ def test_airdrive_ui_signal_wiring_with_fake_bridge_and_engine(qapp, ui):
     assert callable(getattr(ui, "copy_diagnostics_to_clipboard", None))
 
 
+def test_settings_dialog_has_no_horizontal_overflow_and_ignores_closed_combo_wheel(qapp):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    dlg = SettingsDialog()
+    try:
+        dlg.show()
+        for _ in range(8):
+            qapp.processEvents()
+        assert dlg._content.width() <= dlg._scroll.viewport().width()
+        assert dlg._scroll.horizontalScrollBar().maximum() == 0
+        # Long option labels are elided by PorcelainCombo rather than widening
+        # the settings content and introducing horizontal scrolling.
+        assert dlg.adaptive_routing_combo.minimumSizeHint().width() <= 100
+        assert dlg.adaptive_routing_combo.width() <= dlg._scroll.viewport().width()
+
+        combo = dlg.adaptive_routing_combo
+        combo.set_value("true")
+        before = combo.currentIndex()
+        scroll_before = dlg._scroll.verticalScrollBar().value()
+        event = QWheelEvent(
+            QPointF(20, 18),
+            QPointF(100, 100),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(combo, event)
+        for _ in range(4):
+            qapp.processEvents()
+        assert combo.currentIndex() == before
+        assert dlg._scroll.horizontalScrollBar().value() == 0
+        assert dlg._scroll.verticalScrollBar().value() > scroll_before
+
+        # Same protection for the planner model combo.
+        model = dlg.model_combo
+        model_before = model.value()
+        model_event = QWheelEvent(
+            QPointF(20, 18),
+            QPointF(100, 100),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(model, model_event)
+        qapp.processEvents()
+        assert model.value() == model_before
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
 def test_history_dialog_long_tokens_clip_and_header_footer_stay_pinned(qapp):
     from PySide6.QtCore import QPoint
 

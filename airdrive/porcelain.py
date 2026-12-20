@@ -49,6 +49,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QApplication,
     QComboBox,
     QDialog,
     QFrame,
@@ -837,6 +838,13 @@ class PorcelainCombo(QComboBox):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Long option labels are painted elided; don't let QComboBox's default
+        # longest-item sizeHint widen the Settings dialog or its scroll content.
+        self.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.setMinimumContentsLength(8)
+        self.setMinimumWidth(0)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         for label, value in items:
             self.addItem(label, value)
@@ -879,6 +887,37 @@ class PorcelainCombo(QComboBox):
         idx = self.findData(value)
         if idx >= 0:
             self.setCurrentIndex(idx)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(140, 36)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(80, 36)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        # Never let a closed combo box change its selection when the user is
+        # wheel-scrolling the Settings page (or resting the pointer on a field).
+        # Let the wheel event propagate to the enclosing scroll area instead.
+        try:
+            popup_open = bool(self.view().isVisible())
+        except Exception:
+            popup_open = False
+        if not popup_open:
+            # Explicitly forward to the enclosing settings scroll area so the
+            # page scrolls under the pointer instead of changing the value.
+            parent = self.parentWidget()
+            while parent is not None and not isinstance(parent, QScrollArea):
+                parent = parent.parentWidget()
+            if parent is not None:
+                try:
+                    QApplication.sendEvent(parent.viewport(), event)
+                    event.accept()
+                    return
+                except Exception:
+                    pass
+            event.ignore()
+            return
+        super().wheelEvent(event)
 
     def enterEvent(self, event) -> None:  # noqa: N802
         super().enterEvent(event)
