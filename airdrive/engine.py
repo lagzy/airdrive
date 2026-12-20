@@ -1408,6 +1408,7 @@ class AirDriveEngine:
 
     def _local_fail(self, message: str) -> None:
         msg = " ".join(str(message or "Something went wrong.").split())[:400] or "Something went wrong."
+        self._log(f"local task failed: {msg}")
         try:
             self.bridge.error.emit(msg)
         except Exception:
@@ -2086,6 +2087,14 @@ class AirDriveEngine:
             if parsed.kind == "instant":
                 if mode == "guide":
                     return False  # Guide answers/teaches with the planner
+                intent = parsed.intent
+                if intent is not None and intent.kind == "open":
+                    try:
+                        open_targets.resolve_target(intent.text)
+                    except open_targets.OpenTargetNotFound:
+                        # Unlisted app: let the planner open it through the
+                        # Start menu/launcher instead of failing locally.
+                        return False
                 if self._numbers_active():
                     self._clear_numbers()
                 return await self._handle_instant(parsed, mode)

@@ -356,7 +356,7 @@ def test_open_targets_resolution(tmp_path, monkeypatch):
     file_path.write_text("hi", encoding="utf-8")
     with pytest.raises(open_targets.OpenTargetError):
         open_targets.resolve_target(str(file_path))
-    with pytest.raises(open_targets.OpenTargetError):
+    with pytest.raises(open_targets.OpenTargetNotFound):
         open_targets.resolve_target("definitely-not-an-installed-app-xyz")
 
     launched: list[str] = []
@@ -366,6 +366,23 @@ def test_open_targets_resolution(tmp_path, monkeypatch):
     launched.clear()
     spec = open_targets.open_target("browser")
     assert spec.kind == "url" and len(launched) == 1 and launched[0].startswith("http")
+
+
+def test_paint_and_krita_resolve_through_command_lookup(monkeypatch):
+    def fake_which(cmd):
+        if cmd in ("mspaint", "mspaint.exe"):
+            return r"C:\Users\example\AppData\Local\Microsoft\WindowsApps\mspaint.exe"
+        if cmd in ("krita", "krita.exe"):
+            return r"C:\Program Files\Krita (x64)\bin\krita.exe"
+        return None
+
+    monkeypatch.setattr(open_targets.shutil, "which", fake_which)
+    for name in ("Microsoft Paint", "ms paint", "mspaint", "paint"):
+        spec = open_targets.resolve_target(name)
+        assert spec.kind == "app" and spec.label == "Microsoft Paint"
+        assert spec.target.endswith("mspaint.exe")
+    spec = open_targets.resolve_target("Krita")
+    assert spec.kind == "app" and spec.label == "Krita" and spec.target.endswith("krita.exe")
 
 
 # ------------------------------------------------------------------ settings

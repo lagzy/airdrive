@@ -27,6 +27,7 @@ from airdrive.core.open_links import SCHEME, link_error
 
 __all__ = [
     "OpenTargetError",
+    "OpenTargetNotFound",
     "LaunchSpec",
     "open_target",
     "foreground_app_name",
@@ -36,6 +37,14 @@ __all__ = [
 
 class OpenTargetError(RuntimeError):
     """A plain-language reason the target could not be opened."""
+
+
+class OpenTargetNotFound(OpenTargetError):
+    """The requested app/folder name is not known or installed here.
+
+    Callers may let their planner try an alternative (for example opening it
+    through the Start menu) instead of surfacing a hard local error.
+    """
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,7 @@ class _AppDef:
     shell: str = ""  # ShellExecute target (URI/alias) when no exe exists
     uwp: str = ""  # PackageFamily!AppId
     lnk_names: tuple[str, ...] = ()
+    cmds: tuple[str, ...] = ()  # allow-listed command names resolved on PATH
 
 
 # Every allowed Windows app. Names are matched after the alias table below.
@@ -118,6 +128,23 @@ _APPS: dict[str, _AppDef] = {
         shell="calc.exe",
         uwp="Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
         lnk_names=("Calculator",),
+    ),
+    "paint": _AppDef(
+        "Microsoft Paint",
+        shell="mspaint.exe",
+        uwp="Microsoft.Paint_8wekyb3d8bbwe!App",
+        lnk_names=("Paint", "Microsoft Paint"),
+        cmds=("mspaint", "mspaint.exe"),
+    ),
+    "krita": _AppDef(
+        "Krita",
+        exes=(
+            ("ProgramFiles", "Krita (x64)/bin/krita.exe"),
+            ("ProgramFiles(x86)", "Krita (x86)/bin/krita.exe"),
+            ("ProgramFiles", "Krita/bin/krita.exe"),
+        ),
+        lnk_names=("Krita", "Krita (x64)"),
+        cmds=("krita", "krita.exe"),
     ),
     "notes": _AppDef("Notepad", shell="notepad.exe", lnk_names=("Notepad",)),
     "notepad": _AppDef("Notepad", shell="notepad.exe", lnk_names=("Notepad",)),
@@ -207,6 +234,12 @@ _ALIASES = {
     "microsoft excel": "excel",
     "microsoft teams": "teams",
     "windows calculator": "calculator",
+    "microsoft paint": "paint",
+    "ms paint": "paint",
+    "mspaint": "paint",
+    "paint (microsoft)": "paint",
+    "krita x64": "krita",
+    "krita (x64)": "krita",
     "safari": "browser",
     "web browser": "browser",
     "default browser": "browser",
@@ -332,6 +365,12 @@ def _existing_file(path: Path) -> bool:
 
 
 def _find_exe(defn: _AppDef) -> str | None:
+    # Allow-listed command names first: Windows App Execution Aliases such as
+    # mspaint are resolved dynamically from PATH instead of a hardcoded path.
+    for cmd in defn.cmds:
+        hit = shutil.which(cmd)
+        if hit:
+            return hit
     if sys.platform.startswith("linux"):
         for exe_name in _LINUX_APP_EXES.get(defn.label, ()):
             hit = shutil.which(exe_name)
@@ -529,7 +568,7 @@ def resolve_target(text: str) -> LaunchSpec:
     lnk = _start_menu_match((raw, key))
     if lnk:
         return LaunchSpec("app", Path(lnk).stem, lnk)
-    raise OpenTargetError(f'I could not find an app or folder named "{raw}".')
+    raise OpenTargetNotFound(f'I could not find an app or folder named "{raw}".')
 
 
 def open_target(text: str) -> LaunchSpec:
@@ -548,8 +587,8 @@ def open_target(text: str) -> LaunchSpec:
             _shell_open(spec.target[6:])
         elif spec.target.lower().endswith(".lnk"):
             _shell_open(spec.target)
-        elif spec.target.lower() in {"explorer.exe", "calc.exe", "notepad.exe", "ms-settings:",
-                                    "microsoft.windows.camera:"}:
+        elif spec.target.lower() in {"explorer.exe", "calc.exe", "notepad.exe", "mspaint.exe",
+                                    "ms-settings:", "microsoft.windows.camera:"}:
             _shell_open(spec.target)
         else:
             _spawn_detached([spec.target])

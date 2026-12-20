@@ -296,6 +296,8 @@ Exact phrases work immediately under Drive/Dry-run/Guide without calling a model
 | `point to the Save button` / `highlight Close` | OCR then UI Automation; a unique target gets an arrow or highlight box |
 | `click 3` / `click number three` | Clicks the verified numbered control |
 
+`open <name>` resolves allow-listed command names on `PATH` first (for example `mspaint` or `krita`), then standard installs, Start Menu shortcuts, and packaged Windows apps. If a name cannot be resolved locally, the request falls through to the planner instead of failing as a local error.
+
 Workflows save a short local script once and replay it with no model call (voice `list` and `run`; typed-only `save` and `delete`):
 
 ```text
@@ -465,7 +467,7 @@ Dependencies are pinned in `requirements.txt`. `dxcam==0.3.0` is a Windows-only 
 
 Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_voice.py`, `tests/test_airdrive_partial_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_pi_harness_parity.py`, `tests/test_airdrive_pi_speed2.py`, `tests/test_airdrive_engine_parity.py`, `tests/test_airdrive_capsule.py`, `tests/test_airdrive_overlay_parity.py`, `tests/test_airdrive_capture_parity.py`, `tests/test_airdrive_dxcam.py`, `tests/test_airdrive_stt_speed.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, adaptive voice endpointing and partial fast paths, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, the Control Capsule UI, overlay underlines/ink/drawing counts, capture gating and DXGI fallback, STT/proxy connection reuse and request limits, Pi prompts/steering/tool batching/prompt cache/terminate, Pi models config, secret scrubbing, grounding tools, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
 
-On Windows, the current local suite reports **165 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
+On Windows, the current local suite reports **167 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
 
 ## Credits and license
 

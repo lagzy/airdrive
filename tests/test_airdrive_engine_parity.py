@@ -99,6 +99,33 @@ def test_local_screenshot_is_refused_in_guide_mode(monkeypatch):
     assert called == []
 
 
+def test_unlisted_local_open_falls_through_to_planner(monkeypatch):
+    from types import SimpleNamespace
+
+    engine = _engine()
+    engine._bootstrap_ok = True
+    engine.mode = "drive"
+    engine._shutdown_requested = False
+    called: list[str] = []
+
+    async def instant(parsed, mode):
+        called.append(mode)
+        return True
+
+    engine._handle_instant = instant
+    parsed = SimpleNamespace(
+        kind="instant", intent=SimpleNamespace(kind="open", text="Some Unlisted App")
+    )
+    monkeypatch.setattr(engine_mod.fastpath, "parse_local", lambda *args, **kwargs: parsed)
+    monkeypatch.setattr(
+        engine_mod.open_targets,
+        "resolve_target",
+        lambda text: (_ for _ in ()).throw(engine_mod.open_targets.OpenTargetNotFound("not found")),
+    )
+    assert asyncio.run(engine._try_local_task("open Some Unlisted App", from_voice=True)) is False
+    assert called == []
+
+
 def test_task_body_falls_back_to_pi_when_local_returns_false(monkeypatch):
     engine = _engine()
     calls: list[tuple] = []
