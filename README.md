@@ -338,14 +338,14 @@ Choose Cohere, Parakeet, or GigaAM for speech that stays on the PC. Exact local 
 
 ### Local speech-to-text
 
-Choose the engine in **Settings → Speech-to-text model (local)**. The installer defaults to Parakeet; switch any time.
+Choose the engine in **Settings → Speech-to-text model**. The installer defaults to Parakeet; switch any time.
 
 | Engine | Runtime model | Size | Notes |
 | --- | --- | --- | --- |
 | **Parakeet** | `parakeet-tdt-0.6b-v2-int8` | ~631 MB | NVIDIA Parakeet TDT 0.6B v2 int8 via sherpa-onnx; fast and light (installer default) |
 | **Cohere** | `cohere-transcribe-2.0-int8` | ~2.1 GB | Cohere Transcribe 2.0 full int8; most accurate, slower to load |
 | **GigaAM** | `gigaam-v4-rnnt-int8` | ~244 MB | GigaAM-v4 RNN-T int8 via onnxruntime; Russian + English |
-| **MiMo** | `mimo-v2.6-flash` | cloud | MiMo v2.6 Flash audio model via OpenCode Go; no local weights (the one cloud STT option) |
+| **MiMo** | `mimo-v2.6-pro` | cloud | MiMo v2.6 Pro audio model via OpenCode Go; no local weights (the one cloud STT option). Uses a verbatim desktop/technical-vocabulary prompt and appends the `stt_language` hint from `config.toml` when set (`en` by default; `ru` for Russian; empty = auto). Reasoning is kept off: on Go, thinking-enabled streams were slower and sometimes empty/runaway, and effort-based thinking added seconds without improving accuracy. |
 
 Download a local model later with:
 
@@ -399,6 +399,7 @@ Pi switches model and thinking level per task; the planner connects through an O
 | `Ctrl + Space` does nothing | Another app owns the shortcut | On Windows use `Ctrl + Shift + Space`; AirDrive falls back automatically. On Linux check the log for an X11 `XGrabKey` error and confirm you are in an Xorg session. |
 | Model switch seems ignored mid-task | Speech service restarts are queued | It applies after the current task finishes; Cohere takes longer to reload. |
 | MiMo returns stray text or no transcript; PTT never finishes while held | Dead microphone endpoint delivering digital silence, or a stale build with silence auto-end | Settings → Microphone should be **Auto** (or pick a working input). AirDrive logs `voice mic: #…` to `~/.airdrive/airdrive.log`; PTT now holds until key release and silent audio is skipped before any cloud STT call. |
+| MiMo misheard a technical word, or transcribes Russian as English | Wrong MiMo tier or missing language hint | AirDrive uses **MiMo v2.6 Pro** with the domain prompt and `config.toml`'s `stt_language` hint. Ensure `stt_language` matches the language you speak (`en`, `ru`, or empty for auto-detect). Thinking/reasoning modes are intentionally off — they were slower and less accurate in testing. |
 | Auto-talk finalizes while thinking mid-sentence | Thinking pause exceeded the endpoint window, or a stale build with the old 0.5 s cutoff | Current builds wait 2.2 s normally and 4.5 s after an unfinished partial (e.g. “draw a…”), merging resumed speech into one utterance. |
 | Agent refuses a click or says it could not locate a control | Duplicate or changed screen targets fail closed by design | Use `show numbers` and `click N`, or restate the exact visible label. |
 | Keyboard action skipped with a focus warning | AirDrive's own panel had focus | Click the target app first, then retry. |
@@ -464,7 +465,7 @@ Dependencies are pinned in `requirements.txt`. `dxcam==0.3.0` is a Windows-only 
 
 Test suite: `tests/test_airdrive_fastpath.py`, `tests/test_airdrive_voice.py`, `tests/test_airdrive_partial_fastpath.py`, `tests/test_airdrive_pi.py`, `tests/test_airdrive_pi_harness_parity.py`, `tests/test_airdrive_pi_speed2.py`, `tests/test_airdrive_engine_parity.py`, `tests/test_airdrive_capsule.py`, `tests/test_airdrive_overlay_parity.py`, `tests/test_airdrive_capture_parity.py`, `tests/test_airdrive_dxcam.py`, `tests/test_airdrive_stt_speed.py`, `tests/test_airdrive_linux.py`, and `tests/test_airdrive_linux_x11.py` cover local parsing, workflows, adaptive voice endpointing and partial fast paths, OCR/UIA matching and Tesseract parsing, settings, safety-gate behavior, the Control Capsule UI, overlay underlines/ink/drawing counts, capture gating and DXGI fallback, STT/proxy connection reuse and request limits, Pi prompts/steering/tool batching/prompt cache/terminate, Pi models config, secret scrubbing, grounding tools, Linux platform helpers, and real Debian X11/Tesseract/XTEST/hotkey integration under Xvfb.
 
-On Windows, the current local suite reports **162 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
+On Windows, the current local suite reports **165 passed, 5 skipped** (3 Linux/X11-only tests and 2 opt-in dxcam tests).
 
 ## Credits and license
 

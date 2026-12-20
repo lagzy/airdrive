@@ -309,10 +309,10 @@ def test_local_decider_partial_verdicts_and_endpoint_tuning():
 
 
 def test_early_transcription_skips_mimo_cloud_unless_explicitly_on():
-    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-flash", stt_early="auto")) is False
-    assert early_enabled(SimpleNamespace(stt="whisper-local", stt_model="mimo-v2.6-flash", stt_early="auto")) is False
-    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-flash", stt_early="on")) is True
-    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-flash", stt_early="off")) is False
+    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-pro", stt_early="auto")) is False
+    assert early_enabled(SimpleNamespace(stt="whisper-local", stt_model="mimo-v2.6-pro", stt_early="auto")) is False
+    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-pro", stt_early="on")) is True
+    assert early_enabled(SimpleNamespace(stt="whisper-local:mimo-v2.6-pro", stt_early="off")) is False
     assert early_enabled(SimpleNamespace(stt="whisper-local:parakeet-tdt-0.6b-v2-int8", stt_early="auto")) is True
 
 
@@ -409,8 +409,79 @@ def test_mimo_preprocess_rejects_silence_and_normalizes_speech(monkeypatch):
 
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key")
     engine = object.__new__(server.STTEngine)
-    engine.model_name = "mimo-v2.6-flash"
+    engine.model_name = "mimo-v2.6-pro"
     text, seconds = engine._transcribe_mimo(_wav(_silence(0.5)))
     assert text == ""
     assert seconds == 0.0
     assert engine.last_stats["rms"] == 0.0
+
+
+def test_mimo_prompt_includes_domain_vocabulary_and_language_hint():
+    server = _load_server_module()
+    base = server.MIMO_PROMPT
+    for term in ("AirDrive", "OpenCode Go", "MiMo", "GitHub", "Microsoft Paint", "Krita", "pytest", "API key"):
+        assert term in base
+    assert "verbatim" in base
+    assert server.mimo_prompt("") == base
+    assert server.mimo_prompt("auto") == base
+    assert server.mimo_prompt("xx") == base
+    en = server.mimo_prompt("en-US")
+    assert en.startswith(base)
+    assert "The spoken language is English" in en and "transcribe the English speech" in en
+    ru = server.mimo_prompt("ru")
+    assert ru.startswith(base) and "Russian" in ru and "Cyrillic" in ru
+
+
+def test_mimo_transcription_sends_pro_model_domain_prompt_and_language(monkeypatch):
+    server = _load_server_module()
+
+    class Resp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"Open Paint."}}]}'
+            yield "data: [DONE]"
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def stream(self, method, url, json=None, headers=None):
+            self.calls.append({"method": method, "url": url, "json": json, "headers": headers})
+            return Resp()
+
+    client = FakeClient()
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key")
+    monkeypatch.setattr(server, "_mimo_client", lambda: client)
+    engine = object.__new__(server.STTEngine)
+    engine.model_name = "mimo-v2.6-pro"
+    engine.last_stats = {}
+    pcm = _chunk(0.4)
+    text, _ = engine._transcribe_mimo(_wav(pcm), "en")
+    assert text == "Open Paint."
+    assert len(client.calls) == 1
+    call = client.calls[0]
+    payload = call["json"]
+    assert payload["model"] == "mimo-v2.6-pro"
+    assert payload["reasoning_effort"] == "none"
+    assert payload["thinking"] == {"type": "disabled"}
+    prompt = payload["messages"][0]["content"][1]["text"]
+    assert prompt == server.mimo_prompt("en")
+    assert call["headers"]["Authorization"] == "Bearer test-key"
+
+
+def test_mimo_transcribe_passes_language_raw_and_does_not_default_auto_to_en():
+    server = _load_server_module()
+    engine = object.__new__(server.STTEngine)
+    engine.engine = "mimo"
+    seen = []
+    engine._transcribe_mimo = lambda wav, language: (seen.append(language) or ("ok", 0.0))
+    assert engine.transcribe(b"wav", "") == ("ok", 0.0)
+    assert engine.transcribe(b"wav", "en") == ("ok", 0.0)
+    assert seen == ["", "en"]

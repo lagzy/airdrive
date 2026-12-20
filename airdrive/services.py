@@ -9,7 +9,7 @@ The STT engine/model is chosen at start with AIRDRIVE_STT_ENGINE/AIRDRIVE_STT_MO
   cohere   -> Cohere Transcribe 2.0 full int8 (2.15 GB, ~19 s load)
   parakeet -> NVIDIA Parakeet TDT 0.6B v2 int8 (fast, light)
   gigaam   -> GigaAM-v4 RNN-T e2e int8, ru+en (onnxruntime, ~242 MB, ~2 s load)
-  mimo     -> MiMo v2.6 Flash audio model via OpenCode Go cloud (no local
+  mimo     -> MiMo v2.6 Pro audio model via OpenCode Go cloud (no local
               weights; auto language, native script; ~2-3 s per request)
 """
 from __future__ import annotations

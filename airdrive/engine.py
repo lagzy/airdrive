@@ -90,9 +90,9 @@ STT_MODELS = {
     },
     "mimo": {
         "engine": "mimo",
-        "model": "mimo-v2.6-flash",
-        "spec": "whisper-local:mimo-v2.6-flash",
-        "label": "MiMo v2.6 Flash (cloud, OpenCode Go)",
+        "model": "mimo-v2.6-pro",
+        "spec": "whisper-local:mimo-v2.6-pro",
+        "label": "MiMo v2.6 Pro (cloud, OpenCode Go)",
     },
 }
 

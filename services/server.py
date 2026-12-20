@@ -6,8 +6,8 @@
    Engines: Cohere Transcribe 2.0 full int8 (AIRDRIVE_STT_ENGINE=cohere, default);
    Parakeet TDT 0.6B v2 int8 (AIRDRIVE_STT_ENGINE=parakeet);
    GigaAM-v4 RNN-T e2e int8, ru+en (AIRDRIVE_STT_ENGINE=gigaam, onnxruntime);
-   MiMo v2.6 Flash audio-native chat model via OpenCode Go cloud
-   (AIRDRIVE_STT_ENGINE=mimo; auto language, no local weights).
+   MiMo v2.6 Pro audio-native chat model via OpenCode Go cloud
+   (AIRDRIVE_STT_ENGINE=mimo; uses request language hint or auto, no local weights).
 2. OpenCode Go proxy 127.0.0.1:8179 — forwards /v1/chat/completions to
    https://opencode.ai/inference/go/openai/v1 injecting the Authorization
    header, a stable x-opencode-session id and our own User-Agent, which the
@@ -28,13 +28,41 @@ STT_PORT = int(os.environ.get("AIRDRIVE_STT_PORT", "8178"))
 PROXY_PORT = int(os.environ.get("AIRDRIVE_PROXY_PORT", "8179"))
 GO_BASE = "https://opencode.ai/inference/go/openai/v1"
 SESSION_ID = "airdrive-" + uuid.uuid4().hex[:32]
-# Simple literal-transcription prompt for MiMo: a "native script / never
-# transliterate" addendum was found to hurt accuracy by provoking script
-# guessing, so the wording stays deliberately minimal.
+# MiMo's audio-native chat model transcribes most accurately with explicit
+# verbatim rules and the desktop/technical vocabulary this assistant hears.
+# A compact vocabulary list fixes capitalization/spelling (AirDrive, Paint,
+# GitHub, PyTest, MiMo) without the over-biasing seen when chain-of-thought is
+# enabled. Language hints are appended only when the request names one
+# (LocalWhisper sends config.toml's stt_language, "en" by default; an empty
+# value stays auto-detect).
 MIMO_PROMPT = (
-    "Transcribe this audio exactly as spoken, in the language spoken. "
-    "Return only the transcription text: no explanations, labels, or quotes."
+    "You are a precise speech-to-text engine for a desktop voice assistant. "
+    "Transcribe the audio verbatim in the language actually spoken; never translate or transliterate. "
+    "Preserve technical terms, product names, code identifiers, and commands exactly as said. "
+    "Vocabulary: AirDrive, OpenCode Go, Jev, Freefall, MiMo, Parakeet, GitHub, Chrome, "
+    "Microsoft Paint, Krita, Python, pytest, API key, MCP, CUDA. "
+    "Do not add, omit, summarize, or correct words. Output only the transcript with no quotes, labels, or commentary."
 )
+_MIMO_LANGUAGE_NAMES = {
+    "en": "English", "ru": "Russian", "de": "German", "fr": "French", "es": "Spanish",
+    "it": "Italian", "pt": "Portuguese", "uk": "Ukrainian", "pl": "Polish", "tr": "Turkish",
+    "zh": "Chinese", "ja": "Japanese", "ko": "Korean", "ar": "Arabic", "hi": "Hindi", "nl": "Dutch",
+}
+
+
+def mimo_prompt(language: str = "") -> str:
+    """Base MiMo transcription prompt plus a language hint when known."""
+    raw = str(language or "").strip().lower().replace("_", "-").split("-", 1)[0]
+    if raw in ("", "auto", "detect") or raw not in _MIMO_LANGUAGE_NAMES:
+        return MIMO_PROMPT
+    name = _MIMO_LANGUAGE_NAMES[raw]
+    if raw == "en":
+        hint = " The spoken language is English; transcribe the English speech in English."
+    elif raw == "ru":
+        hint = " The spoken language is Russian; transcribe the Russian speech in Cyrillic Russian."
+    else:
+        hint = f" The spoken language is {name}; transcribe the {name} speech in {name}."
+    return MIMO_PROMPT + hint
 _MIMO_CLIENT = None
 _MIMO_CLIENT_LOCK = threading.Lock()
 _PROXY_CLIENT = None
@@ -121,7 +149,7 @@ class STTEngine:
             "cohere": "cohere-transcribe-2.0-int8",
             "parakeet": "parakeet-tdt-0.6b-v2-int8",
             "gigaam": "gigaam-v4-rnnt-int8",
-            "mimo": "mimo-v2.6-flash",
+            "mimo": "mimo-v2.6-pro",
         }.get(self.engine, "cohere-transcribe-2.0-int8")
         self.model_name = os.environ.get("AIRDRIVE_STT_MODEL", default_model)
         self.device = "cpu"
@@ -224,7 +252,7 @@ class STTEngine:
             f"threads={threads} in {time.perf_counter()-t0:.1f}s")
 
     def _load_mimo(self):
-        """MiMo v2.6 Flash (audio-native chat model) via OpenCode Go cloud.
+        """MiMo v2.6 Pro (audio-native chat model) via OpenCode Go cloud.
 
         No local weights: each transcription is a chat-completions request
         with the WAV as an input_audio data URL and reasoning disabled (the
@@ -250,8 +278,12 @@ class STTEngine:
             pass
 
     def _transcribe_mimo(self, wav_bytes: bytes, language: str = "") -> tuple[str, float]:
-        """Full-context transcription by mimo-v2.6-flash on OpenCode Go.
-        Auto-detects the spoken language (RU/EN alike); `language` ignored."""
+        """Full-context transcription by mimo-v2.6-pro on OpenCode Go.
+
+        Uses the domain/literal prompt plus a language hint when `language` is
+        known; empty means auto-detect. Reasoning stays off: on OpenCode Go,
+        thinking-enabled streams were slower and sometimes empty/runaway, and
+        reasoning_effort added 2-10 s without improving WER in evaluation."""
         import base64
         import httpx
         key = (os.environ.get("OPENCODE_GO_API_KEY")
@@ -286,8 +318,12 @@ class STTEngine:
             log(f"STT mimo audio prep failed: {type(exc).__name__}: {exc}")
             return "", 0.0
         data_url = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
+        # Reasoning is deliberately off: verified on OpenCode Go that
+        # thinking-enabled streams could burn tokens and return empty, and
+        # effort-based runs added seconds (sometimes extra words) without
+        # improving transcription accuracy.
         payload = {
-            "model": self.model_name or "mimo-v2.6-flash",
+            "model": self.model_name or "mimo-v2.6-pro",
             "stream": True,
             "temperature": 0,
             "max_completion_tokens": 2048,
@@ -298,7 +334,7 @@ class STTEngine:
                 "content": [
                     {"type": "input_audio",
                      "input_audio": {"data": data_url, "format": "wav"}},
-                    {"type": "text", "text": MIMO_PROMPT},
+                    {"type": "text", "text": mimo_prompt(language)},
                 ],
             }],
         }
@@ -460,12 +496,14 @@ class STTEngine:
         return text.strip(), time.perf_counter() - t0
 
     def transcribe(self, wav_bytes: bytes, language: str) -> tuple[str, float]:
-        lang = (language or "en").strip() or "en"
+        raw = (language or "").strip()
         if self.engine == "mimo":
             # MiMo is a network-bound cloud call (~2-3 s): run it outside the
             # decode lock so a cancelled partial request cannot block the
             # utterance's final request (that doubled latency to ~4.6 s).
-            return self._transcribe_mimo(wav_bytes, lang)
+            # Pass the raw language ("" stays auto-detect).
+            return self._transcribe_mimo(wav_bytes, raw)
+        lang = raw or "en"
         with self.lock:
             if self.engine == "gigaam":
                 return self._transcribe_gigaam(wav_bytes)
@@ -533,7 +571,7 @@ class STTHandler(BaseHTTPRequestHandler):
         wav = fields.get("file")
         if not wav:
             return self._json(400, {"error": "missing file field"})
-        language = fields.get("language", b"en").decode("utf-8", "replace")
+        language = fields.get("language", b"").decode("utf-8", "replace")
         try:
             text, secs = ENGINE.transcribe(wav, language)
         except Exception as e:

@@ -1441,7 +1441,7 @@ class SettingsDialog(QDialog):
                 ("Cohere Transcribe 2.0 · full 2B, most accurate", "cohere"),
                 ("NVIDIA Parakeet TDT 0.6B v2 · fastest, lightest", "parakeet"),
                 ("GigaAM-v4 RNN-T · RU + EN, light int8", "gigaam"),
-                ("MiMo v2.6 Flash · cloud via OpenCode Go, auto RU/EN", "mimo"),
+                ("MiMo v2.6 Pro · cloud via OpenCode Go, auto RU/EN", "mimo"),
             ],
             self,
         )
@@ -1723,7 +1723,8 @@ def _norm_stt_model(value: Any) -> str:
     if v in ("gigaam", "gigaam-v4", "gigaam v4", "gigaam-v4-rnnt-int8",
              "gigaam-transcribe", "gigaam v4 rnnt e2e"):
         return "gigaam"
-    if v in ("mimo", "mimo-v2.6-flash", "mimo v2.6 flash", "mimo v2.6"):
+    if v in ("mimo", "mimo-v2.6-pro", "mimo v2.6 pro", "mimo-v2.6-flash",
+             "mimo v2.6 flash", "mimo v2.6"):
         return "mimo"
     return "cohere"
 
