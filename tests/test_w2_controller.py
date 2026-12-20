@@ -1,0 +1,358 @@
+"""Local screen+input controller runtime tests (no live input)."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+import airdrive.script_runner as script_runner
+from airdrive.core.types import DisplayGeometry, Frame
+from airdrive.pi_tools import PiToolHost
+
+
+class _Backend:
+    def __init__(self):
+        self.events = []
+
+    def post(self, event):
+        self.events.append(event)
+
+
+class _Capture:
+    def __init__(self):
+        self.calls = 0
+        self.closed = False
+
+    def grab_fresh(self, display, max_edge=0):
+        self.calls += 1
+        return Image.new("RGB", (1280, 720), (12, 34, 56))
+
+    def close(self):
+        self.closed = True
+
+
+def _config(**extra):
+    cfg = {
+        "frame_width": 1280,
+        "frame_height": 720,
+        "seconds": 10.0,
+        "display": {
+            "display_id": 1,
+            "x": 0.0,
+            "y": 0.0,
+            "width_pt": 1920.0,
+            "height_pt": 1080.0,
+            "scale": 1.0,
+            "is_main": True,
+        },
+    }
+    cfg.update(extra)
+    return cfg
+
+
+def test_bridge_and_catalog_expose_controller_and_cheap_models():
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "airdrive" / "pi_runtime" / "bridge.mjs").read_text(encoding="utf-8")
+    assert 'name: "desktop_controller"' in source
+    assert "api.grab()" in source and "api.press(key" in source
+    from airdrive.llm import PLANNER_MODELS, normalize_planner_model
+
+    assert "hy4-flash" in PLANNER_MODELS
+    assert "deepseek-v4.1-flash" in PLANNER_MODELS
+    assert normalize_planner_model("hy4 flash") == "hy4-flash"
+    assert normalize_planner_model("deepseek-v4.1") == "deepseek-v4.1-flash"
+    assert normalize_planner_model("deepseek") == "deepseek-v4.1-flash"
+
+
+def test_controller_validation_allows_imaging_and_blocks_escape_paths():
+    valid = (
+        "from __future__ import annotations\n"
+        "import numpy as np\n"
+        "from PIL import Image, ImageChops\n"
+        "def run(api):\n"
+        "    frame = api.grab()\n"
+        "    api.log(frame.shape)\n"
+    )
+    assert script_runner.validate_controller_code(valid) == valid
+
+    blocked = [
+        "import os\ndef run(api): pass\n",
+        "import socket\ndef run(api): pass\n",
+        "from pathlib import Path\ndef run(api): pass\n",
+        "def run(api): open('x', 'w')\n",
+        "def run(api): eval('1')\n",
+        "def run(api): api.__class__\n",
+        "async def run(api): pass\n",
+        "def run(api): pass\n" + "x = 1\n" * 2000,
+    ]
+    for code in blocked:
+        with pytest.raises(script_runner.ControllerValidationError):
+            script_runner.validate_controller_code(code)
+
+
+def test_controller_api_grab_and_input_mapping():
+    cfg = _config()
+    backend = _Backend()
+    capture = _Capture()
+    api = script_runner.ControllerAPI(cfg, backend=backend, capture=capture)
+    try:
+        frame = api.grab()
+        assert frame.shape == (720, 1280, 3)
+        assert tuple(int(v) for v in frame[0, 0]) == (12, 34, 56)
+        assert api.counts["frames"] == 1
+
+        # 1280x720 screenshot pixel -> 1920x1080 display pixel (1.5x).
+        api.move(640, 360)
+        move = backend.events[-1]
+        assert (move.kind, move.x, move.y) == ("mouse_move", 960.0, 540.0)
+
+        api.click(640, 360)
+        assert [ev.kind for ev in backend.events[-2:]] == ["mouse_down", "mouse_up"]
+        assert (backend.events[-2].x, backend.events[-2].y) == (960.0, 540.0)
+
+        api.scroll(640, 360, dy_lines=2, dx_lines=0)
+        scroll = backend.events[-1]
+        assert (scroll.kind, scroll.dx, scroll.dy) == ("scroll", 0, -2)
+        assert api.counts["scrolls"] == 1
+
+        api.press("right", hold_ms=3)
+        assert [ev.kind for ev in backend.events[-2:]] == ["key_down", "key_up"]
+        assert [ev.key for ev in backend.events[-2:]] == ["right", "right"]
+        api.press("shift+w", hold_ms=3)
+        keys = [(ev.kind, ev.key) for ev in backend.events[-4:]]
+        assert keys == [
+            ("key_down", "shift"),
+            ("key_down", "w"),
+            ("key_up", "w"),
+            ("key_up", "shift"),
+        ]
+        with pytest.raises(ValueError):
+            api.press("ctrl+w")
+
+        api.type_text("ab")
+        assert backend.events[-1].kind == "unicode"
+        assert backend.events[-1].text == "ab"
+        assert api.counts["typed_chars"] == 2
+
+        before = len(backend.events)
+        api.drag(0, 0, 1280, 720, duration_ms=40)
+        drag_events = backend.events[before:]
+        assert drag_events[0].kind == "mouse_move"
+        assert drag_events[1].kind == "mouse_down"
+        assert drag_events[-1].kind == "mouse_up"
+        assert (drag_events[-1].x, drag_events[-1].y) == (1920.0, 1080.0)
+        assert any(ev.kind == "mouse_drag" for ev in drag_events)
+        assert api.counts["keys"] == 2 and api.counts["mouse"] >= 3
+    finally:
+        api.close()
+
+
+def test_controller_script_finish_logs_and_reports_errors():
+    cfg = _config()
+    backend = _Backend()
+    capture = _Capture()
+    api = script_runner.ControllerAPI(cfg, backend=backend, capture=capture)
+    res = script_runner._run_script(
+        "def run(api):\n"
+        "    api.log('starting')\n"
+        "    api.finish('reached goal')\n",
+        cfg,
+        api=api,
+    )
+    assert res["ok"] is True and res["status"] == "finished"
+    assert res["result"] == "reached goal"
+    assert "starting" in res["logs"]
+
+    err_api = script_runner.ControllerAPI(cfg, backend=backend, capture=capture)
+    err = script_runner._run_script(
+        "def run(api):\n    raise ValueError('boom')\n",
+        cfg,
+        api=err_api,
+    )
+    assert err["ok"] is False and err["status"] == "error"
+    assert "ValueError: boom" in err["error"]
+
+    missing = script_runner.ControllerAPI(cfg, backend=backend, capture=capture)
+    no_run = script_runner._run_script("x = 1\n", cfg, api=missing)
+    assert no_run["ok"] is False and "must define def run(api)" in no_run["error"]
+
+
+def test_controller_refuses_keyboard_input_while_airdrive_has_focus(monkeypatch):
+    monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 4242)
+    api = script_runner.ControllerAPI(_config(owner_pid=4242), backend=_Backend(), capture=_Capture())
+    with pytest.raises(RuntimeError, match="AirDrive's own window has keyboard focus"):
+        api.press("right")
+    with pytest.raises(RuntimeError, match="AirDrive's own window has keyboard focus"):
+        api.type_text("hello")
+    # Clicking/focusing the target app is still allowed; only keyboard input is guarded.
+    api.click(10, 10)
+
+
+def test_controller_stop_file_aborts_api_calls(tmp_path):
+    stop = tmp_path / "stop"
+    stop.write_text("stop", encoding="utf-8")
+    api = script_runner.ControllerAPI(
+        _config(stop_file=str(stop)),
+        backend=_Backend(),
+        capture=_Capture(),
+    )
+    assert api.stop_requested is True
+    with pytest.raises(script_runner.ControllerStopped):
+        api.grab()
+    with pytest.raises(script_runner.ControllerStopped):
+        api.press("right")
+
+
+def test_controller_subprocess_runs_clean_script():
+    code = "def run(api):\n    api.log('child ok')\n    return 'done'\n"
+    out = asyncio.run(script_runner.run_controller_subprocess(code, _config(seconds=5), timeout_s=15.0))
+    assert out["ok"] is True
+    assert out["status"] == "done"
+    assert out["result"] == "done"
+    assert "child ok" in out["logs"]
+    assert out["exit_code"] == 0
+
+
+def test_controller_subprocess_timeout_stops_child():
+    code = "import time\ndef run(api):\n    time.sleep(10)\n"
+    out = asyncio.run(script_runner.run_controller_subprocess(code, _config(seconds=5), timeout_s=0.5))
+    assert out["ok"] is False
+    assert out["timed_out"] is True
+    assert out["status"] == "timeout"
+    assert out["duration_ms"] < 4000
+
+
+class _Sig:
+    def __init__(self):
+        self.calls = []
+
+    def emit(self, *args):
+        self.calls.append(args)
+
+
+class _Bridge:
+    def __init__(self):
+        self.draw_cmd = _Sig()
+        self.pointer = _Sig()
+        self.agent_action = _Sig()
+        self.answer_text = _Sig()
+        self.say_text = _Sig()
+
+
+class _Engine:
+    def __init__(self):
+        self.bridge = _Bridge()
+        self.display = DisplayGeometry(0, 0.0, 0.0, 1920.0, 1080.0, 1.0)
+        self._shutdown_requested = False
+        self.frames = 0
+
+    async def _fresh_frame(self, timeout=1.0):
+        self.frames += 1
+        return Frame(b"jpg-bytes", 1280, 720, 1.0, self.frames, self.display)
+
+
+def _host(engine=None, *, mode="drive", confirmations=False, speculative=False):
+    engine = engine or _Engine()
+    ks = SimpleNamespace(stopped=False)
+    gate = SimpleNamespace(confirmations=confirmations)
+    host = PiToolHost(
+        engine,
+        executor=SimpleNamespace(execute=None),
+        killswitch=ks,
+        gate=gate,
+        mode=mode,
+        task_text="play the game",
+    )
+    if speculative:
+        host.set_speculative(True)
+    return host, engine
+
+
+def test_desktop_controller_tool_requires_live_drive_yolo_and_valid_code(monkeypatch):
+    called = []
+
+    async def fake_run(code, config, *, timeout_s=None, **kwargs):
+        called.append((code, config, timeout_s))
+        return {
+            "ok": True,
+            "status": "done",
+            "result": "played",
+            "error": "",
+            "logs": ["log line"],
+            "counts": {"frames": 9, "keys": 2, "mouse": 0, "typed_chars": 0, "scrolls": 0},
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "duration_ms": 1234.0,
+            "timed_out": False,
+        }
+
+    monkeypatch.setattr(script_runner, "run_controller_subprocess", fake_run)
+    code = "def run(api):\n    api.finish('played')\n"
+
+    # Guide, dry-run, confirmations-on and speculative runs must not execute.
+    for kwargs in (
+        {"mode": "guide"},
+        {"mode": "dry-run"},
+        {"confirmations": True},
+        {"speculative": True},
+    ):
+        h, _ = _host(**kwargs)
+        res = asyncio.run(h.call("desktop_controller", {"code": code, "seconds": 5}, "c"))
+        assert res["isError"], kwargs
+        assert called == []
+
+    # Invalid source is rejected before running.
+    h, _ = _host()
+    bad = asyncio.run(h.call("desktop_controller", {"code": "import os\ndef run(api): pass\n"}, "b"))
+    assert bad["isError"] and "not allowed" in bad["text"]
+    assert called == []
+
+    # Live drive YOLO runs it, passing geometry and timeout, and returns logs+image.
+    res = asyncio.run(h.call("desktop_controller", {"code": code, "seconds": 6, "description": "demo"}, "ok"))
+    assert not res["isError"], res["text"]
+    assert len(called) == 1
+    sent_code, cfg, timeout = called[0]
+    assert sent_code == code
+    assert cfg["frame_width"] == 1280 and cfg["frame_height"] == 720
+    assert cfg["display"]["width_pt"] == 1920.0 and cfg["display"]["height_pt"] == 1080.0
+    assert cfg["seconds"] == 6.0
+    assert cfg["owner_pid"] > 0
+    assert timeout == 14.0
+    assert res["details"]["ok"] is True
+    assert res["details"]["counts"]["frames"] == 9
+    assert "Controller done" in res["text"]
+    assert "Result: played" in res["text"]
+    assert "log line" in res["text"]
+    assert "Final screenshot attached" in res["text"]
+    assert res["images"] and res["images"][0]["mimeType"] == "image/jpeg"
+    assert h.mutated is True
+
+
+def test_desktop_controller_tool_handles_timeout(monkeypatch):
+    async def fake_timeout(code, config, *, timeout_s=None, **kwargs):
+        return {
+            "ok": False,
+            "status": "timeout",
+            "result": "",
+            "error": "",
+            "logs": ["still running"],
+            "counts": {"frames": 1},
+            "stdout": "",
+            "stderr": "",
+            "exit_code": None,
+            "duration_ms": 5000.0,
+            "timed_out": True,
+        }
+
+    monkeypatch.setattr(script_runner, "run_controller_subprocess", fake_timeout)
+    h, _ = _host()
+    res = asyncio.run(h.call("desktop_controller", {"code": "def run(api): pass\n", "seconds": 5}, "t"))
+    assert res["isError"] is True
+    assert res["details"]["timed_out"] is True
+    assert "Controller timeout" in res["text"]
+    assert "still running" in res["text"]

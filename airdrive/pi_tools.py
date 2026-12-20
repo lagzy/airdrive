@@ -14,6 +14,7 @@ import copy
 import ctypes
 import difflib
 import math
+import os
 import re
 import sys
 import time
@@ -22,7 +23,7 @@ from typing import Any
 
 from airdrive.core.commands import Command, parse_line, quote
 
-from . import ocr, open_targets
+from . import ocr, open_targets, script_runner
 from .verification import verify_action, verify_expectations
 
 
@@ -352,6 +353,7 @@ class PiToolHost:
             "desktop_screenshot": self.desktop_screenshot,
             "desktop_verify": self.desktop_verify,
             "desktop_sequence": self.desktop_sequence,
+            "desktop_controller": self.desktop_controller,
         }
 
     def set_speculative(self, enabled: bool) -> None:
@@ -2183,6 +2185,131 @@ class PiToolHost:
             "details": {"width": int(frame.width), "height": int(frame.height), "live": self.live},
             "isError": False,
         }
+
+    async def desktop_controller(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Run a planner-authored local screen+input controller at capture speed.
+
+        The controller source is AST-validated and executed in a scrubbed
+        subprocess with only ``api.grab()`` and ordinary keyboard/mouse input.
+        It has no file/OS/network/game-internal access, and runs only in live
+        Drive mode with confirmations off (YOLO).
+        """
+        self._check_alive()
+        self._ensure_mutating()
+        if not self.live:
+            raise ToolError("desktop_controller only runs in live Drive mode (not Guide or dry-run).")
+        gate = self.gate
+        if gate is not None and bool(getattr(gate, "confirmations", False)):
+            raise ToolError(
+                "desktop_controller runs rapid local input without per-action confirmations; "
+                "turn confirmations off (YOLO/full Drive) or use the regular desktop tools."
+            )
+        code = args.get("code")
+        try:
+            script_runner.validate_controller_code(code)
+        except script_runner.ControllerValidationError as exc:
+            raise ToolError(str(exc)) from None
+        seconds_raw = args.get("seconds", 20)
+        try:
+            seconds = float(seconds_raw)
+        except (TypeError, ValueError):
+            raise ToolError("seconds must be a number between 1 and 90.") from None
+        if not math.isfinite(seconds) or seconds < 1.0 or seconds > 90.0:
+            raise ToolError("seconds must be between 1 and 90.")
+        include_image = args.get("include_image", True)
+        if not isinstance(include_image, bool):
+            include_image = True
+        description = str(args.get("description") or "").strip()[:120]
+        frame = await self._fresh_frame()
+        disp = getattr(self.engine, "display", None) or getattr(frame, "display", None)
+        if disp is not None:
+            display_cfg = {
+                "display_id": int(getattr(disp, "display_id", 1) or 1),
+                "x": float(getattr(disp, "x", 0.0) or 0.0),
+                "y": float(getattr(disp, "y", 0.0) or 0.0),
+                "width_pt": float(getattr(disp, "width_pt", frame.width) or frame.width),
+                "height_pt": float(getattr(disp, "height_pt", frame.height) or frame.height),
+                "scale": float(getattr(disp, "scale", 1.0) or 1.0),
+                "is_main": bool(getattr(disp, "is_main", True)),
+            }
+        else:
+            dx, dy, dw, dh = self._display_tuple(frame)
+            display_cfg = {
+                "display_id": 1,
+                "x": dx,
+                "y": dy,
+                "width_pt": dw or float(frame.width),
+                "height_pt": dh or float(frame.height),
+                "scale": 1.0,
+                "is_main": True,
+            }
+        config = {
+            "frame_width": int(frame.width),
+            "frame_height": int(frame.height),
+            "display": display_cfg,
+            "seconds": seconds,
+            "owner_pid": os.getpid(),
+        }
+        self._check_alive()
+        outcome = await script_runner.run_controller_subprocess(code, config, timeout_s=seconds + 8.0)
+        self.mutated = True
+        ok = bool(outcome.get("ok"))
+        status = str(outcome.get("status") or ("done" if ok else "error"))
+        counts = outcome.get("counts") if isinstance(outcome.get("counts"), dict) else {}
+        duration_s = float(outcome.get("duration_ms") or 0.0) / 1000.0
+        head = f"Controller {status} in {duration_s:.2f}s"
+        if description:
+            head += f" ({description})"
+        head += (
+            f": frames={int(counts.get('frames', 0) or 0)}, "
+            f"keys={int(counts.get('keys', 0) or 0)}, "
+            f"mouse={int(counts.get('mouse', 0) or 0)}, "
+            f"typed_chars={int(counts.get('typed_chars', 0) or 0)}, "
+            f"scrolls={int(counts.get('scrolls', 0) or 0)}."
+        )
+        lines = [head]
+        result_text = str(outcome.get("result") or "").strip()
+        if result_text:
+            lines.append("Result: " + result_text[:2_000])
+        error_text = str(outcome.get("error") or "").strip()
+        if error_text:
+            lines.append("Error:\n" + error_text[-3_000:])
+        logs = [str(line) for line in (outcome.get("logs") or []) if str(line).strip()]
+        if logs:
+            tail = "\n".join(logs[-40:])
+            if len(tail) > 4_000:
+                tail = tail[-4_000:]
+            lines.append("Logs:\n" + tail)
+        stdout = str(outcome.get("stdout") or "").strip()
+        if not logs and stdout:
+            lines.append("Output:\n" + stdout[-2_000:])
+        stderr = str(outcome.get("stderr") or "").strip()
+        if not ok and stderr and stderr not in error_text:
+            lines.append("Stderr:\n" + stderr[-1_500:])
+        result: dict[str, Any] = {
+            "text": "\n".join(lines),
+            "details": {
+                "ok": ok,
+                "status": status,
+                "seconds": seconds,
+                "duration_ms": outcome.get("duration_ms"),
+                "counts": counts,
+                "exit_code": outcome.get("exit_code"),
+                "timed_out": bool(outcome.get("timed_out")),
+                "description": description,
+            },
+            "isError": not ok,
+        }
+        if include_image:
+            try:
+                fresh = await self._fresh_frame()
+                data = base64.b64encode(bytes(fresh.jpeg)).decode("ascii")
+                result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
+                result["text"] += "\nFinal screenshot attached."
+            except Exception:
+                pass
+        self.last_summary = f"Ran local controller ({status})"
+        return result
 
     async def desktop_sequence(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_steps = args.get("steps")

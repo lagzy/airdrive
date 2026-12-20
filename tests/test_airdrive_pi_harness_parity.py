@@ -97,6 +97,7 @@ def test_drive_prompt_has_collaboration_safety_recovery_and_budget():
     assert "clearest safe, reversible step" in prompt
     assert "newest user correction is authoritative" in prompt
     assert "desktop_sequence" in prompt
+    assert "desktop_controller" in prompt
     assert "Verify the result after navigation, sending, deleting, payments, or dismissing dialogs" in prompt
     assert "desktop_find_control/control_id" in prompt
     assert "only when the target is unambiguous" in prompt
@@ -129,6 +130,7 @@ def test_guide_prompt_is_teaching_only_and_keeps_shared_rules():
     assert "tell the user where to look or what to open next" in prompt
     assert "After the current step, stop and wait for the user" in prompt
     assert "desktop_sequence" not in prompt
+    assert "desktop_controller" not in prompt
     assert "Standing user instructions" in prompt
     assert "Use simple words." in prompt
     assert "45 seconds" in prompt

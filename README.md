@@ -217,7 +217,7 @@ Pi owns the model loop: native tool calls, a persistent session per app launch, 
 
 ### A coding-agent harness, not a command streamer
 
-Pi's `createAgentSession` drives AirDrive with **16 native desktop tools** executed sequentially:
+Pi's `createAgentSession` drives AirDrive with **17 native desktop tools** executed sequentially:
 
 | Tool | What it does |
 | --- | --- |
@@ -236,13 +236,16 @@ Pi's `createAgentSession` drives AirDrive with **16 native desktop tools** execu
 | `desktop_wait` | Wait briefly for an app or screen to settle |
 | `desktop_verify` | Read-only check of expected OCR text/absence, foreground app, or window title after an action, returning matches, missing expectations, and freshness |
 | `desktop_screenshot` | Copy the current screen to the clipboard as a PNG |
-| `desktop_sequence` | Run up to 20 desktop tool steps in order in one call; every step still passes the safety gate, Guide rules, and stale-control checks |
+ | `desktop_sequence` | Run up to 20 desktop tool steps in order in one call; every step still passes the safety gate, Guide rules, and stale-control checks |
+ | `desktop_controller` | Run a planner-authored, AST-validated Python `run(api)` controller locally at capture speed (~30 fps) for fast games or repetitive real-time input; screen pixels + ordinary keyboard/mouse input only, no files/OS/network/app internals; live Drive with confirmations off, max 90 s, stops on user stop, returns logs + final screenshot |
 
 Because the session persists across tasks, follow-ups such as *“now at the edge”* or *“open Amazon”* use conversation history. Speaking while AirDrive works steers the current run as soon as a provisional partial transcript arrives, marking the newest instruction as authoritative; provisional mid-run steers coalesce for ~0.5 s (newest wins) and near-identical partial/final duplicates are deduped. Saying *“stop”*, *“cancel”*, or *“never mind”* — or pressing `Esc` twice — cancels the loop and any active tool call immediately.
 
 While you are still speaking, Pi can start speculatively on the provisional partial: observation, find, point, wait and answer tools are allowed, but every mutating tool (`click`, `type`, `keys`, `scroll`, `drag`, `open`, `hover`) is gated until the final transcript; if the final differs, it is steered to Pi before the host is unblocked, and if the speculative run ends before the final arrives, the final starts a normal task instead of being dropped. Pi sessions rotate after 12 tasks, 45 minutes, or 24 MB, keep the six most recent session files, and prune older embedded screenshots when a session grows past 4 MB. Per-run turn/repeat limits trip synchronously before a repeated or over-budget tool can dispatch, and a crashed Pi process is retried at most once for a mutating task only when no mutation was posted. An empty reasoning-effort setting maps to each model's own catalog default instead of disabling thinking.
 
-Every live mutating Pi tool takes its verification baseline immediately before execution (after the safety gate, pause check and focus re-grounding), then compares the fresh post-action frame, foreground app/title and OCR (typed text must be *new*, not already on screen). The result includes `details.verification`; unverified actions append a recovery hint instead of pretending success, a live `desktop_sequence` stops before the next step when a mutation is unverified, and the prompt directs Pi to call `desktop_verify` or `desktop_observe` before retrying. Dry-run performs no verification waits or extra captures.
+ Every live mutating Pi tool takes its verification baseline immediately before execution (after the safety gate, pause check and focus re-grounding), then compares the fresh post-action frame, foreground app/title and OCR (typed text must be *new*, not already on screen). The result includes `details.verification`; unverified actions append a recovery hint instead of pretending success, a live `desktop_sequence` stops before the next step when a mutation is unverified, and the prompt directs Pi to call `desktop_verify` or `desktop_observe` before retrying. Dry-run performs no verification waits or extra captures.
+
+For interaction faster than one model turn (games, drawing, sliders, repeated clicks), the planner can call `desktop_controller` with a Python `run(api)` loop. AirDrive runs it in a scrubbed subprocess with a restricted import/builtin allowlist: the script can only read live frames (`api.grab()` — RGB numpy in the same 1280x720 pixel space as `desktop_observe`) and send ordinary input (`api.press`, `api.click`, `api.move`, `api.drag`, `api.scroll`, `api.type_text`), with no files, network, OS, accessibility internals, or app/game state. Nothing game-specific is built in; the planner authors and revises the controller from the task and fresh screen. The first `api.grab()` warms capture (~1 s), then DXGI capture runs around 30 fps. It is available in live Drive mode with confirmations off (YOLO), is capped at 90 s per call, and is cancelled by spoken stop or Esc.
 
 ### Grounded targets, not guesses
 
@@ -395,8 +398,10 @@ Choose a planner and reasoning effort in **Settings → LLM model** and **Reason
 
 | Model | Default effort |
 | --- | --- |
-| `muse-ember-1.1` | `low` — recommended all-round default |
-| `deepseek-v4.1-flash-fast` | `low` — quick vision |
+ | `muse-ember-1.1` | `low` — recommended all-round default |
+ | `hy4-flash` | `none` — cheapest fast |
+ | `deepseek-v4.1-flash` | `low` — cheap all-round |
+ | `deepseek-v4.1-flash-fast` | `low` — quick vision |
 | `glm-5.3-flash` | `low` — fast vision |
 | `gpt-6-luna` | `low` — strong all-round |
 | `claude-haiku-5-5` | `low` — fast frontier |
@@ -515,7 +520,7 @@ Test suite: the `tests/test_airdrive_*.py`, Wave 0 `tests/test_w0_*.py`, Wave 1 
 
 `airdrive bench-suite` (alias `benchmark`) runs the same catalog: each case executes real local parsers, routing, verification, checkpoint/undo, safety and coordinate helpers; latency budgets are enforced per case. The suite is an **offline regression signal** — it does not measure live model quality, real desktop input, token cost, or cloud latency; the separate `--list-live` prompts are for that manual evaluation.
 
-On Windows, the current local suite reports **612 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
+On Windows, the current local suite reports **622 passed, 10 skipped** (Linux/X11-only tests, 2 opt-in dxcam tests, POSIX-only file-mode checks, and 3 Linux shell-syntax tests that run in Linux CI).
 
 ## Credits and license
 
