@@ -548,11 +548,18 @@ _GAME_POLITE_RE = re.compile(
     re.I,
 )
 _GAME_PLAY_EN_RE = re.compile(
-    r"^(?:let'?s\s+|lets\s+)?(?:play|start\s+playing|i\s+want\s+to\s+play|i\s+wanna\s+play)\b\s*(.*)$",
+    r"^(?:let'?s\s+|lets\s+)?(?:play|start\s+playing|i\s+want\s+to\s+play|i\s+wanna\s+play|"
+    r"clear|win|beat|finish|complete)\b\s*(.*)$",
+    re.I,
+)
+_GAME_PLAY_INTENT_RE = re.compile(
+    r"\b(?:clear|win|beat|finish|complete|play|level\s*clear)\b|"
+    r"(?:пройди|пройти|победи|выиграй|выиграть|до\s+конца|сыграй|поиграй|играй)",
     re.I,
 )
 _GAME_PLAY_RU_RE = re.compile(
-    r"^(?:давай\s+)?(?:поиграй|играй|сыграй|играть|поиграем|сыграем)\b\s*(.*)$",
+    r"^(?:давай\s+)?(?:поиграй|играй|сыграй|играть|поиграем|сыграем|"
+    r"победи|пройди|выиграй|очисти)\b\s*(.*)$",
     re.I,
 )
 _GAME_OPEN_EN_RE = re.compile(
@@ -631,6 +638,32 @@ def _strip_game_score(text: str) -> tuple[str, int | None]:
     return text, None
 
 
+def _known_game_in_text(text: str) -> str:
+    """Find a catalog/alias game name inside a longer phrase.
+
+    Handles natural compound requests such as "play pacman and clear the
+    level", "clear pacman level" or "open doom e1m1" without forcing the
+    whole phrase to equal an alias. Prefers the earliest, then longest,
+    known phrase; returns "" when nothing matches.
+    """
+    toks = str(text or "").split()
+    best: tuple[int, int, str] | None = None
+    for n in (4, 3, 2, 1):
+        for i in range(0, max(0, len(toks) - n + 1)):
+            phrase = " ".join(toks[i : i + n])
+            key = game_launcher.GAME_ALIASES.get(phrase)
+            if not key:
+                canon = game_launcher.canonical_game(phrase)
+                if canon and game_launcher.is_known_game(canon):
+                    key = canon
+            if not key:
+                continue
+            cand = (i, -n, key)
+            if best is None or cand < best:
+                best = cand
+    return best[2] if best is not None else ""
+
+
 def _parse_game_command(cleaned: str, *, last_game: str | None = None) -> ParsedLocal | None:
     """Parse a web-game open/play request (English or Russian)."""
     s = _game_norm(cleaned)
@@ -647,6 +680,10 @@ def _parse_game_command(cleaned: str, *, last_game: str | None = None) -> Parsed
         if m is not None:
             action = "open"
             rest = m.group(1).strip()
+            # "open doom and clear level 1" is a play request, not just a
+            # page open: hand it to the gameplay agent.
+            if _GAME_PLAY_INTENT_RE.search(rest):
+                action = "play"
     if not action:
         rest = s
         # A bare game name ("snake", "змейка") is not acted on; only clear
@@ -675,6 +712,14 @@ def _parse_game_command(cleaned: str, *, last_game: str | None = None) -> Parsed
     if not name:
         return None
     known = game_launcher.is_known_game(name)
+    if not known:
+        # Compound commands: "play pacman and clear the level", "clear pacman
+        # level", "open doom e1m1". Match a known catalog alias anywhere in
+        # the phrase instead of requiring the whole phrase to be the name.
+        embedded = _known_game_in_text(rest)
+        if embedded:
+            name = embedded
+            known = True
     marked = bool(_GAME_MARKER_RE.search(rest))
     if not (known or marked):
         return None

@@ -8,6 +8,7 @@ used for one task.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -15,6 +16,14 @@ from .llm import PLANNER_MODELS, normalize_effort, normalize_planner_model
 
 FAST_MODEL = "deepseek-v4.1-flash-fast"
 KIMI_FAST_MODEL = "glm-5.3-flash"
+# Fast model/effort for game play tasks (browser page already opened, no
+# reasoning vision + tool calls). User Settings are never mutated.
+GAME_MODEL = "hy4-flash"
+GAME_EFFORT = "none"
+# Optional fallback if the primary game route fails at the API layer (never
+# the default, and never overrides an explicit env/config choice).
+GAME_FALLBACK_MODEL = "claude-haiku-5-5"
+GAME_FALLBACK_EFFORT = "low"
 # Models that are already fast enough to keep for simple tasks.
 FLASH_MODELS = frozenset(
     {
@@ -66,8 +75,52 @@ _AMBIGUOUS_RE = re.compile(
 class RouteDecision:
     model: str
     effort: str
-    tier: str  # "fast" | "primary"
+    tier: str  # "fast" | "game" | "primary"
     reason: str
+
+
+def _game_route(
+    model: str | None = None,
+    effort: str | None = None,
+    *,
+    fallback: bool = False,
+) -> RouteDecision:
+    """Explicit fast route for game tasks (env/config override supported).
+
+    An explicit model/effort wins even on retry; ``fallback`` only selects the
+    optional Claude fallback when no explicit game override is configured.
+    """
+    explicit_model = str(model or os.environ.get("AIRDRIVE_GAME_MODEL") or "").strip()
+    explicit_effort = str(effort or os.environ.get("AIRDRIVE_GAME_EFFORT") or "").strip().lower()
+    if explicit_model:
+        resolved = normalize_planner_model(explicit_model)
+    elif fallback:
+        resolved = normalize_planner_model(GAME_FALLBACK_MODEL)
+    else:
+        resolved = normalize_planner_model(GAME_MODEL)
+    if explicit_effort:
+        default_effort = explicit_effort
+    elif fallback and not explicit_model:
+        default_effort = GAME_FALLBACK_EFFORT
+    else:
+        default_effort = GAME_EFFORT
+    chosen_effort = normalize_effort(resolved, default_effort)
+    return RouteDecision(
+        model=resolved,
+        effort=chosen_effort,
+        tier="game",
+        reason="game task fast route",
+    )
+
+
+def route_for_game(
+    model: str | None = None,
+    effort: str | None = None,
+    *,
+    fallback: bool = False,
+) -> RouteDecision:
+    """Public game route helper (config/env overrides, no Settings mutation)."""
+    return _game_route(model, effort, fallback=fallback)
 
 
 def _fast_effort(model: str) -> str:
@@ -101,8 +154,20 @@ def route_for_task(
     mode: str = "drive",
     adaptive: bool = True,
     corrections: int = 0,
+    game: bool = False,
+    game_model: str | None = None,
+    game_effort: str | None = None,
+    game_fallback: bool = False,
 ) -> RouteDecision:
-    """Pick the model/effort for one task without changing the user setting."""
+    """Pick the model/effort for one task without changing the user setting.
+
+    ``game`` requests always use the fast game route regardless of the
+    adaptive setting/mode/corrections; ``game_model``/``game_effort`` allow
+    explicit overrides (env ``AIRDRIVE_GAME_MODEL``/``AIRDRIVE_GAME_EFFORT``
+    apply when these are empty).
+    """
+    if game:
+        return _game_route(game_model, game_effort, fallback=game_fallback)
     model = normalize_planner_model(base_model)
     effort = normalize_effort(model, base_effort)
 

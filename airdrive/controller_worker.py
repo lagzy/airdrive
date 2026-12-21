@@ -260,6 +260,7 @@ class ControllerWorker:
                     "exit_code": 1,
                     "duration_ms": 0.0,
                     "timed_out": False,
+                    "result_success": False,
                 }
             )
             return
@@ -283,6 +284,7 @@ class ControllerWorker:
                     "exit_code": 1,
                     "duration_ms": 0.0,
                     "timed_out": False,
+                    "result_success": False,
                 }
             )
             return
@@ -447,6 +449,11 @@ class ControllerWorker:
                     "state_keys": state_keys,
                     "state_snapshot": state_snapshot,
                     "checkpoints": checkpoints,
+                    "result_success": bool(
+                        ok
+                        and status == "finished"
+                        and getattr(api, "result_success", False) is True
+                    ),
                     "exit_code": 0 if ok else 1,
                     "duration_ms": duration_ms,
                     "timed_out": False,

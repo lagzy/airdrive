@@ -176,7 +176,7 @@ def test_controller_api_grab_and_input_mapping():
             ("key_up", "shift"),
         ]
         with pytest.raises(ValueError):
-            api.press("ctrl+w")
+            api.press("a+b")
 
         api.type_text("ab")
         assert backend.events[-1].kind == "unicode"
@@ -184,12 +184,12 @@ def test_controller_api_grab_and_input_mapping():
         assert api.counts["typed_chars"] == 2
 
         before = len(backend.events)
-        api.drag(0, 0, 1280, 720, duration_ms=40)
+        api.drag(0, 0, 1279, 719, duration_ms=40)
         drag_events = backend.events[before:]
         assert drag_events[0].kind == "mouse_move"
         assert drag_events[1].kind == "mouse_down"
         assert drag_events[-1].kind == "mouse_up"
-        assert (drag_events[-1].x, drag_events[-1].y) == (1920.0, 1080.0)
+        assert (drag_events[-1].x, drag_events[-1].y) == (1918.5, 1078.5)
         assert any(ev.kind == "mouse_drag" for ev in drag_events)
         assert api.counts["keys"] == 2 and api.counts["mouse"] >= 3
     finally:

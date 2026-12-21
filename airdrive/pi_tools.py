@@ -3383,9 +3383,11 @@ class PiToolHost:
         """Run a planner-authored local screen+input controller at capture speed.
 
         The controller source is AST-validated and executed in a scrubbed
-        subprocess with only ``api.grab()`` and ordinary keyboard/mouse input.
-        It has no file/OS/network/game-internal access, and runs only in live
-        Drive mode with confirmations off (YOLO).
+        subprocess with only ``api.grab()``/``api.grab_roi()`` (latest frame
+        immediately; use ``api.next_frame()``/``api.wait_change()`` to wait for
+        a new frame) and ordinary keyboard/mouse input. It has no
+        file/OS/network/game-internal access, and runs only in live Drive mode
+        with confirmations off (YOLO).
         """
         # Clear any earlier steer latch before the first await, so a new user
         # instruction arriving during frame/shared-capture setup is not lost.
@@ -3414,9 +3416,9 @@ class PiToolHost:
         try:
             seconds = float(seconds_raw)
         except (TypeError, ValueError):
-            raise ToolError("seconds must be a number between 1 and 90.") from None
-        if not math.isfinite(seconds) or seconds < 1.0 or seconds > 90.0:
-            raise ToolError("seconds must be between 1 and 90.")
+            raise ToolError("seconds must be a number between 1 and 240.") from None
+        if not math.isfinite(seconds) or seconds < 1.0 or seconds > 240.0:
+            raise ToolError("seconds must be between 1 and 240.")
         include_image = args.get("include_image", True)
         if not isinstance(include_image, bool):
             include_image = True
@@ -3616,7 +3618,29 @@ class PiToolHost:
         status = str(outcome.get("status") or ("done" if ok else "error"))
         counts = outcome.get("counts") if isinstance(outcome.get("counts"), dict) else {}
         stats = outcome.get("stats") if isinstance(outcome.get("stats"), dict) else {}
-        duration_s = float(outcome.get("duration_ms") or 0.0) / 1000.0
+        try:
+            duration_s = max(0.0, float(outcome.get("duration_ms") or 0.0) / 1000.0)
+        except (TypeError, ValueError):
+            duration_s = 0.0
+        explicit_success = bool(
+            outcome.get("result_success") is True
+            and ok
+            and not bool(outcome.get("timed_out"))
+            and status in ("finished", "done")
+        )
+        try:
+            avg_fps = float(stats.get("fps") or 0.0)
+        except (TypeError, ValueError):
+            avg_fps = 0.0
+        if not math.isfinite(avg_fps) or avg_fps < 0.0:
+            avg_fps = 0.0
+        if avg_fps <= 0.0 and duration_s > 0.0:
+            try:
+                frames_v = float(counts.get("frames") or 0)
+            except (TypeError, ValueError):
+                frames_v = 0.0
+            if frames_v > 0.0:
+                avg_fps = frames_v / duration_s
         head = f"Controller {status} in {duration_s:.2f}s"
         if description:
             head += f" ({description})"
@@ -3646,6 +3670,8 @@ class PiToolHost:
         result_text = str(outcome.get("result") or "").strip()
         if result_text:
             lines.append("Result: " + result_text[:2_000])
+        if explicit_success:
+            lines.append("Success: controller verified the goal (success=True).")
         error_text = str(outcome.get("error") or "").strip()
         if error_text:
             lines.append("Error:\n" + error_text[-3_000:])
@@ -3702,6 +3728,10 @@ class PiToolHost:
                 "status": status,
                 "seconds": seconds,
                 "duration_ms": outcome.get("duration_ms"),
+                "elapsed_s": round(duration_s, 2),
+                "fps": round(float(avg_fps), 1),
+                "avg_fps": round(float(avg_fps), 1),
+                "success": explicit_success,
                 "counts": counts,
                 "stats": stats,
                 "input_events": events if isinstance(events, list) else [],
@@ -3714,6 +3744,8 @@ class PiToolHost:
             },
             "isError": not ok,
         }
+        if explicit_success:
+            result["terminate"] = True
         if include_image:
             try:
                 prev_seq = self._frame_seq(frame)

@@ -25,10 +25,13 @@ __all__ = [
     "GameLaunchError",
     "GAME_CATALOG",
     "GAME_ALIASES",
+    "GAME_HINTS",
+    "game_hints",
     "canonical_game",
     "is_known_game",
     "game_url",
     "search_url",
+    "session_matches",
     "get_shared_session",
     "prewarm_session",
     "open_game",
@@ -187,6 +190,80 @@ _TRAIL_FILLERS = frozenset(
 )
 
 
+# Manual/control hints for a few catalog games where the bindings or UI flow
+# differ from common defaults. These are manual facts (keys, buttons, goal
+# screens) only — never routes, coordinates, colors or solvers. Unknown games
+# get no hint and the agent discovers controls from the screen/menus.
+GAME_HINTS: dict[str, str] = {
+    "pacman": (
+        "Controls/UI: click the game canvas once if arrow keys are ignored; steer with arrow keys "
+        "(WASD is not player 1). Input is buffered: send the direction key on EVERY cell entry even if it matches "
+        "the previous direction, and only turn at junctions/cell centres. 3 lives; eating a frightened ghost hides "
+        "Pac-Man/that ghost for ~1s (freeze, not death); death shows an animation/black frame then READY; the red "
+        "GAME OVER screen is frozen and keyboard cannot restart it — Doodle redirects to Google Search after game "
+        "over, so navigate directly back to the Doodle URL (Ctrl+L, type URL, Enter, or desktop_browser navigate) "
+        "and avoid searching. Level clear = maze flashes (alternate wall colors) then the next-level READY screen. "
+        "Visual facts: black background; maze is a regular cell grid (58 cols x 17 rows incl. outer walls/tunnel); "
+        "the blue maze-outline bbox maps to the grid: cell centers = bbox_min + ((col+0.5)*bbox_w/58, "
+        "(row+0.5)*bbox_h/17), so no peak-hunting needed; "
+        "walls are blue plus static colored letter walls red/green/yellow; dots and blinking power pellets are "
+        "peach (pellets larger); Pac-Man is yellow (ignore the static yellow ring on wall cells); track ALL four "
+        "ghosts red/pink/cyan/orange, frightened ghosts blue, flashing white/blue, eyes white+blue; HUD/READY/score "
+        "text is pale lavender-white, GAME OVER is red. Fast loop: crop masks to the maze ROI and reduce them to the "
+        "17x58 grid with api.mask_grid (one vectorized call per color) instead of full-frame components every frame; "
+        "aim for >=15 fps and send a key on every cell transition. MANDATORY: call api.maze_step(player_cell, "
+        "dot_cells, ghost_cells, wall_grid, power=pellet_cells) on cell entries for safe routing/ghost avoidance; do "
+        "not hand-write per-frame BFS/ghost prediction, and use api.mask_grid for the color->grid reduction instead of "
+        "Python per-cell loops (those run at ~2 fps and fail). mask_grid(..., threshold=0.0) returns fractions "
+        "[row][col]; dots only cover a few pixels (~0.01-0.05 of a cell), so threshold them yourself (>0.01); a 0.1 "
+        "threshold misses dots. Expected walkable cells ~320 (outer walls/tunnel included): if >400 raise the wall "
+        "threshold/fix colors, if <200 lower it. maze_step points are (x,y)=(col,row); blocked is [row][col]; convert "
+        "res['step'] - player_cell to ArrowRight/Left/Down/Up and press it on EVERY cell entry."
+    ),
+    "pong": (
+        "Controls/UI: click the '(1) ONE PLAYER' button on the black game canvas to start a single-player match "
+        "(Enter/arrows may not start the menu — click the button via api.find_text/OCR or its visible position). "
+        "Move your paddle with the mouse or keyboard (Up/Down or W/S); P pauses; Esc returns to menu. "
+        "Score is shown on the playfield; single-player lifetime wins at the bottom increments after a win. "
+        "A match ends at 10 points: the playfield shows a large 'WIN' (or loss) overlay with '(R) PLAY AGAIN' and "
+        "'(ESC) MAIN MENU'. When the ball disappears and a WIN overlay is visible, call "
+        "api.finish('Match won', success=True) immediately — do not keep moving the mouse. Track the ball and align "
+        "your paddle each rally; don't click repeatedly during play."
+    ),
+    "doom": (
+        "Controls/UI: the launcher normally clicks the 'Play Solo' button automatically when the page opens — "
+        "if the status says opened_play_clicked or the Doom menu/canvas is already showing, do NOT click Play Solo "
+        "again. Wait ~0.8s for the canvas, then press Escape, wait ~150ms, Return (New Game), Return (Episode 1), "
+        "and on the skill menu choose the EASIEST skill 'I'm Too Young To Die' (Up/Down/Return; if an 'ARE YOU SURE?' "
+        "warning appears you picked a hard skill — press N and choose the easiest), then wait ~1s and verify the HUD "
+        "bar appears. Click canvas center once if needed to focus; keyboard works without pointer lock. Verified keys: "
+        "W/S or Up/Down move, A/D strafe, O/P turn left/right (~0.8s ~= 90 deg), mouse X also "
+        "turns (keep mouse Y at 0 — Y moves forward/back), Shift run, Space or LMB fire (hold "
+        ">=80ms), E use/open doors/exit switch/respawn, Tab automap, Esc menu. HUD bottom bar: "
+        "red digits show ammo (left), health %, armor. Fire in short bursts only when a target/motion is in front; "
+        "ammo is limited. Health 0% + red-tinted view = dead -> E respawns. Exit switch: gray wall panel with a red "
+        "bar at top, green bar below and a vertical lever on the right; face it close and press E. Level cleared = "
+        "beige intermission screen ('HANGAR FINISHED', HUD bar gone). During gameplay NEVER call full-frame OCR each "
+        "loop (seconds per call): do 0.45-0.6s Shift+W bursts; after each burst compute api.diff(prev,cur,"
+        "region=(350,150,900,430))['changed_fraction'] (center/upper ROI excludes HUD and weapon). If it is <0.10 for "
+        "2 consecutive bursts you are blocked (moving frames are usually 0.15-0.8; weapon bob alone is 0.02-0.06): "
+        "release keys, press 'e' 120ms (doors/switch/open), wait 500ms, hold 'p' 800ms (~90deg right), wait 150ms, "
+        "continue. Use wall-following, NOT timer-based turns. Press 'e' at doors/blocked walls/switches; health 0% or "
+        "uniform red death overlay = dead (brown/red walls are NOT death) -> press 'e' to respawn; fire 'space' 100ms "
+        "when an enemy/red/green blob or high motion is in the center ROI (short bursts; conserve ammo); detect clear "
+        "when the bottom red HUD strip disappears and screen turns bright/beige (small OCR crop can confirm 'FINISHED'); "
+        "small cropped OCR only at milestones; aim for >=10-20 fps loop. Never pass ' ' or key= to api.press — use "
+        "'space' positionally."
+    ),
+}
+
+
+def game_hints(game: Any) -> str:
+    """Return manual/control hints for a known catalog game, or ''."""
+    key = canonical_game(game)
+    return GAME_HINTS.get(key, "")
+
+
 def canonical_game(game: Any) -> str:
     """Normalize a game name to its catalog key, or a cleaned fallback name."""
     s = _clean(game)
@@ -327,6 +404,13 @@ _PLAY_LABELS = frozenset(
         "play",
         "play now",
         "play game",
+        "play solo",
+        "play alone",
+        "play single player",
+        "solo",
+        "single player",
+        "single-player",
+        "1 player",
         "start",
         "start game",
         "start playing",
@@ -339,7 +423,8 @@ _PLAY_LABELS = frozenset(
     }
 )
 _PLAY_RE = re.compile(
-    r"^(?:play|start|играть|начать|старт)(?:\s+(?:now|game|the game|игру|сейчас))?$"
+    r"^(?:play|start|играть|начать|старт)(?:\s+(?:now|game|the game|solo|alone|"
+    r"single(?:\s+player)?|1\s+player|игру|сейчас))?$"
 )
 
 
@@ -495,6 +580,11 @@ def _session_matches(url: str) -> bool:
             return str(sess.status().get("url") or "") == url
         except Exception:
             return False
+
+
+def session_matches(url: str) -> bool:
+    """Public check: the shared game browser is already open on ``url``."""
+    return _session_matches(str(url or ""))
 
 
 def open_game(

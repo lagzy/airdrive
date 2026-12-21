@@ -42,6 +42,13 @@ GAME_2048_URL = game_launcher.GAME_CATALOG["2048"]
         ("играй в шахматы", "play", "chess", None),
         ("открой тетрис", "open", "tetris", None),
         ("play 2048", "play", "2048", None),
+        ("play pacman and clear the level", "play", "pacman", None),
+        ("play pacman", "play", "pacman", None),
+        ("play doom e1m1", "play", "doom", None),
+        ("open doom and clear level 1", "play", "doom", None),
+        ("play 2048 and beat it", "play", "2048", None),
+        ("clear pacman level", "play", "pacman", None),
+        ("play the game of chess with me", "play", "chess", None),
         ("play snake until score 20", "play", "snake", 20),
         ("play snake to 30 points", "play", "snake", 30),
         ("play snake until score is twenty five", "play", "snake", 25),
@@ -465,6 +472,21 @@ def test_engine_open_without_play_click_is_handled_without_controller(tmp_path, 
     assert engine._task_final_summary == "Opened 2048 game"
 
 
+def _run_pending_play(engine, text: str):
+    """Run a play request and wait for its background page-open task."""
+
+    async def go():
+        out = await engine._try_local_task(text, from_voice=True)
+        task = engine._pending_game_open_task
+        assert isinstance(task, asyncio.Task)
+        await task
+        # Let the task's done callback update the engine context.
+        await asyncio.sleep(0)
+        return out
+
+    return asyncio.run(go())
+
+
 def test_engine_play_2048_to_256_hands_to_pi_with_context(tmp_path, monkeypatch):
     engine = _engine(tmp_path)
     shared = object()
@@ -486,12 +508,11 @@ def test_engine_play_2048_to_256_hands_to_pi_with_context(tmp_path, monkeypatch)
 
     monkeypatch.setattr(engine_mod.game_launcher, "open_game", fake_open)
     monkeypatch.setattr(engine_mod.game_launcher, "get_shared_session", lambda: shared)
-    out = asyncio.run(
-        engine._try_local_task("play 2048 until score 256", from_voice=True)
-    )
+    monkeypatch.setattr(engine_mod.game_launcher, "session_matches", lambda url: False)
+    out = _run_pending_play(engine, "play 2048 until score 256")
     assert out is LocalOutcome.MISS
     assert calls == [
-        ("2048", {"click_play": False, "reuse": True, "prefer_session": True})
+        ("2048", {"click_play": True, "reuse": True, "prefer_session": True})
     ]
     assert engine._last_game == "2048"
     assert engine._shared_game_browser is shared
@@ -506,6 +527,7 @@ def test_engine_play_2048_to_256_hands_to_pi_with_context(tmp_path, monkeypatch)
     assert ctx["reused"] is True
     assert ctx["title"] == "2048"
     assert isinstance(ctx["opened_at"], float) and ctx["opened_at"] > 0
+    assert ctx.get("open_pending") is not True
     # The MISS handoff must not mark the fast-path step as failed.
     assert engine._last_step is not None and engine._last_step["icon"] == "✓"
 
@@ -530,12 +552,11 @@ def test_engine_play_it_uses_remembered_game_and_score(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine_mod.game_launcher, "open_game", fake_open)
     monkeypatch.setattr(engine_mod.game_launcher, "get_shared_session", lambda: shared)
-    out = asyncio.run(
-        engine._try_local_task("play it until score 20", from_voice=True)
-    )
+    monkeypatch.setattr(engine_mod.game_launcher, "session_matches", lambda url: False)
+    out = _run_pending_play(engine, "play it until score 20")
     assert out is LocalOutcome.MISS
     assert calls == [
-        ("snake", {"click_play": False, "reuse": True, "prefer_session": True})
+        ("snake", {"click_play": True, "reuse": True, "prefer_session": True})
     ]
     assert engine._shared_game_browser is shared
     ctx = engine._pending_game_context
@@ -562,15 +583,14 @@ def test_engine_open_with_target_score_is_play_intent(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine_mod.game_launcher, "open_game", fake_open)
     monkeypatch.setattr(engine_mod.game_launcher, "get_shared_session", lambda: shared)
-    out = asyncio.run(
-        engine._try_local_task(
-            "открой браузер и запусти игру змейку пока не набери 10 очков",
-            from_voice=True,
-        )
+    monkeypatch.setattr(engine_mod.game_launcher, "session_matches", lambda url: False)
+    out = _run_pending_play(
+        engine,
+        "открой браузер и запусти игру змейку пока не набери 10 очков",
     )
     assert out is LocalOutcome.MISS
     assert calls == [
-        ("snake", {"click_play": False, "reuse": True, "prefer_session": True})
+        ("snake", {"click_play": True, "reuse": True, "prefer_session": True})
     ]
     ctx = engine._pending_game_context
     assert ctx is not None and ctx["target_score"] == 10 and ctx["game"] == "snake"
@@ -584,13 +604,70 @@ def test_engine_play_launch_failure_returns_miss_not_failed(tmp_path, monkeypatc
         raise game_launcher.GameLaunchError("no browser available")
 
     monkeypatch.setattr(engine_mod.game_launcher, "open_game", fake_open)
-    out = asyncio.run(engine._try_local_task("play snake", from_voice=True))
+    monkeypatch.setattr(engine_mod.game_launcher, "session_matches", lambda url: False)
+
+    async def go():
+        out = await engine._try_local_task("play snake", from_voice=True)
+        task = engine._pending_game_open_task
+        assert isinstance(task, asyncio.Task)
+        with pytest.raises(game_launcher.GameLaunchError):
+            await task
+        await asyncio.sleep(0)
+        return out
+
+    out = asyncio.run(go())
     assert out is LocalOutcome.MISS
-    assert engine._pending_game_context is None
     assert engine._last_game == "snake"
     assert engine._last_step is not None and engine._last_step["icon"] == "✓"
+    ctx = engine._pending_game_context
+    assert isinstance(ctx, dict)
+    assert ctx["game"] == "snake"
+    assert ctx["url"] == SNAKE_URL
+    assert ctx["open_pending"] is False
+    assert "no browser available" in ctx["open_error"]
     logs = " ".join(str(c[0]) for c in engine.bridge.log.calls)
     assert "game open failed" in logs
+
+
+def test_engine_play_fast_path_reuses_session_already_on_url(tmp_path, monkeypatch):
+    engine = _engine(tmp_path)
+    shared = object()
+    calls: list = []
+
+    def fake_open(game, **kwargs):
+        calls.append((game, kwargs))
+        return {
+            "ok": True,
+            "backend": "cdp",
+            "browser": "chrome",
+            "play_clicked": False,
+            "reused": True,
+            "foreground": True,
+            "title": "2048",
+            "game": game,
+            "url": GAME_2048_URL,
+        }
+
+    monkeypatch.setattr(engine_mod.game_launcher, "open_game", fake_open)
+    monkeypatch.setattr(engine_mod.game_launcher, "get_shared_session", lambda: shared)
+    monkeypatch.setattr(engine_mod.game_launcher, "session_matches", lambda url: url == GAME_2048_URL)
+    out = asyncio.run(
+        engine._try_local_task("play 2048 until score 256", from_voice=True)
+    )
+    assert out is LocalOutcome.MISS
+    # Already open: no background task, complete context synchronously.
+    assert engine._pending_game_open_task is None
+    assert calls == [
+        ("2048", {"click_play": False, "reuse": True, "prefer_session": True})
+    ]
+    ctx = engine._pending_game_context
+    assert isinstance(ctx, dict)
+    assert ctx["game"] == "2048" and ctx["url"] == GAME_2048_URL
+    assert ctx["target_score"] == 256 and ctx["backend"] == "cdp"
+    assert ctx["foreground"] is True and ctx["reused"] is True
+    assert ctx["title"] == "2048" and ctx["open_pending"] is not True
+    assert engine._shared_game_browser is shared
+    assert engine._last_step is not None and engine._last_step["icon"] == "✓"
 
 
 @pytest.mark.parametrize("text", ["play it", "играй пока счёт не 20"])

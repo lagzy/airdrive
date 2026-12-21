@@ -17,13 +17,17 @@ Coordinate conventions
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import math
+import numbers
+import threading
 
 import numpy as np
 
 __all__ = [
     "rgb_mask",
     "range_mask",
+    "hsv_mask",
     "connected_components",
     "find_color",
     "find_all_color",
@@ -36,8 +40,12 @@ __all__ = [
     "cell_colors",
     "color_fraction_grid",
     "mask_fraction_grid",
+    "mask_grid",
     "detect_grid",
     "bfs_path",
+    "bfs_distances",
+    "nearest",
+    "maze_step",
     "match_template",
 ]
 
@@ -74,6 +82,14 @@ def _cell_edges(length, cells):
 MAX_GRID_CELLS = 512
 MAX_GRID_TOTAL = 262_144
 MAX_BFS_CELLS = 1_000_000
+# New distance/nearest planners stay bounded so a controller cannot overflow
+# the JSONL result or spend seconds building huge distance tables.
+MAX_BFS_GRID_CELLS = 128 * 128
+MAX_BFS_GRID_SIDE = 512
+MAX_MAZE_SIDE = 128
+MAZE_ESCAPE_DEPTH = 5
+MAZE_THREAT_DISTANCE = 8.0
+_MAZE_MAX_ETA = 9999.0
 
 
 def _validate_grid(cols, rows):
@@ -94,21 +110,20 @@ def _rgb_mask_roi(roi, rgb, tol):
         raise ValueError("frame must be an HxWx3 RGB array")
     tol = max(0, int(tol))
     r, g, b = (int(v) for v in rgb)
-    channels = (roi[..., 0], roi[..., 1], roi[..., 2])
-    values = (r, g, b)
-    mask = None
-    for channel, value in zip(channels, values):
-        if roi.dtype == np.uint8:
-            lo = max(0, value - tol)
-            hi = min(255, value + tol)
-        else:
-            lo = value - tol
-            hi = value + tol
-        cond = (channel >= lo) & (channel <= hi)
-        if mask is None:
-            mask = cond
-        else:
-            mask &= cond
+    is_u8 = roi.dtype == np.uint8
+    if is_u8:
+        rlo, rhi = max(0, r - tol), min(255, r + tol)
+        glo, ghi = max(0, g - tol), min(255, g + tol)
+        blo, bhi = max(0, b - tol), min(255, b + tol)
+    else:
+        rlo, rhi = r - tol, r + tol
+        glo, ghi = g - tol, g + tol
+        blo, bhi = b - tol, b + tol
+    mask = (roi[..., 0] >= rlo) & (roi[..., 0] <= rhi)
+    mask &= roi[..., 1] >= glo
+    mask &= roi[..., 1] <= ghi
+    mask &= roi[..., 2] >= blo
+    mask &= roi[..., 2] <= bhi
     return mask
 
 
@@ -118,9 +133,11 @@ def _integral_bool(mask):
     out = np.zeros((height + 1, width + 1), dtype=np.int32)
     if height == 0 or width == 0:
         return out
-    cs = np.cumsum(mask, axis=0, dtype=np.int32)
-    cs = np.cumsum(cs, axis=1, dtype=np.int32)
-    out[1:, 1:] = cs
+    # The zero border row/column lets both cumsums run in place in one buffer
+    # instead of allocating and copying two full intermediate images.
+    out[1:, 1:] = mask
+    np.cumsum(out, axis=0, out=out)
+    np.cumsum(out, axis=1, out=out)
     return out
 
 
@@ -180,15 +197,464 @@ def range_mask(frame, low, high, region=None):
     else:
         lows = [int(v) for v in low]
         highs = [int(v) for v in high]
-    mask = None
-    for index in range(3):
-        channel = roi[..., index]
-        cond = (channel >= lows[index]) & (channel <= highs[index])
-        if mask is None:
-            mask = cond
-        else:
-            mask &= cond
+    mask = (roi[..., 0] >= lows[0]) & (roi[..., 0] <= highs[0])
+    mask &= roi[..., 1] >= lows[1]
+    mask &= roi[..., 1] <= highs[1]
+    mask &= roi[..., 2] >= lows[2]
+    mask &= roi[..., 2] <= highs[2]
     return mask
+
+
+def _parse_hsv_triplet(value, name):
+    if isinstance(value, (str, bytes, bytearray, dict)):
+        raise ValueError(f"{name} must be a 3-number (h, s, v) sequence")
+    try:
+        if len(value) != 3:
+            raise ValueError(f"{name} must have exactly 3 values (h, s, v)")
+        vals = [float(v) for v in value]
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a 3-number (h, s, v) sequence") from None
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"{name} values must be finite numbers")
+    return vals
+
+
+def _hue_mask_compact(rv, gv, bv, lo_h, hi_h):
+    """Evaluate an inclusive (wrap-aware) hue range on compact RGB pixels.
+
+    Float fallback for non-uint8 frames and rare fractional comparisons.
+    """
+    if np.issubdtype(np.asarray(rv).dtype, np.integer):
+        rv = np.asarray(rv).astype(np.int16)
+        gv = np.asarray(gv).astype(np.int16)
+        bv = np.asarray(bv).astype(np.int16)
+    else:
+        rv = np.asarray(rv).astype(np.float32)
+        gv = np.asarray(gv).astype(np.float32)
+        bv = np.asarray(bv).astype(np.float32)
+    mx = np.maximum(np.maximum(rv, gv), bv)
+    mn = np.minimum(np.minimum(rv, gv), bv)
+    is_r = mx == rv
+    is_g = (~is_r) & (mx == gv)
+    is_b = ~(is_r | is_g)
+    x = gv - bv
+    np.copyto(x, bv - rv, where=is_g)
+    np.copyto(x, rv - gv, where=is_b)
+    d = (mx - mn).astype(np.float32)
+    d += d == 0.0
+    h = x.astype(np.float32)
+    np.divide(h, d, out=h)
+    h *= 60.0
+    h += is_g * 120.0
+    h += is_b * 240.0
+    h[h < 0.0] += 360.0
+    if lo_h <= hi_h:
+        return (h >= lo_h) & (h <= hi_h)
+    return (h >= lo_h) | (h <= hi_h)
+
+
+MAX_HSV_SCRATCH_PIXELS = 4_000_000
+
+
+def _hue_ratio_intervals(lo_h, hi_h, base):
+    """Allowed ``60*(mid-low)/delta`` intervals for one max-channel branch.
+
+    Hue for a max-channel branch is ``(base + 60*x/delta) mod 360`` where
+    ``x/delta`` is in ``[-1, 1]`` and the branch covers a 120-degree arc.
+    Returns a sorted, merged list of inclusive intervals in ``[-60, 60]``
+    (degrees) for which that branch's hue lies in ``[lo_h, hi_h]``. Handles
+    wrap-around ranges; usually one interval per branch, at most two.
+    """
+    if lo_h <= hi_h:
+        segments = ((lo_h, hi_h),)
+    else:
+        segments = ((lo_h, 360.0), (0.0, hi_h))
+    found = []
+    for a, b in segments:
+        for shift in (-360.0, 0.0, 360.0):
+            lo = max(-60.0, a - base - shift)
+            hi = min(60.0, b - base - shift)
+            if lo <= hi + 1e-12:
+                # Snap near-integer bounds so the common integer-range path
+                # can keep all arithmetic in int16.
+                lo_r = round(lo)
+                hi_r = round(hi)
+                if abs(lo - lo_r) < 1e-9:
+                    lo = float(lo_r)
+                if abs(hi - hi_r) < 1e-9:
+                    hi = float(hi_r)
+                found.append((lo, hi))
+    found.sort()
+    merged = []
+    for lo, hi in found:
+        if merged and lo <= merged[-1][1] + 1e-9:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+class _HsvScratch:
+    """Reusable thread-local work buffers for the uint8 HSV mask path.
+
+    A 1280x720 mask takes a handful of passes over ~0.9M pixels; reusing
+    scratch arrays avoids most per-call allocation/page-fault overhead.
+    """
+
+    __slots__ = (
+        "height",
+        "width",
+        "mx",
+        "mn",
+        "d8",
+        "x16",
+        "t16",
+        "num",
+        "u1",
+        "u2",
+        "t1",
+        "cond",
+        "iv",
+        "ok",
+        "br",
+        "bg",
+        "bb",
+        "f",
+        "tmpf",
+    )
+
+    def __init__(self, height, width):
+        self.height = int(height)
+        self.width = int(width)
+        shape = (self.height, self.width)
+        self.mx = np.empty(shape, dtype=np.uint8)
+        self.mn = np.empty(shape, dtype=np.uint8)
+        self.d8 = np.empty(shape, dtype=np.uint8)
+        self.x16 = np.empty(shape, dtype=np.int16)
+        self.t16 = np.empty(shape, dtype=np.int16)
+        self.num = np.empty(shape, dtype=np.int16)
+        self.u1 = np.empty(shape, dtype=np.uint16)
+        self.u2 = np.empty(shape, dtype=np.uint16)
+        self.t1 = np.empty(shape, dtype=bool)
+        self.cond = np.empty(shape, dtype=bool)
+        self.iv = np.empty(shape, dtype=bool)
+        self.ok = np.empty(shape, dtype=bool)
+        self.br = np.empty(shape, dtype=bool)
+        self.bg = np.empty(shape, dtype=bool)
+        self.bb = np.empty(shape, dtype=bool)
+        self.f = None
+        self.tmpf = None
+
+    def float_buffers(self):
+        if self.f is None:
+            shape = (self.height, self.width)
+            self.f = np.empty(shape, dtype=np.float32)
+            self.tmpf = np.empty(shape, dtype=np.float32)
+        return self.f, self.tmpf
+
+
+_HSV_TLS = threading.local()
+_HSV_POOL = None
+_HSV_POOL_LOCK = threading.Lock()
+_HSV_WORKERS = 4
+
+
+def _hsv_scratch(height, width):
+    size = int(height) * int(width)
+    cache = getattr(_HSV_TLS, "scratches", None)
+    if cache is None:
+        cache = {}
+        _HSV_TLS.scratches = cache
+    key = (int(height), int(width))
+    scratch = cache.get(key)
+    if scratch is not None:
+        return scratch
+    scratch = _HsvScratch(height, width)
+    if size <= MAX_HSV_SCRATCH_PIXELS:
+        # Keep at most two shapes per thread (bounds worker memory when a
+        # non-divisible frame height produces two band sizes).
+        cache[key] = scratch
+        while len(cache) > 2:
+            cache.pop(next(iter(cache)))
+    return scratch
+
+
+def _hsv_pool():
+    global _HSV_POOL
+    pool = _HSV_POOL
+    if pool is not None:
+        return pool
+    with _HSV_POOL_LOCK:
+        if _HSV_POOL is None:
+            _HSV_POOL = ThreadPoolExecutor(
+                max_workers=_HSV_WORKERS, thread_name_prefix="airdrive-hsv"
+            )
+        return _HSV_POOL
+
+
+def _hsv_mask_float(roi, lo_h, hi_h, lo_s, hi_s, lo_v, hi_v):
+    """Float fallback for non-uint8 frames / fractional saturation bounds."""
+    r = roi[..., 0].astype(np.float32, copy=False)
+    g = roi[..., 1].astype(np.float32, copy=False)
+    b = roi[..., 2].astype(np.float32, copy=False)
+    maxc = np.maximum(np.maximum(r, g), b)
+    minc = np.minimum(np.minimum(r, g), b)
+    delta = maxc - minc
+    mask = (maxc >= lo_v) & (maxc <= hi_v)
+    if lo_s > 0.0 or hi_s < 255.0:
+        sat = delta * 255.0
+        np.divide(sat, maxc, out=sat, where=maxc > 0)
+        sat[maxc <= 0] = 0.0
+        mask &= (sat >= lo_s) & (sat <= hi_s)
+    if not mask.any():
+        return mask
+    if lo_h > 0.0 or hi_h < 360.0:
+        idx = np.flatnonzero(mask)
+        if idx.size:
+            ok = _hue_mask_compact(
+                r.reshape(-1)[idx], g.reshape(-1)[idx], b.reshape(-1)[idx], lo_h, hi_h
+            )
+            mask.reshape(-1)[idx] = ok
+    return mask
+
+
+def _hsv_mask_uint8(roi, lo_h, hi_h, lo_s, hi_s, lo_v, hi_v, out=None):
+    """Fast integer/table path for uint8 RGB frames.
+
+    Hue membership is tested per max-channel branch (r>g>b tie order) using
+    ratio intervals in ``[-60, 60]`` degrees, so the common integer hue range
+    only needs int16 cross-multiplication (no float RGB->HSV pass per pixel).
+    """
+    height, width = int(roi.shape[0]), int(roi.shape[1])
+    scratch = _hsv_scratch(height, width)
+    mask = out if out is not None else np.empty((height, width), dtype=np.bool_)
+    r = roi[..., 0]
+    g = roi[..., 1]
+    b = roi[..., 2]
+    mx = scratch.mx
+    mn = scratch.mn
+    d8 = scratch.d8
+    np.maximum(r, g, out=mx)
+    np.maximum(mx, b, out=mx)
+    np.minimum(r, g, out=mn)
+    np.minimum(mn, b, out=mn)
+    np.subtract(mx, mn, out=d8)
+    # Hue ratio denominator: for gray/black pixels (delta == 0) x == 0 too,
+    # so using delta_eff = 1 makes the ratio 0 (hue 0) and interval tests
+    # correctly include achromatic pixels only when 0 is inside the range.
+    np.maximum(d8, 1, out=mn)
+    d_eff = mn
+    # Value
+    if lo_v > 0.0:
+        np.greater_equal(mx, lo_v, out=mask)
+    else:
+        mask[:] = True
+    if hi_v < 255.0:
+        np.less_equal(mx, hi_v, out=scratch.t1)
+        np.logical_and(mask, scratch.t1, out=mask)
+    # Saturation
+    if lo_s > 0.0 or hi_s < 255.0:
+        if float(lo_s).is_integer() and float(hi_s).is_integer():
+            # Exact: sat = d*255/max, so compare d*255 against bound*max.
+            np.multiply(d8, 255, dtype=np.uint16, out=scratch.u1)
+            if lo_s > 0.0:
+                np.multiply(mx, int(lo_s), dtype=np.uint16, out=scratch.u2)
+                np.greater_equal(scratch.u1, scratch.u2, out=scratch.t1)
+                # max == 0 is black with saturation 0; lo_s > 0 excludes it.
+                np.not_equal(mx, 0, out=scratch.cond)
+                np.logical_and(scratch.t1, scratch.cond, out=scratch.t1)
+                np.logical_and(mask, scratch.t1, out=mask)
+            if hi_s < 255.0:
+                np.multiply(mx, int(hi_s), dtype=np.uint16, out=scratch.u2)
+                np.less_equal(scratch.u1, scratch.u2, out=scratch.t1)
+                np.logical_and(mask, scratch.t1, out=mask)
+        else:
+            sat = d8.astype(np.float64)
+            sat *= 255.0
+            np.divide(sat, mx, out=sat, where=mx > 0)
+            sat[mx == 0] = 0.0
+            np.greater_equal(sat, lo_s, out=scratch.t1)
+            np.logical_and(mask, scratch.t1, out=mask)
+            np.less_equal(sat, hi_s, out=scratch.t1)
+            np.logical_and(mask, scratch.t1, out=mask)
+    if not mask.any():
+        return mask
+    if lo_h <= 0.0 and hi_h >= 360.0:
+        return mask
+    specs = []
+    for base, key, a_ch, b_ch in (
+        (0.0, "br", g, b),
+        (120.0, "bg", b, r),
+        (240.0, "bb", r, g),
+    ):
+        intervals = _hue_ratio_intervals(lo_h, hi_h, base)
+        if intervals:
+            specs.append((key, a_ch, b_ch, intervals))
+    if not specs:
+        mask[:] = False
+        return mask
+
+    keys = {entry[0] for entry in specs}
+    branch_masks = {}
+    np.equal(mx, r, out=scratch.br)
+    if "br" in keys:
+        branch_masks["br"] = scratch.br
+    if keys & {"bg", "bb"}:
+        np.equal(mx, g, out=scratch.bg)
+        np.logical_not(scratch.br, out=scratch.t1)
+        np.logical_and(scratch.bg, scratch.t1, out=scratch.bg)
+        if "bg" in keys:
+            branch_masks["bg"] = scratch.bg
+    if "bb" in keys:
+        np.logical_or(scratch.br, scratch.bg, out=scratch.bb)
+        np.logical_not(scratch.bb, out=scratch.bb)
+        branch_masks["bb"] = scratch.bb
+
+    # A branch whose whole 120-degree arc is inside the range matches every
+    # pixel with that max channel, so it needs no ratio/diff computation.
+    ratio_specs = []
+    for key, a_ch, b_ch, intervals in specs:
+        full_arc = any(lo <= -60.0 and hi >= 60.0 for lo, hi in intervals)
+        ratio_specs.append((key, a_ch, b_ch, intervals, full_arc))
+
+    needed = [(key, a_ch, b_ch, ivs) for key, a_ch, b_ch, ivs, full in ratio_specs if not full]
+    use_int_path = True
+    if needed:
+        first = True
+        for key, a_ch, b_ch, _ivs in needed:
+            if first:
+                np.subtract(a_ch, b_ch, dtype=np.int16, out=scratch.x16)
+                first = False
+            else:
+                np.subtract(a_ch, b_ch, dtype=np.int16, out=scratch.t16)
+                np.copyto(scratch.x16, scratch.t16, where=branch_masks[key])
+        use_int_path = all(
+            float(lo).is_integer() and float(hi).is_integer()
+            for _key, _a, _b, ivs in needed
+            for lo, hi in ivs
+        )
+        if use_int_path:
+            np.multiply(scratch.x16, 60, out=scratch.num)
+        else:
+            fbuf, _tmpf = scratch.float_buffers()
+            np.multiply(scratch.x16, 60.0, out=fbuf)
+
+    ok_set = False
+    for key, _a_ch, _b_ch, intervals, full_arc in ratio_specs:
+        bm = branch_masks[key]
+        if full_arc:
+            if not ok_set:
+                np.copyto(scratch.ok, bm)
+                ok_set = True
+            else:
+                np.logical_or(scratch.ok, bm, out=scratch.ok)
+            continue
+        if use_int_path:
+            for index, (lo_t, hi_t) in enumerate(intervals):
+                np.multiply(d_eff, int(lo_t), dtype=np.int16, out=scratch.t16)
+                if index == 0:
+                    np.greater_equal(scratch.num, scratch.t16, out=scratch.cond)
+                else:
+                    np.greater_equal(scratch.num, scratch.t16, out=scratch.iv)
+                np.multiply(d_eff, int(hi_t), dtype=np.int16, out=scratch.t16)
+                if index == 0:
+                    np.less_equal(scratch.num, scratch.t16, out=scratch.t1)
+                    np.logical_and(scratch.cond, scratch.t1, out=scratch.cond)
+                else:
+                    np.less_equal(scratch.num, scratch.t16, out=scratch.t1)
+                    np.logical_and(scratch.iv, scratch.t1, out=scratch.iv)
+                    np.logical_or(scratch.cond, scratch.iv, out=scratch.cond)
+        else:
+            fbuf, tmpf = scratch.float_buffers()
+            for index, (lo_t, hi_t) in enumerate(intervals):
+                np.multiply(d_eff, float(lo_t), dtype=np.float32, out=tmpf)
+                if index == 0:
+                    np.greater_equal(fbuf, tmpf, out=scratch.cond)
+                else:
+                    np.greater_equal(fbuf, tmpf, out=scratch.iv)
+                np.multiply(d_eff, float(hi_t), dtype=np.float32, out=tmpf)
+                if index == 0:
+                    np.less_equal(fbuf, tmpf, out=scratch.t1)
+                    np.logical_and(scratch.cond, scratch.t1, out=scratch.cond)
+                else:
+                    np.less_equal(fbuf, tmpf, out=scratch.t1)
+                    np.logical_and(scratch.iv, scratch.t1, out=scratch.iv)
+                    np.logical_or(scratch.cond, scratch.iv, out=scratch.cond)
+        np.logical_and(scratch.cond, bm, out=scratch.cond)
+        if not ok_set:
+            np.copyto(scratch.ok, scratch.cond)
+            ok_set = True
+        else:
+            np.logical_or(scratch.ok, scratch.cond, out=scratch.ok)
+    np.logical_and(mask, scratch.ok, out=mask)
+    return mask
+
+
+def hsv_mask(frame, low_hsv, high_hsv, region=None):
+    """Boolean mask of pixels whose HSV is inside ``[low_hsv, high_hsv]``.
+
+    ``frame`` is an HxWx3 uint8 RGB array. Color ranges (inclusive):
+    ``h`` in degrees [0, 360) (0/360=red, 60=yellow, 120=green, 180=cyan,
+    240=blue, 300=magenta), ``s`` in [0, 255] and ``v`` in [0, 255].
+    When ``low_h > high_h`` the hue range wraps across red (for example
+    low=(350, 120, 80), high=(15, 255, 255)).  Saturation/value ranges do not
+    wrap; if ``low_s > high_s`` or ``low_v > high_v`` the mask is all False.
+    Region ``(x0, y0, x1, y1)`` crops the returned mask to that half-open box.
+
+    The uint8 path uses vectorized integer comparisons with reusable scratch
+    buffers (typically ~10-20ms for 1280x720); results are pure/read-only w.r.t.
+    the input frame.
+    """
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    lo = _parse_hsv_triplet(low_hsv, "low_hsv")
+    hi = _parse_hsv_triplet(high_hsv, "high_hsv")
+    lo_h = min(360.0, max(0.0, lo[0]))
+    hi_h = min(360.0, max(0.0, hi[0]))
+    lo_s = min(255.0, max(0.0, lo[1]))
+    hi_s = min(255.0, max(0.0, hi[1]))
+    lo_v = min(255.0, max(0.0, lo[2]))
+    hi_v = min(255.0, max(0.0, hi[2]))
+    x0, y0, x1, y1 = _clip_region(arr.shape, region)
+    height, width = int(y1 - y0), int(x1 - x0)
+    if height <= 0 or width <= 0:
+        return np.zeros((max(0, height), max(0, width)), dtype=bool)
+    if lo_s > hi_s or lo_v > hi_v:
+        return np.zeros((height, width), dtype=bool)
+    roi = arr[y0:y1, x0:x1, :3]
+    if roi.dtype == np.uint8:
+        if height * width >= 200_000 and height >= _HSV_WORKERS * 48:
+            bands = min(_HSV_WORKERS, height // 48)
+            out = np.empty((height, width), dtype=np.bool_)
+            base = height // bands
+            bounds = []
+            start = 0
+            for index in range(bands):
+                end = height if index == bands - 1 else start + base
+                bounds.append((start, end))
+                start = end
+
+            def _band(pair):
+                band_y0, band_y1 = pair
+                _hsv_mask_uint8(
+                    roi[band_y0:band_y1],
+                    lo_h,
+                    hi_h,
+                    lo_s,
+                    hi_s,
+                    lo_v,
+                    hi_v,
+                    out=out[band_y0:band_y1],
+                )
+
+            pool = _hsv_pool()
+            futures = [pool.submit(_band, pair) for pair in bounds]
+            for future in futures:
+                future.result()
+            return out
+        return _hsv_mask_uint8(roi, lo_h, hi_h, lo_s, hi_s, lo_v, hi_v)
+    return _hsv_mask_float(roi, lo_h, hi_h, lo_s, hi_s, lo_v, hi_v)
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +1379,33 @@ def color_fraction_grid(frame, rect, cols, rows, rgb, tol=40):
     return _mask_fraction_grid_roi(mask, cols, rows)
 
 
+def mask_grid(mask, rect, cols, rows, threshold=0.0):
+    """JSON-safe cell occupancy grid from a 2-D boolean mask.
+
+    ``rect=(x0, y0, x1, y1)`` selects the half-open area (``None`` = full
+    mask), split into ``rows`` x ``cols`` cells. Returns nested Python lists
+    shaped ``[rows][cols]``. With ``threshold <= 0`` each cell is its fraction
+    of nonzero pixels in ``[0.0, 1.0]``; with ``0 < threshold <= 1`` each cell
+    is a bool that is True when that fraction is ``>= threshold``. The input
+    mask is never modified.
+    """
+    m = np.asarray(mask)
+    if m.ndim != 2:
+        raise ValueError("mask must be a 2-D array")
+    try:
+        th = float(threshold)
+    except (TypeError, ValueError):
+        raise ValueError("threshold must be a number between 0 and 1") from None
+    if not math.isfinite(th) or th < 0.0 or th > 1.0:
+        raise ValueError("threshold must be between 0 and 1")
+    if rect is None:
+        rect = (0, 0, int(m.shape[1]), int(m.shape[0]))
+    frac = mask_fraction_grid(m, rect, cols, rows)
+    if th > 0.0:
+        return (frac >= th).tolist()
+    return frac.tolist()
+
+
 # ---------------------------------------------------------------------------
 # Grid detection
 # ---------------------------------------------------------------------------
@@ -1179,6 +1672,636 @@ def detect_grid(frame, rect, min_cell=8.0, max_cols=64, max_rows=64):
 # ---------------------------------------------------------------------------
 # Grid pathfinding
 # ---------------------------------------------------------------------------
+def _normalize_bfs_grid(blocked, width, height, max_cells, max_side):
+    if width is None and height is None:
+        if callable(blocked):
+            raise ValueError("pass width and height when blocked is callable")
+        arr = np.asarray(blocked)
+        if arr.ndim != 2:
+            raise ValueError("blocked must be a 2D [y][x] array")
+        w, h = int(arr.shape[1]), int(arr.shape[0])
+    elif width is None or height is None:
+        raise ValueError("pass both width and height (or neither)")
+    else:
+        if isinstance(width, bool) or isinstance(height, bool):
+            raise ValueError("width and height must be positive integers")
+        try:
+            w, h = int(width), int(height)
+        except (TypeError, ValueError):
+            raise ValueError("width and height must be positive integers") from None
+        if w != float(width) or h != float(height):
+            raise ValueError("width and height must be positive integers")
+        arr = None
+    if w <= 0 or h <= 0:
+        raise ValueError(f"grid dimensions must be positive, got {h}x{w}")
+    if w > max_side or h > max_side or w * h > max_cells:
+        raise ValueError(
+            f"path grid is too large ({h}x{w}); max {max_side} per axis and {max_cells} cells"
+        )
+    if callable(blocked):
+        flat = np.fromiter(
+            (bool(blocked(y, x)) for y in range(h) for x in range(w)),
+            dtype=bool,
+            count=w * h,
+        )
+        return flat.reshape(h, w), w, h
+    if arr is None:
+        arr = np.asarray(blocked)
+    if arr.ndim != 2 or arr.shape != (h, w):
+        raise ValueError(
+            f"blocked must be a 2D [y][x] array with shape ({h}, {w})"
+        )
+    return arr != 0, w, h
+
+
+def _normalize_point_list(points, width, height, label):
+    def coord(value):
+        if isinstance(value, bool):
+            raise ValueError(f"{label} coordinates must be integers")
+        if isinstance(value, numbers.Integral):
+            return int(value)
+        if isinstance(value, numbers.Real):
+            f = float(value)
+            if math.isfinite(f) and f.is_integer():
+                return int(f)
+        raise ValueError(f"{label} coordinates must be integers, got {value!r}")
+
+    def pair(point):
+        if isinstance(point, (str, bytes, bytearray, dict)):
+            raise ValueError(f"{label} must be an (x, y) pair")
+        try:
+            if len(point) != 2:
+                raise ValueError(f"{label} must be an (x, y) pair")
+        except TypeError:
+            raise ValueError(f"{label} must be an (x, y) pair") from None
+        x = coord(point[0])
+        y = coord(point[1])
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError(f"{label} ({x}, {y}) is outside grid {width}x{height}")
+        return (x, y)
+
+    if points is None:
+        return []
+    if isinstance(points, (str, bytes, bytearray, dict)):
+        raise ValueError(f"{label} must be an (x, y) pair or a list of pairs")
+    try:
+        plen = len(points)
+    except TypeError:
+        raise ValueError(f"{label} must be an (x, y) pair or a list of pairs") from None
+    if (
+        plen == 2
+        and isinstance(points[0], numbers.Real)
+        and isinstance(points[1], numbers.Real)
+    ):
+        return [pair(points)]
+    try:
+        items = list(points)
+    except TypeError:
+        raise ValueError(f"{label} must be an (x, y) pair or a list of pairs") from None
+    return [pair(p) for p in items]
+
+
+def _distances_on_grid(starts_xy, grid, width, height, max_dist):
+    flat = np.ascontiguousarray(grid, dtype=np.bool_).reshape(-1).tobytes()
+    total = width * height
+    dist = [-1] * total
+    queue = deque()
+    popleft = queue.popleft
+    append = queue.append
+    for sx, sy in starts_xy:
+        idx = sy * width + sx
+        if not flat[idx] and dist[idx] == -1:
+            dist[idx] = 0
+            append(idx)
+    while queue:
+        idx = popleft()
+        d = dist[idx]
+        if max_dist and d >= max_dist:
+            continue
+        nd = d + 1
+        x = idx % width
+        if idx >= width:
+            ni = idx - width
+            if dist[ni] == -1 and not flat[ni]:
+                dist[ni] = nd
+                append(ni)
+        if idx + width < total:
+            ni = idx + width
+            if dist[ni] == -1 and not flat[ni]:
+                dist[ni] = nd
+                append(ni)
+        if x > 0:
+            ni = idx - 1
+            if dist[ni] == -1 and not flat[ni]:
+                dist[ni] = nd
+                append(ni)
+        if x + 1 < width:
+            ni = idx + 1
+            if dist[ni] == -1 and not flat[ni]:
+                dist[ni] = nd
+                append(ni)
+    return dist
+
+
+def bfs_distances(starts, blocked, width=None, height=None, max_dist=0):
+    """4-neighbor BFS distances from one or more starts on a boolean grid.
+
+    ``blocked`` is indexed ``[y][x]`` (bool or nonzero; never mutated) or a
+    callable ``blocked(y, x)`` with explicit ``width`` and ``height``.
+    ``starts`` is one ``(x, y)`` pair or a sequence of pairs; duplicate and
+    blocked starts are ignored. Returns a flat row-major list of ints of
+    length ``width * height`` (index ``y * width + x``): 0 at free starts,
+    shortest step distance, or -1 when blocked/unreachable. ``max_dist=0``
+    means unlimited; a positive limit leaves cells farther away as -1.
+    Grids are bounded to ``MAX_BFS_GRID_SIDE`` per axis and
+    ``MAX_BFS_GRID_CELLS`` cells; invalid input raises ``ValueError``.
+    """
+    grid, w, h = _normalize_bfs_grid(
+        blocked, width, height, MAX_BFS_GRID_CELLS, MAX_BFS_GRID_SIDE
+    )
+    starts_xy = _normalize_point_list(starts, w, h, "start")
+    if isinstance(max_dist, bool):
+        raise ValueError("max_dist must be a non-negative integer")
+    try:
+        md = int(max_dist)
+    except (TypeError, ValueError):
+        raise ValueError("max_dist must be a non-negative integer") from None
+    if md != float(max_dist) or md < 0:
+        raise ValueError("max_dist must be a non-negative integer")
+    return _distances_on_grid(starts_xy, grid, w, h, md)
+
+
+def nearest(start, targets, blocked, width=None, height=None):
+    """Nearest reachable target from ``start`` (4-neighbor BFS).
+
+    Returns ``{"target": (x, y), "distance": int}`` or ``None`` when no target
+    is reachable. ``blocked`` is ``[y][x]`` like :func:`bfs_path`; inputs are
+    never mutated. ``targets`` is a sequence of ``(x, y)`` pairs (ties pick
+    the earliest target in the list).
+    """
+    grid, w, h = _normalize_bfs_grid(
+        blocked, width, height, MAX_BFS_GRID_CELLS, MAX_BFS_GRID_SIDE
+    )
+    start_xy = _normalize_point_list(start, w, h, "start")
+    targets_xy = _normalize_point_list(targets, w, h, "target")
+    if not start_xy or not targets_xy:
+        return None
+    dist = _distances_on_grid(start_xy, grid, w, h, 0)
+    best = None
+    best_d = None
+    for tx, ty in targets_xy:
+        d = dist[ty * w + tx]
+        if d >= 0 and (best_d is None or d < best_d):
+            best = [tx, ty]
+            best_d = d
+    if best is None:
+        return None
+    return {"target": (best[0], best[1]), "distance": int(best_d)}
+
+
+def _maze_nonneg_number(value, name):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number >= 0")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0")
+    return result
+
+
+def _maze_grid(blocked, max_cells):
+    if blocked is None:
+        raise ValueError("blocked must be a 2D [y][x] array")
+    if isinstance(max_cells, bool) or not isinstance(max_cells, numbers.Integral):
+        raise ValueError("max_cells must be a positive integer")
+    limit = int(max_cells)
+    if limit <= 0:
+        raise ValueError("max_cells must be a positive integer")
+    limit = min(limit, MAX_BFS_GRID_CELLS)
+    try:
+        grid = np.asarray(blocked)
+    except (TypeError, ValueError):
+        raise ValueError("blocked must be a rectangular 2D [y][x] array") from None
+    if grid.ndim != 2:
+        raise ValueError("blocked must be a 2D [y][x] array")
+    height, width = int(grid.shape[0]), int(grid.shape[1])
+    if height <= 0 or width <= 0:
+        raise ValueError("blocked grid must be non-empty")
+    if width > MAX_MAZE_SIDE or height > MAX_MAZE_SIDE or width * height > limit:
+        raise ValueError(
+            f"maze grid is too large ({height}x{width}); max {MAX_MAZE_SIDE}x{MAX_MAZE_SIDE} "
+            f"and {limit} cells"
+        )
+    free = np.ascontiguousarray(grid == 0, dtype=np.bool_)
+    return free.reshape(-1).tobytes(), width, height
+
+
+def _maze_single_point(value, width, height, label):
+    points = _normalize_point_list(value, width, height, label)
+    if len(points) != 1:
+        raise ValueError(f"{label} must be an (x, y) pair")
+    return points[0]
+
+
+def _maze_points(value, width, height, label):
+    if value is None:
+        return []
+    return _normalize_point_list(value, width, height, label)
+
+
+def _maze_enemies(value, width, height, default_speed):
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        entries = [value]
+    elif isinstance(value, (str, bytes, bytearray)):
+        raise ValueError("enemies must be a list of cells or dicts")
+    else:
+        try:
+            plen = len(value)
+        except TypeError:
+            raise ValueError("enemies must be a list of cells or dicts") from None
+        if (
+            plen == 2
+            and isinstance(value[0], numbers.Real)
+            and isinstance(value[1], numbers.Real)
+        ):
+            entries = [value]
+        else:
+            entries = list(value)
+    active = []
+    for index, entry in enumerate(entries):
+        if isinstance(entry, dict):
+            if "pos" not in entry:
+                raise ValueError(f"enemy[{index}].pos must be an (x, y) pair")
+            pos = _maze_single_point(entry.get("pos"), width, height, f"enemy[{index}].pos")
+            frightened = entry.get("frightened", False)
+            if isinstance(frightened, np.bool_):
+                frightened = bool(frightened)
+            if not isinstance(frightened, bool):
+                raise ValueError(f"enemy[{index}].frightened must be a bool")
+            if "speed" in entry and entry.get("speed") is not None:
+                speed = _maze_nonneg_number(entry.get("speed"), f"enemy[{index}].speed")
+            else:
+                speed = default_speed
+            if not frightened:
+                active.append((pos, speed))
+        else:
+            pos = _maze_single_point(entry, width, height, f"enemy[{index}]")
+            active.append((pos, default_speed))
+    return active
+
+
+def _maze_bfs_tree(start, free, width, height):
+    total = width * height
+    dist = [-1] * total
+    parent = [-1] * total
+    first = [-1] * total
+    dist[start] = 0
+    parent[start] = start
+    first[start] = start
+    order = [start]
+    queue = deque([start])
+    popleft = queue.popleft
+    append = queue.append
+    while queue:
+        idx = popleft()
+        nd = dist[idx] + 1
+        x = idx % width
+        if idx >= width:
+            ni = idx - width
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                parent[ni] = idx
+                first[ni] = ni if idx == start else first[idx]
+                append(ni)
+                order.append(ni)
+        if idx + width < total:
+            ni = idx + width
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                parent[ni] = idx
+                first[ni] = ni if idx == start else first[idx]
+                append(ni)
+                order.append(ni)
+        if x > 0:
+            ni = idx - 1
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                parent[ni] = idx
+                first[ni] = ni if idx == start else first[idx]
+                append(ni)
+                order.append(ni)
+        if x + 1 < width:
+            ni = idx + 1
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                parent[ni] = idx
+                first[ni] = ni if idx == start else first[idx]
+                append(ni)
+                order.append(ni)
+    return dist, parent, first, order
+
+
+def _maze_bfs_dist(start, free, width, height):
+    total = width * height
+    dist = [-1] * total
+    dist[start] = 0
+    queue = deque([start])
+    popleft = queue.popleft
+    append = queue.append
+    while queue:
+        idx = popleft()
+        nd = dist[idx] + 1
+        x = idx % width
+        if idx >= width:
+            ni = idx - width
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                append(ni)
+        if idx + width < total:
+            ni = idx + width
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                append(ni)
+        if x > 0:
+            ni = idx - 1
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                append(ni)
+        if x + 1 < width:
+            ni = idx + 1
+            if dist[ni] == -1 and free[ni]:
+                dist[ni] = nd
+                append(ni)
+    return dist
+
+
+def _maze_escape_ok(start, free, width, height):
+    """Simple 5-tile escape check: at least two exits and 5 reachable tiles."""
+    if not free[start]:
+        return False
+    x = start % width
+    neighbors = []
+    if start >= width and free[start - width]:
+        neighbors.append(start - width)
+    if start + width < width * height and free[start + width]:
+        neighbors.append(start + width)
+    if x > 0 and free[start - 1]:
+        neighbors.append(start - 1)
+    if x + 1 < width and free[start + 1]:
+        neighbors.append(start + 1)
+    if len(neighbors) < 2:
+        return False
+    seen = {start}
+    queue = deque((n, 1) for n in neighbors)
+    seen.update(neighbors)
+    count = len(neighbors)
+    if count >= MAZE_ESCAPE_DEPTH:
+        return True
+    while queue:
+        idx, depth = queue.popleft()
+        if depth >= MAZE_ESCAPE_DEPTH:
+            continue
+        x = idx % width
+        nxt = []
+        if idx >= width and free[idx - width]:
+            nxt.append(idx - width)
+        if idx + width < width * height and free[idx + width]:
+            nxt.append(idx + width)
+        if x > 0 and free[idx - 1]:
+            nxt.append(idx - 1)
+        if x + 1 < width and free[idx + 1]:
+            nxt.append(idx + 1)
+        for ni in nxt:
+            if ni not in seen:
+                seen.add(ni)
+                count += 1
+                if count >= MAZE_ESCAPE_DEPTH:
+                    return True
+                queue.append((ni, depth + 1))
+    return False
+
+
+def maze_step(
+    player,
+    targets,
+    enemies,
+    blocked,
+    power=None,
+    speed_ratio=0.95,
+    margin=1.0,
+    max_cells=16384,
+):
+    """Generic grid pursuit/escape planner (collect, chase, or flee).
+
+    ``blocked`` is a 2D ``[y][x]`` grid (bool/int; nonzero = wall).
+    ``player``, ``targets``, ``power`` and enemy positions are integer
+    ``(x, y)`` frame cells. ``enemies`` items are cells or dicts
+    ``{"pos": (x, y), "frightened": bool, "speed": float >= 0}``; frightened
+    enemies are ignored as threats, and ``speed`` overrides ``speed_ratio``
+    (enemy speed relative to our one-cell-per-step speed).
+
+    Candidate collectibles/power cells must be reachable free cells and safe
+    along the shortest route: at every route cell our arrival step plus
+    ``margin`` must be <= the earliest enemy arrival time (enemy distance /
+    speed). A simple 5-tile escape check prefers non-dead-end targets. When
+    enemies are within ``MAZE_THREAT_DISTANCE`` cells and a safe power cell is
+    reachable, a power cell is preferred; otherwise the nearest safe target is
+    chosen. With no safe objective, it flees toward the reachable cell
+    maximizing ``min_enemy_eta - our_distance``. Ties prefer the safest first
+    neighbor, then deterministic coordinates. Grids are bounded to 128x128 and
+    ``max_cells`` (at most 16384). Returns a JSON-safe dict with keys ``step``
+    (``[x, y]`` or None), ``target`` (``[x, y]`` or None), ``kind``
+    (``target|power|flee|none``), ``safe`` (bool), ``dist`` (int), ``danger``
+    (finite float) and ``reason`` (short str). Inputs are never mutated.
+    """
+    free, width, height = _maze_grid(blocked, max_cells)
+    total = width * height
+    ratio = _maze_nonneg_number(speed_ratio, "speed_ratio")
+    safety_margin = _maze_nonneg_number(margin, "margin")
+    player_xy = _maze_single_point(player, width, height, "player")
+    target_points = _maze_points(targets, width, height, "target")
+    power_points = _maze_points(power, width, height, "power")
+    active_enemies = _maze_enemies(enemies, width, height, ratio)
+
+    px, py = player_xy
+    pstart = py * width + px
+    pdist, parent, first_step, order = _maze_bfs_tree(pstart, free, width, height)
+
+    eta = None
+    route_safe = None
+    threatened = False
+    if active_enemies:
+        eta_np = np.full(total, np.inf, dtype=np.float64)
+        grouped = {}
+        for (ex, ey), speed in active_enemies:
+            eidx = ey * width + ex
+            prev = grouped.get(eidx)
+            if prev is None or speed > prev:
+                grouped[eidx] = speed
+        for eidx, speed in grouped.items():
+            edist = _maze_bfs_dist(eidx, free, width, height)
+            darr = np.asarray(edist, dtype=np.float64)
+            if speed <= 0.0:
+                field = np.where(darr == 0.0, 0.0, np.inf)
+            else:
+                field = np.where(darr < 0.0, np.inf, darr / speed)
+            np.minimum(eta_np, field, out=eta_np)
+        eta = eta_np.tolist()
+        route_safe = bytearray(total)
+        route_safe[pstart] = 1 if (pdist[pstart] + safety_margin <= eta[pstart]) else 0
+        for cell in order[1:]:
+            if pdist[cell] + safety_margin <= eta[cell] and route_safe[parent[cell]]:
+                route_safe[cell] = 1
+        min_enemy_steps = None
+        for eidx in grouped:
+            ex, ey = eidx % width, eidx // width
+            step_dist = pdist[eidx]
+            if step_dist < 0:
+                step_dist = abs(ex - px) + abs(ey - py)
+            if min_enemy_steps is None or step_dist < min_enemy_steps:
+                min_enemy_steps = step_dist
+        threatened = (
+            min_enemy_steps is not None
+            and float(min_enemy_steps) <= MAZE_THREAT_DISTANCE
+        )
+
+    def _eta_at(cell):
+        if eta is None:
+            return math.inf
+        return eta[cell]
+
+    def _danger_at(cell):
+        if eta is None:
+            return 0.0
+        value = eta[cell]
+        if not math.isfinite(value):
+            return _MAZE_MAX_ETA
+        return float(value)
+
+    def _pick_objective(points):
+        if not points:
+            return None
+        candidates = []
+        seen = set()
+        for tx, ty in points:
+            cell = ty * width + tx
+            if cell in seen:
+                continue
+            seen.add(cell)
+            if not free[cell]:
+                continue
+            dist = pdist[cell]
+            if dist < 0:
+                continue
+            if route_safe is not None and not route_safe[cell]:
+                continue
+            candidates.append((dist, cell))
+        if not candidates:
+            return None
+        candidates.sort()
+        best = None
+        best_key = None
+        best_score = float("inf")
+        for dist, cell in candidates:
+            if best_key is not None and dist > best_score + 1e-9:
+                break
+            escape = _maze_escape_ok(cell, free, width, height)
+            score = float(dist) + (0.0 if escape else 2.0)
+            first = first_step[cell]
+            feta = _eta_at(first) if first >= 0 else math.inf
+            feta = feta if math.isfinite(feta) else _MAZE_MAX_ETA
+            teta = _eta_at(cell)
+            teta_key = teta if math.isfinite(teta) else _MAZE_MAX_ETA
+            key = (score, -feta, -teta_key, cell)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_score = score
+                best = (cell, dist, escape)
+        return best
+
+    def _pick_result(pick, kind, reason):
+        cell, dist, _escape = pick
+        tx, ty = cell % width, cell // width
+        if cell == pstart:
+            step = None
+        else:
+            step_cell = first_step[cell]
+            step = [int(step_cell % width), int(step_cell // width)]
+        return {
+            "step": step,
+            "target": [int(tx), int(ty)],
+            "kind": kind,
+            "safe": True,
+            "dist": int(dist),
+            "danger": float(_danger_at(cell)),
+            "reason": reason,
+        }
+
+    safe_power = None
+    if threatened and power_points:
+        safe_power = _pick_objective(power_points)
+        if safe_power is not None:
+            return _pick_result(safe_power, "power", "safe power-up; enemy nearby")
+    safe_target = _pick_objective(target_points) if target_points else None
+    if safe_target is not None:
+        return _pick_result(safe_target, "target", "nearest safe target")
+    if power_points:
+        if safe_power is None:
+            safe_power = _pick_objective(power_points)
+        if safe_power is not None:
+            return _pick_result(safe_power, "power", "safe power-up")
+
+    if len(order) <= 1:
+        return {
+            "step": None,
+            "target": None,
+            "kind": "none",
+            "safe": False,
+            "dist": 0,
+            "danger": float(_danger_at(pstart)),
+            "reason": "no reachable moves",
+        }
+    if eta is None:
+        return {
+            "step": None,
+            "target": None,
+            "kind": "none",
+            "safe": False,
+            "dist": 0,
+            "danger": 0.0,
+            "reason": "no reachable safe target",
+        }
+
+    best_cell = None
+    best_key = None
+    for cell in order:
+        eta_cell = eta[cell]
+        score = (eta_cell if math.isfinite(eta_cell) else _MAZE_MAX_ETA) - pdist[cell]
+        first = first_step[cell]
+        feta = eta[first] if first >= 0 else math.inf
+        feta = feta if math.isfinite(feta) else _MAZE_MAX_ETA
+        key = (score, feta, -pdist[cell], -cell)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_cell = cell
+    fx, fy = best_cell % width, best_cell // width
+    if best_cell == pstart:
+        step = None
+    else:
+        step_cell = first_step[best_cell]
+        step = [int(step_cell % width), int(step_cell // width)]
+    return {
+        "step": step,
+        "target": [int(fx), int(fy)],
+        "kind": "flee",
+        "safe": False,
+        "dist": int(pdist[best_cell]),
+        "danger": float(_danger_at(best_cell)),
+        "reason": "flee to maximize enemy ETA minus our distance",
+    }
+
+
 def bfs_path(start, goal, blocked, width, height):
     """4-neighbor shortest path from ``start`` to ``goal`` on a boolean grid.
 

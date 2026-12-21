@@ -756,7 +756,7 @@ def test_key_down_up_release_keys_tracks_and_releases_in_reverse():
         api.key_up("w")
         assert len(backend.events) == count
 
-        for bad in ("ctrl+w", "w+ctrl", "definitelynotakey", ""):
+        for bad in ("a+b", "ctrl+shift", "definitelynotakey", ""):
             with pytest.raises(ValueError):
                 api.key_down(bad)
             with pytest.raises(ValueError):

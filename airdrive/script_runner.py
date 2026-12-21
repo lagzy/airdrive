@@ -5,9 +5,13 @@ repetitive or real-time desktop interaction. AirDrive runs it in a subprocess
 at capture speed, so cloud-model turn latency stays out of the per-action loop.
 
 No game/app-specific behavior lives here. A controller can only:
-  * observe the live screen via ``api.grab()`` (RGB numpy array, same pixel
-    space as ``desktop_observe``), and
-  * send ordinary keyboard/mouse input via ``api.press/click/drag/scroll/...``.
+  * observe the live screen via ``api.grab()``/``api.grab_roi()`` (RGB numpy
+    array, same pixel space as ``desktop_observe``; latest frame immediately),
+    or wait for a newer frame via ``api.next_frame()``/``api.wait_change()``,
+    and
+  * send ordinary keyboard/mouse input via ``api.press/click/drag/scroll/...``;
+    pointer coordinates are frame pixels in ``[0, frame_width) x [0, frame_height)``
+    and keys may be single keys or modifier chords (e.g. ``shift+w``, ``alt+tab``).
 
 Source is AST-checked and runs with a restricted builtin/import set: no files,
 OS, network, window handles or app/game internals. It is therefore a general
@@ -60,7 +64,8 @@ CHANGE_MIN_FRACTION = 0.0005
 # A long controller call that has already sent input and then goes this long
 # without any new input is almost always stuck on an unrecognized screen
 # (start/menu/game-over prompt) or a broken detection loop. Stop it early so
-# the planner gets the final frame + diagnostics instead of waiting out 90s.
+# the planner gets the final frame + diagnostics instead of waiting out the
+# full run (held keys/buttons count as continuous input and are exempt).
 NO_INPUT_STALL_SECONDS = 30.0
 # Faster static-screen detector: after the controller has sent input, a screen
 # that shows no change and receives no input for this long is dead (e.g. a
@@ -262,6 +267,8 @@ SAFE_NUMPY_ATTRS = frozenset(
         "bool8",
         "broadcast_to",
         "ceil",
+        "choose",
+        "compress",
         "clip",
         "column_stack",
         "concatenate",
@@ -322,8 +329,11 @@ SAFE_NUMPY_ATTRS = frozenset(
         "greater",
         "greater_equal",
         "hstack",
+        "histogram",
         "hypot",
         "identity",
+        "indices",
+        "ix_",
         "imag",
         "int8",
         "int16",
@@ -340,6 +350,7 @@ SAFE_NUMPY_ATTRS = frozenset(
         "isin",
         "kron",
         "left_shift",
+        "lexsort",
         "less",
         "less_equal",
         "linspace",
@@ -393,6 +404,7 @@ SAFE_NUMPY_ATTRS = frozenset(
         "real",
         "remainder",
         "repeat",
+        "ravel_multi_index",
         "reshape",
         "right_shift",
         "rint",
@@ -732,15 +744,19 @@ _PUBLIC_API_ATTRS = frozenset(
         "frame_width",
         "grab",
         "grab_roi",
+        "hsv_mask",
         "key_down",
         "key_up",
         "log",
         "match_template",
+        "mask_grid",
+        "maze_step",
         "motion_components",
         "mouse_down",
         "mouse_up",
         "move",
         "move_relative",
+        "nearest",
         "next_frame",
         "ocr",
         "press",
@@ -759,6 +775,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "top_colors",
         "type_text",
         "wait_change",
+        "bfs_distances",
     }
 )
 
@@ -1053,6 +1070,9 @@ class ControllerAPI:
         self.logs: list[str] = []
         self.result: str = ""
         self.finished_message: str = ""
+        # True only when the controller called api.finish(..., success=True).
+        # Used by the planner to end the task on a verified goal.
+        self.result_success: bool = False
         self._inputs_sent = 0
         self._last_input_at = self._start
         self._last_frame_at = self._start
@@ -1105,6 +1125,16 @@ class ControllerAPI:
         self._release_all_input()
         raise ControllerStopped(message)
 
+    def _has_held_input(self) -> bool:
+        """Whether a key or mouse button is currently held down.
+
+        A held key/button is continuous input (e.g. game movement or a
+        static-screen hold), so the no-input/static-screen stall watchdogs
+        must not treat that wait as a dead controller.
+        """
+        held = self._held_keys
+        return bool((held is not None and getattr(held, "keys", None)) or self._held_buttons)
+
     def check_stop(self) -> None:
         if self._stop_flag:
             self._raise_stopped(self._stop_reason or "stopped by user")
@@ -1120,6 +1150,7 @@ class ControllerAPI:
             self._raise_stopped(f"controller time limit ({self.seconds:g}s) reached")
         if (
             self._inputs_sent > 0
+            and not self._has_held_input()
             and self.seconds > NO_INPUT_STALL_SECONDS
             and elapsed >= NO_INPUT_STALL_SECONDS
             and (now - self._last_input_at) >= NO_INPUT_STALL_SECONDS
@@ -1137,6 +1168,7 @@ class ControllerAPI:
         # ~6s instead of burning a 20s pilot.
         if (
             self._inputs_sent > 0
+            and not self._has_held_input()
             and self._last_frame_sig is not None
             and self.counts["frames"] >= 2
             and elapsed >= STATIC_STALL_SECONDS
@@ -1266,24 +1298,54 @@ class ControllerAPI:
 
     # --------------------------------------------------------------- controls
     def _to_global(self, x: Any, y: Any) -> tuple[float, float]:
+        """Map a frame-pixel point to screen coordinates; reject out-of-frame."""
         from .core.act.mapping import frame_to_screen
 
+        width = int(self.frame_width)
+        height = int(self.frame_height)
+        try:
+            fx = float(x)
+            fy = float(y)
+        except (TypeError, ValueError):
+            fx = fy = None
+        if (
+            fx is None
+            or fy is None
+            or not (math.isfinite(fx) and math.isfinite(fy))
+            or not (0.0 <= fx < float(width) and 0.0 <= fy < float(height))
+        ):
+            def _fmt(value: Any, parsed: float | None) -> str:
+                if parsed is not None and math.isfinite(parsed):
+                    return f"{parsed:g}"
+                return repr(value)
+
+            raise ValueError(
+                f"point ({_fmt(x, fx)}, {_fmt(y, fy)}) is outside the "
+                f"{width}x{height} frame; use frame pixel coordinates"
+            )
         point = frame_to_screen(
-            float(x),
-            float(y),
+            fx,
+            fy,
             self._display,
-            float(self.frame_width),
-            float(self.frame_height),
+            float(width),
+            float(height),
         )
         if point is None:
             raise ValueError(
-                f"coordinates ({x!r}, {y!r}) are outside the controller frame "
-                f"({self.frame_width}x{self.frame_height}) or display geometry is invalid"
+                f"point ({fx:g}, {fy:g}) is outside the {width}x{height} frame "
+                "or display geometry is invalid"
             )
         return point
 
     def _keys_for_press(self, key: Any) -> str:
-        from .core.act.keys import parse_combo
+        """Normalize one key or a modifier chord to canonical '+'-joined form.
+
+        Supports one non-modifier key plus any modifiers, e.g. ``shift+w``,
+        ``ctrl+shift+t``, ``alt+tab`` (``alt`` aliases ``option``). Duplicate
+        modifiers are collapsed and modifiers are placed before the main key so
+        hold/release happen in a safe order.
+        """
+        from .core.act.keys import MODIFIERS, parse_combo
 
         raw = str(key or "").strip().lower()
         if not raw:
@@ -1291,11 +1353,26 @@ class ControllerAPI:
         keys = parse_combo(raw)
         if not keys:
             raise ValueError(f"unknown key {key!r}")
+        mods: list[str] = []
+        mains: list[str] = []
+        for name in keys:
+            if name in MODIFIERS:
+                if name not in mods:
+                    mods.append(name)
+            else:
+                mains.append(name)
         if len(keys) == 1:
             return keys[0]
-        if len(keys) == 2 and keys[0] == "shift":
-            return "+".join(keys)
-        raise ValueError("only a single key or shift+key is allowed in controller scripts")
+        if len(mains) == 1:
+            return "+".join(mods + mains)
+        if not mains:
+            raise ValueError(
+                "key chord needs a non-modifier key (for example 'alt+tab' or 'ctrl+shift+t')"
+            )
+        raise ValueError(
+            "controller scripts support one key plus modifiers "
+            f"(for example 'shift+w' or 'alt+tab'); got {key!r}"
+        )
 
     def _held_key_state(self):
         if self._held_keys is None:
@@ -1361,7 +1438,7 @@ class ControllerAPI:
         self._release_held_buttons()
 
     def key_down(self, key: str) -> None:
-        """Hold ``key`` (or ``shift+key``) down until key_up/release_keys/close."""
+        """Hold a key or modifier chord (e.g. ``shift+w``, ``alt+tab``) down."""
         self.check_stop()
         from .core.act.events import OSEvent
         from .core.act.keys import KEY_CODES
@@ -1405,7 +1482,7 @@ class ControllerAPI:
             self._mark_input("key_down", combo)
 
     def key_up(self, key: str) -> None:
-        """Release a key (or shift+key) held by key_down.
+        """Release a key or modifier chord held by key_down.
 
         Releases are unconditional: they skip stop/time/focus/safety gates so
         a held key can always come back up even after focus moves away.
@@ -1451,7 +1528,7 @@ class ControllerAPI:
         self._release_held_keys()
 
     def press(self, key: str, hold_ms: float = DEFAULT_HOLD_MS) -> None:
-        """Press a key (or shift+key) for hold_ms milliseconds."""
+        """Press a key or modifier chord (e.g. ``shift+w``, ``alt+tab``)."""
         self.check_stop()
         from .core.act.events import HeldState, plan_events
         from .core.commands import Command
@@ -1637,14 +1714,15 @@ class ControllerAPI:
             raise ValueError(
                 "pass both x and y, or neither to release at the last position"
             )
+        explicit_point = self._to_global(x, y) if x is not None else None
         with self._input_lock:
             pos = self._held_buttons.get(btn)
             if pos is None:
                 return
-            if x is None:
+            if explicit_point is None:
                 gx, gy = pos
             else:
-                gx, gy = self._to_global(x, y)
+                gx, gy = explicit_point
             backend = self._backend
             if backend is None:
                 self._held_buttons.pop(btn, None)
@@ -1951,16 +2029,35 @@ class ControllerAPI:
         self._record_frame(frame, grab_ms=grab_ms, seq=seq)
         return frame
 
-    def grab(self, copy: bool = True):
-        """Return the current screen as an RGB numpy array (frame_height, frame_width, 3).
+    @staticmethod
+    def _wait_seconds(wait_ms: Any) -> float:
+        """Parse an optional shared-frame freshness wait in milliseconds."""
+        if wait_ms is None:
+            return 0.0
+        try:
+            wait_value = float(wait_ms)
+        except (TypeError, ValueError):
+            raise ValueError("wait_ms must be a number") from None
+        if not math.isfinite(wait_value) or wait_value < 0:
+            raise ValueError("wait_ms must be a finite number >= 0")
+        return wait_value / 1000.0
 
+    def grab(self, copy: bool = True, wait_ms: float = 0.0):
+        """Return the latest screen immediately as an RGB numpy array.
+
+        Shape is ``(frame_height, frame_width, 3)``. By default (``wait_ms=0``)
+        this returns the newest shared frame with no waiting; pass a positive
+        ``wait_ms`` only when you explicitly need a newer shared sequence. For
+        normal frame waits use ``api.next_frame()`` or ``api.wait_change()``.
         Shared frames are always read as an owned snapshot; ``copy=False`` may
         skip a redundant second copy but still never exposes shared memory.
         """
-        return self._capture_rgb(copy=copy)
+        return self._capture_rgb(
+            wait_s=self._wait_seconds(wait_ms), copy=copy
+        )
 
     def next_frame(self, timeout_ms: float = 500, copy: bool = True):
-        """Return the newest frame, waiting up to timeout_ms for a new one.
+        """Waiting primitive: return the newest frame, waiting up to timeout_ms.
 
         Waits for a shared-frame sequence newer than the last frame this
         controller observed, skipping identical heartbeat republishes. When no
@@ -1995,7 +2092,7 @@ class ControllerAPI:
         timeout_ms: float = 800,
         copy: bool = True,
     ):
-        """Poll fresh frames until ``previous_frame`` meaningfully changes.
+        """Waiting primitive: poll fresh frames until ``previous_frame`` changes.
 
         Returns ``(frame, changed)``. A pixel changes when its max channel
         delta exceeds ``threshold`` (``vision_kit.frame_diff`` semantics). The
@@ -2058,9 +2155,24 @@ class ControllerAPI:
             frame = np.array(frame, dtype=np.uint8, copy=True)
         return frame, changed
 
-    def grab_roi(self, x0: float, y0: float, x1: float, y1: float, copy: bool = True):
-        """Grab only a rectangular region (frame coordinates) for faster vision."""
-        frame = self._capture_rgb()
+    def grab_roi(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        copy: bool = True,
+        wait_ms: float = 0.0,
+    ):
+        """Grab a rectangular region from the latest frame immediately.
+
+        ``(x0, y0, x1, y1)`` are half-open frame coordinates. By default
+        (``wait_ms=0``) no waiting is done; use ``api.next_frame()`` or
+        ``api.wait_change()`` when you need a newer frame, or pass a positive
+        ``wait_ms`` to explicitly wait for a newer shared sequence.
+        """
+        wait_s = self._wait_seconds(wait_ms)
+        frame = self._capture_rgb(wait_s=wait_s)
         h, w = int(frame.shape[0]), int(frame.shape[1])
         try:
             ax = max(0, min(w, int(round(float(x0)))))
@@ -2120,6 +2232,12 @@ class ControllerAPI:
         from . import vision_kit
 
         return vision_kit.range_mask(frame, low, high, region=region)
+
+    def hsv_mask(self, frame, low_hsv, high_hsv, region=None):
+        """HSV color-range mask (RGB frame; h 0-360, s/v 0-255; bool 2D)."""
+        from . import vision_kit
+
+        return vision_kit.hsv_mask(frame, low_hsv, high_hsv, region=region)
 
     def components(self, mask, min_area: int = 4, max_components: int = 64):
         from . import vision_kit
@@ -2200,6 +2318,12 @@ class ControllerAPI:
 
         return vision_kit.color_fraction_grid(frame, rect, cols, rows, rgb, tol=tol)
 
+    def mask_grid(self, mask, rect, cols: int, rows: int, threshold: float = 0.0):
+        """JSON-safe rows x cols occupancy grid from a 2D mask (fractions or bool)."""
+        from . import vision_kit
+
+        return vision_kit.mask_grid(mask, rect, cols, rows, threshold=threshold)
+
     def detect_grid(
         self,
         frame,
@@ -2275,6 +2399,55 @@ class ControllerAPI:
                 height, width = int(arr.shape[0]), int(arr.shape[1])
             w, h = int(width), int(height)
         return vision_kit.bfs_path(start, goal, blocked, w, h)
+
+    def bfs_distances(self, starts, blocked, width: int | None = None, height: int | None = None, max_dist: int = 0):
+        """Flat 4-neighbor BFS distance list (-1 unreachable) from one/many starts."""
+        from . import vision_kit
+
+        return vision_kit.bfs_distances(
+            starts, blocked, width=width, height=height, max_dist=max_dist
+        )
+
+    def nearest(self, start, targets, blocked, width: int | None = None, height: int | None = None):
+        """Nearest reachable target: {"target": (x, y), "distance": int} or None."""
+        from . import vision_kit
+
+        return vision_kit.nearest(
+            start, targets, blocked, width=width, height=height
+        )
+
+    def maze_step(
+        self,
+        player,
+        targets,
+        enemies,
+        blocked,
+        power=None,
+        speed_ratio: float = 0.95,
+        margin: float = 1.0,
+        max_cells: int = 16384,
+    ):
+        """Generic grid pursuit/escape planner; returns a JSON-safe step dict.
+
+        Cells are ``(x, y)`` in a bounded ``blocked`` ``[y][x]`` grid (<=128x128,
+        <=max_cells). ``enemies`` may be cells or dicts
+        ``{"pos": (x, y), "frightened": bool, "speed": float}``. Picks the
+        nearest safe target/power cell (preferring safe power when enemies are
+        close), else the first step toward the safest flee cell. Result:
+        ``{"step", "target", "kind", "safe", "dist", "danger", "reason"}``.
+        """
+        from . import vision_kit
+
+        return vision_kit.maze_step(
+            player,
+            targets,
+            enemies,
+            blocked,
+            power=power,
+            speed_ratio=speed_ratio,
+            margin=margin,
+            max_cells=max_cells,
+        )
 
     def match_template(self, frame, template, threshold: float = 0.85, region=None):
         from . import vision_kit
@@ -2812,13 +2985,22 @@ class ControllerAPI:
             self.finish(summary[:1_000])
         return entry
 
-    def finish(self, message: str = "") -> None:
+    def finish(self, message: str = "", success: bool = False) -> None:
+        """Stop the controller with a summary.
+
+        Pass ``success=True`` (optionally positionally: ``api.finish("won",
+        True)``) only when the controller verified the requested goal from
+        live screen state; that lets the planner end the task immediately.
+        """
+        if not isinstance(success, bool):
+            raise ValueError("finish success must be a boolean")
+        self.result_success = success
         self.finished_message = str(message or "")[:2_000]
         self._release_all_input()
         raise ControllerFinished(self.finished_message)
 
     def read_screen(self):
-        """Alias for grab() for readability in controller code."""
+        """Alias for grab(): returns the latest frame immediately (no wait)."""
         return self.grab()
 
     def progress(self, note: Any = "") -> None:
@@ -3212,6 +3394,12 @@ async def run_controller_subprocess(
         "state_keys": list(data.get("state_keys") or []),
         "state_snapshot": state_snapshot,
         "checkpoints": _checkpoint_snapshot(data.get("checkpoints")),
+        "result_success": bool(
+            ok
+            and not timed_out
+            and status == "finished"
+            and data.get("result_success") is True
+        ),
         "stdout": (out or b"").decode("utf-8", "replace"),
         "stderr": (err or b"").decode("utf-8", "replace"),
         "exit_code": exit_code,
@@ -3665,11 +3853,13 @@ class ControllerSession:
                     "exit_code": 0,
                     "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
                     "timed_out": False,
+                    "result_success": False,
                 }
             result["status"] = "steered"
             result["ok"] = True
             result["error"] = ""
             result["timed_out"] = False
+            result["result_success"] = False
         elif timed_out or result is None:
             try:
                 await asyncio.wait_for(
@@ -3687,6 +3877,7 @@ class ControllerSession:
                 result["status"] = "timeout"
                 result["ok"] = False
                 result["timed_out"] = True
+                result["result_success"] = False
             else:
                 # Worker is wedged in pure computation; kill so the next call
                 # gets a fresh process instead of an unusable one.
@@ -3707,6 +3898,7 @@ class ControllerSession:
                     "exit_code": None,
                     "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
                     "timed_out": True,
+                    "result_success": False,
                 }
 
         duration_ms = float(result.get("duration_ms") or 0.0)
@@ -3714,9 +3906,14 @@ class ControllerSession:
             duration_ms = round((time.monotonic() - started) * 1000.0, 1)
         snap_raw = result.get("state_snapshot")
         state_snapshot = dict(snap_raw) if isinstance(snap_raw, dict) else {}
+        outcome_status = str(
+            result.get("status") or ("done" if result.get("ok") else "error")
+        )
+        outcome_ok = bool(result.get("ok"))
+        outcome_timed_out = bool(result.get("timed_out") or timed_out)
         outcome = {
-            "ok": bool(result.get("ok")),
-            "status": str(result.get("status") or ("done" if result.get("ok") else "error")),
+            "ok": outcome_ok,
+            "status": outcome_status,
             "result": str(result.get("result") or ""),
             "error": str(result.get("error") or ""),
             "logs": list(result.get("logs") or partial["logs"]),
@@ -3726,11 +3923,17 @@ class ControllerSession:
             "state_keys": list(result.get("state_keys") or []),
             "state_snapshot": state_snapshot,
             "checkpoints": _checkpoint_snapshot(result.get("checkpoints")),
+            "result_success": bool(
+                outcome_ok
+                and not outcome_timed_out
+                and outcome_status in ("finished", "done")
+                and result.get("result_success") is True
+            ),
             "stdout": "",
             "stderr": "",
             "exit_code": result.get("exit_code"),
             "duration_ms": duration_ms,
-            "timed_out": bool(result.get("timed_out") or timed_out),
+            "timed_out": outcome_timed_out,
         }
         self._pending.pop(rid, None)
         self.last_result = outcome
@@ -3756,6 +3959,7 @@ class ControllerSession:
             "exit_code": None,
             "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
             "timed_out": False,
+            "result_success": False,
         }
 
 
@@ -3794,6 +3998,7 @@ def _run_script(
     own_api = api is None
     if api is None:
         api = ControllerAPI(config)
+    api.result_success = False
     started = time.monotonic()
 
     def print_fn(*args, sep=" ", end="\n", **_kwargs):
@@ -3860,6 +4065,9 @@ def _run_script(
         "state_keys": sorted(str(k) for k in (getattr(api, "state", {}) or {}).keys()),
         "state_snapshot": _state_snapshot(getattr(api, "state", {}) or {}),
         "checkpoints": _checkpoint_snapshot(getattr(api, "_checkpoints", []) or []),
+        "result_success": bool(
+            ok and status == "finished" and getattr(api, "result_success", False) is True
+        ),
         "elapsed_ms": elapsed_ms,
     }
 

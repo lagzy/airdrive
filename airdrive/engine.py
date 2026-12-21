@@ -780,6 +780,7 @@ class AirDriveEngine:
         self._last_game: str | None = None
         self._shared_game_browser: Any | None = None
         self._pending_game_context: dict[str, Any] | None = None
+        self._pending_game_open_task: asyncio.Task | None = None
         self._fast_intent_state: tuple[str, tuple, int] | None = None
         self._coalesced_steer: tuple[str, float] | None = None
         self._coalesced_steer_task: asyncio.Task | None = None
@@ -2749,6 +2750,16 @@ class AirDriveEngine:
             await self._stop_voice()
         except Exception:
             pass
+        pending_open = getattr(self, "_pending_game_open_task", None)
+        self._pending_game_open_task = None
+        self._pending_game_context = None
+        if isinstance(pending_open, asyncio.Task):
+            if not pending_open.done():
+                pending_open.cancel()
+            try:
+                await asyncio.gather(pending_open, return_exceptions=True)
+            except Exception:
+                pass
         try:
             from . import script_runner as _script_runner
 
@@ -5679,39 +5690,60 @@ class AirDriveEngine:
                 ok = True
                 return LocalOutcome.HANDLED
             self._last_game = game
-            try:
-                launch = await asyncio.to_thread(
-                    game_launcher.open_game,
-                    game,
-                    click_play=False,
-                    reuse=True,
-                    prefer_session=True,
-                )
-            except game_launcher.GameLaunchError as exc:
-                self._log(f"game open failed before Pi handoff: {exc}")
-                ok = True
-                return LocalOutcome.MISS
-            launch = launch or {}
-            self._local_acted = True
+            self._reset_pending_game_open()
+            url = game_launcher.game_url(game)
             self._shared_game_browser = game_launcher.get_shared_session()
-            backend = str(launch.get("backend") or "")
-            url = str(launch.get("url") or game_launcher.game_url(game))
-            self._pending_game_context = {
-                "game": game,
-                "url": url,
-                "target_score": target_score,
-                "backend": backend,
-                "foreground": bool(launch.get("foreground")),
-                "play_clicked": bool(launch.get("play_clicked")),
-                "reused": bool(launch.get("reused")),
-                "title": str(launch.get("title") or ""),
-                "opened_at": time.time(),
-            }
-            self._log(
-                f"game page: {backend} in "
-                f"{int((time.monotonic() - started) * 1000)}ms "
-                f"foreground={self._pending_game_context['foreground']}"
-            )
+            self._local_acted = True
+            try:
+                session_ready = bool(game_launcher.session_matches(url))
+            except Exception:
+                session_ready = False
+            if session_ready:
+                # Already open on the exact page: focus and reuse synchronously
+                # (fast, no cold launch) and pass complete context.
+                try:
+                    launch = game_launcher.open_game(
+                        game,
+                        click_play=False,
+                        reuse=True,
+                        prefer_session=True,
+                    )
+                except game_launcher.GameLaunchError as exc:
+                    self._log(f"game open failed before Pi handoff: {exc}")
+                    ok = True
+                    return LocalOutcome.MISS
+                self._pending_game_context = self._game_context_from_launch(
+                    game, url, target_score, launch
+                )
+                self._log(
+                    f"game page: {self._pending_game_context['backend']} in "
+                    f"{int((time.monotonic() - started) * 1000)}ms "
+                    f"foreground={self._pending_game_context['foreground']} (session ready)"
+                )
+            else:
+                # Cold/unknown page: open the browser in the background so Pi
+                # can start its model call immediately in parallel.
+                self._pending_game_context = {
+                    "game": game,
+                    "url": url,
+                    "target_score": target_score,
+                    "backend": "",
+                    "foreground": False,
+                    "play_clicked": False,
+                    "reused": False,
+                    "title": "",
+                    "opened_at": time.time(),
+                    "open_pending": True,
+                }
+                task = asyncio.create_task(
+                    self._open_game_page_async(game), name="airdrive-game-open"
+                )
+                self._pending_game_open_task = task
+                task.add_done_callback(self._on_game_open_done)
+                self._log(
+                    f"game page open scheduled in background in "
+                    f"{int((time.monotonic() - started) * 1000)}ms"
+                )
             # Opening pages is a zero-AI fast path; gameplay itself is always
             # handled by the general Pi + controller harness so any web game
             # works without per-game solvers.
@@ -5724,6 +5756,78 @@ class AirDriveEngine:
             return LocalOutcome.MISS
         finally:
             self._step_end(ok, time.monotonic() - started)
+
+    def _reset_pending_game_open(self) -> None:
+        """Forget/cancel a previous request's pending page-open state."""
+        task = getattr(self, "_pending_game_open_task", None)
+        self._pending_game_open_task = None
+        self._pending_game_context = None
+        if isinstance(task, asyncio.Task) and not task.done():
+            try:
+                task.cancel()
+            except Exception:
+                pass
+
+    def _game_context_from_launch(
+        self,
+        game: str,
+        url: str,
+        target_score: int | None,
+        launch: Any,
+    ) -> dict[str, Any]:
+        launch = launch if isinstance(launch, dict) else {}
+        return {
+            "game": game,
+            "url": str(launch.get("url") or url),
+            "target_score": target_score,
+            "backend": str(launch.get("backend") or ""),
+            "foreground": bool(launch.get("foreground")),
+            "play_clicked": bool(launch.get("play_clicked")),
+            "reused": bool(launch.get("reused")),
+            "title": str(launch.get("title") or ""),
+            "opened_at": time.time(),
+            "open_pending": False,
+        }
+
+    async def _open_game_page_async(self, game: str) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            game_launcher.open_game,
+            game,
+            click_play=True,
+            reuse=True,
+            prefer_session=True,
+        )
+
+    def _on_game_open_done(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except Exception:
+            exc = None
+        if exc is not None:
+            self._log(f"game open failed before Pi handoff: {exc}")
+            ctx = getattr(self, "_pending_game_context", None)
+            if isinstance(ctx, dict):
+                ctx["open_pending"] = False
+                ctx["open_error"] = f"{type(exc).__name__}: {exc}"
+            return
+        try:
+            launch = task.result()
+        except Exception:
+            return
+        try:
+            self._shared_game_browser = game_launcher.get_shared_session()
+        except Exception:
+            pass
+        ctx = getattr(self, "_pending_game_context", None)
+        if isinstance(ctx, dict):
+            ctx.update(self._game_context_from_launch(
+                str(ctx.get("game") or ""),
+                str(ctx.get("url") or ""),
+                ctx.get("target_score"),
+                launch,
+            ))
 
     def _game_worker_key(self) -> str:
         return f"airdrive-{os.getpid()}-{id(self)}"
@@ -5916,10 +6020,12 @@ class AirDriveEngine:
         """
         service = await self._ensure_pi_service()
         if service is None:
+            self._reset_pending_game_open()
             return False
         clock = getattr(self, "clock", None)
         display = getattr(self, "display", None)
         if clock is None or display is None:
+            self._reset_pending_game_open()
             return False
 
         self._history_recorded = False
@@ -6046,6 +6152,7 @@ class AirDriveEngine:
             attempt = 0
             while True:
                 adaptive = bool(getattr(self, "adaptive_routing", True))
+                cfg = getattr(self, "cfg", None)
                 route = route_for_task(
                     task_text,
                     base_model=self.planner_model,
@@ -6053,6 +6160,10 @@ class AirDriveEngine:
                     mode=mode,
                     adaptive=adaptive,
                     corrections=getattr(self, "_task_corrections", 0),
+                    game=game_context is not None,
+                    game_model=getattr(cfg, "game_model", None),
+                    game_effort=getattr(cfg, "game_effort", None),
+                    game_fallback=attempt > 0,
                 )
                 self._current_route = route
                 self._update_checkpoint_route(route)
@@ -6214,6 +6325,15 @@ class AirDriveEngine:
             self._pi_speculative = False
             self._pi_provisional_text = None
             self._pending_game_context = None
+            pending_open = getattr(self, "_pending_game_open_task", None)
+            self._pending_game_open_task = None
+            if isinstance(pending_open, asyncio.Task):
+                if not pending_open.done():
+                    pending_open.cancel()
+                try:
+                    await asyncio.gather(pending_open, return_exceptions=True)
+                except Exception:
+                    pass
             self._active_brain = None
             self._active_killswitch = None
             self._active_executor = None
@@ -6337,6 +6457,8 @@ class AirDriveEngine:
         if pi_available():
             if await self._task_body_pi(task_text, from_voice=from_voice, from_partial=from_partial):
                 return
+        # Pi unavailable/could not start: never leave a lazy game page-open behind.
+        self._reset_pending_game_open()
         clock = self.clock
         mode = self.mode
         live = mode == "drive"

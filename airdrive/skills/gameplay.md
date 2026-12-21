@@ -1,13 +1,15 @@
 ---
 name: gameplay
-description: Generic staged playbook for any board, arcade, canvas or 3D game without per-game solvers.
-triggers: play a game, win the game, game score, board game, arcade game, browser game, 3D game
+description: Generic playbook for a controller-generating agent in any board, arcade, maze, canvas or 3D game without per-game solvers.
+triggers: play a game, win the game, game score, board game, arcade game, maze game, browser game, 3D game, fps game, sandbox game
 tools: desktop_controller, desktop_observe, desktop_browser, desktop_verify, desktop_open, desktop_skill
 ---
 # Gameplay (generic)
 
 Use this for any game in a browser or app. Nothing here is game-specific:
-observe live pixels, calibrate constants, then let a controller plan and act.
+observe live pixels, calibrate constants, then let a generated controller
+plan and act on fresh frames. Prefer one fast controller run over many
+model turns.
 
 ## Game task assumptions
 - When the task starts with a `GAME TASK` block, AirDrive already opened and
@@ -18,97 +20,220 @@ observe live pixels, calibrate constants, then let a controller plan and act.
   screenshot shows the wrong window, a picker, or another app on top.
 - The initial screenshot is observation only; do not spend turns re-observing.
 
-## Staged protocol
-1. **PROBE** (~8s, read-only calibration): locate the play area/board HUD,
-   sample colors and grid geometry, OCR labels, measure latency and timing.
-   Store every discovered constant in `api.state` and log them as one JSON
-   object. No movement, clicks or key presses during PROBE.
-2. **TRIAL** (~15s): validate state parsing and one small action or move loop.
-   Check the final screenshot, `Result`, `Logs`, `Inputs`, `Telemetry`,
-   `state_keys` and `state_snapshot` diagnostics.
-3. **FULL** (<=90s, chain runs if needed): run the validated loop to the goal.
-   For long targets, exit cleanly with `api.finish(...)` and call the
-   controller again reusing `api.state` constants.
+## Fast protocol
+1. **First tool call is `desktop_controller` — ONE controller call is the
+   whole attempt.** When the page is already open and foregrounded, do not
+   spend turns on `desktop_skill`, `desktop_observe`, `desktop_click`, or
+   `desktop_play`; go straight to code. Skip `desktop_browser` unless the DOM
+   exposes exact state.
+2. **One script does everything.** In the same controller call: handle
+   loading/popups/modals, start or restart the game, calibrate (~8s PROBE:
+   frame size, play rect, palette, HUD), validate one action (~15s TRIAL),
+   play (<=90s per FULL cycle, repeating cycles inside the call's budget up to
+   240s where enabled), and verify the goal. Never return after a read-only
+   PROBE or just to print logs/constants — log them once as JSON inside the
+   script and keep playing. Store discoveries in `api.state` across calls.
+3. **Return only on a verified goal/win OR a genuine blocker with evidence.**
+   On success call `api.finish("verified: <evidence>", success=True)` (target
+   score, OCR win text, level-clear, HUD state). Return early only for a real
+   blocker (wrong window/unfocusable, unreadable game after retries,
+   unrecoverable error) with observed evidence in the message. Otherwise keep
+   looping internally with watchdog timing, internal retries, and
+   `api.checkpoint(tag, payload)` milestones.
+4. **At most 2-3 controller calls total for the whole task.** Every retry must
+   change code or constants (region, palette, threshold, timing), never rerun
+   the same script. A second call is justified only by a new decision or
+   evidence-backed blocker; reuse `api.state` geometry, palette, bindings,
+   and timing.
+5. **Popups and modals.** Before calibrating and whenever play input has no
+   effect, check for overlays: LOCATE a close "X" at the popup's top-right
+   corner and/or buttons labeled No/Skip/Close/Play/Cancel/Continue via
+   `api.ocr`/`api.find_text` (or exact DOM via `desktop_browser` when
+   available), dismiss the chosen control, re-grab, verify the modal OCR text
+   disappeared (frame diff/OCR check), then continue playing in the same
+   script. Never blind-click fixed coordinates or end the call because a popup
+   appeared.
+6. **Know your frame reads.** `api.grab()` and `api.grab_roi(...)` return the
+   latest frame immediately (no waiting); `api.next_frame(timeout_ms=...)` and
+   `api.wait_change(..., timeout_ms=...)` wait for a new/changed frame or
+   timeout. Use short timeouts (50-250ms) in loops, only when waiting for an
+   expected change. Never use long timeouts like 3000ms on static screens or
+   menus — read with `grab()` and act.
 
-Limits: at most 3 PROBE/TRIAL iterations. Every retry must change code or
-constants (region, palette, timing, threshold), never repeat the same script.
-Verify the goal before reporting success: target score, win text, OCR HUD
-state, or the requested end condition in the final screenshot.
+## Generic perception calibration
+- **Detect frame-size changes.** Compare `api.frame_info()` width/height with
+  the cached size on every run and periodically in long loops. On change,
+  recalibrate the play rect and all coordinates; store positions as fractions
+  of the play rect, never raw pixels from a previous layout.
+- **Calibrate the play-area rect** from borders, `describe_scene` /
+  `top_colors`, largest color component, edge lines, or canvas bounds; exclude
+  HUD/margins. Store `(x, y, w, h)` and cell/tile size.
+- **Calibrate palette and entities** from `top_colors` and `components`, then
+  verify labels by logging hypotheses (color -> label, blob count, centroid)
+  and confirming an entity actually moves/changes after a known input.
+  Tighten tolerance and ROI when background or HUD shares a color.
+- **Build discrete states from samples and masks** (`api.sample_cells`,
+  `api.cell_fractions`, `api.color_mask`, `api.range_mask`), not raw pixels.
+  Re-sample when palette drift or confidence drops.
+- **Respect animations and settle frames**: `api.sleep(200)` then compare
+  frames until stable before reading tiles, or use `api.wait_change` on the
+  affected ROI. Ignore transient transition frames and flashes.
+- **Use OCR for HUD/menus**: `api.ocr(frame, region=roi, scale=1.5-2.0)` and
+  `api.find_text("...", frame, region)` on cropped HUD regions; parse numbers
+  defensively and keep the last known good value on OCR misses.
 
-## Perception primitives
-- `api.frame_info()` -> width/height/seq/age_ms of the shared live frame.
-- `api.describe_scene(frame=None, max_colors=12)` -> dominant colors and blobs.
-- `api.ocr(frame=None, region=None, scale=1.0)` -> OCR lines in full-frame
-  coordinates (`text`, `x`, `y`, `w`, `h`, `cx`, `cy`, `words`).
-- `api.find_text(text, frame=None, region=None, near=None)` -> best match or
-  `None` (ambiguous matches return `None`).
-- `api.sample_cells(frame, rect, cols, rows, inset=0.3)` -> per-cell median
-  RGB grid using each cell's inner rectangle (avoids borders and glyphs).
-- Existing helpers: `find_color`, `find_all_color` (all blobs, largest first),
-  `color_mask`, `components`, `top_colors`, `diff`, `motion_components`,
-  `estimate_motion(prev, cur, region=None, max_shift=64)` -> `{dx, dy,
-  confidence}` content displacement in pixels, `sample_grid`, `cell_fractions`,
-  `detect_grid(..., cols=None, rows=None)`, `bfs`, `match_template`.
-- Milestones: `api.checkpoint(tag, payload=None, wake=False)` stores a bounded
-  JSON-safe payload in `api._checkpoints` (returned as `checkpoints`) and logs
-  one line; `wake=True` calls `api.finish(...)` with tag/payload so the run
-  returns cleanly for model check-in.
+## 2D board/grid games
+- Localize the board rect, call `api.detect_grid(frame, rect, cols=None,
+  rows=None)` (hints are a fallback), then read every cell with
+  `api.sample_cells` medians plus `api.ocr`/`api.find_text` glyphs into a
+  state matrix (empty, wall, piece, goal, score).
+- Plan in controller code before sending input: simulate moves, run
+  search/lookahead/heuristics (`api.bfs` or plain Python), and track visited
+  states/hashes to avoid repeating dead positions. Choose the best move, not
+  just the best immediate heuristic.
+- Send one move, then wait on the board ROI with `api.wait_change` (or stable
+  frame compare) and re-read the state. Debounce no-op moves: if the matrix
+  did not change, do not resend the same key; change strategy or finish.
+- Detect win/loss/menu overlays via OCR or palette on the full frame. Restart
+  cleanly only when an explicit restart/play-again prompt is visible (or the
+  task asks); click its OCR-found control, never a blind fixed coordinate.
 
-## Board and grid games
-- Localize the largest square/rectangle play area from color/components or
-  edges; store the board rect in `api.state`.
-- Use `api.detect_grid(frame, rect, cols=None, rows=None)` on the board rect.
-  Known `cols`/`rows` hints return `{"cols", "rows", "cell_w", "cell_h",
-  "source": "hint", "confidence": 0.0}` when pixel detection fails. Read cells
-  with `api.sample_cells` median palette plus `api.ocr`/`api.find_text` glyphs
-  to build a discrete state matrix (e.g. empty, wall, piece, goal, score).
-- Wait for animations to settle before reading changing board/tile values:
-  `api.sleep(200)` then grab/compare frames until stable.
-- Simulate/plan in controller code (BFS/DFS/search/heuristics from `api.bfs`
-  or plain Python); choose moves before sending input.
-- After each move use `frame, changed = api.wait_change(prev, region=board_rect,
-  timeout_ms=...)` on the board ROI instead of blind sleeps.
-- Debounce no-op moves: if the board state is unchanged, do not repeat the same
-  key blindly; change strategy or exit early with the observed state.
-- Track score/high-score via OCR HUD and finish at the target score.
+## Real-time arcade/maze games
+Generic algorithm for grid-based real-time movement, chasing, and pellets:
+- **Build a static map once.** From the calibrated play rect, create a wall
+  mask by color, downsample to a corridor grid (cell = tile size), then cache
+  `free_cells`, wall mask, corridor graph/intersections, and distance fields.
+  Recompute only on frame-size/map/level change.
+- **Update only dynamic entities per frame.** Crop the play ROI; detect player,
+  dots/pellets, power-ups and enemies with calibrated masks (`api.color_mask`,
+  `api.find_all_color`, `api.components`). Match blobs to tracks by nearest
+  centroid with a speed gate plus velocity prediction; drop blobs inside walls
+  or HUD (misdetections).
+- **Use fast BFS primitives.** If available, use `api.mask_grid` and
+  `api.bfs_distances`; otherwise implement grid BFS with numpy/deque on cached
+  corridor nodes. Never run full-frame BFS or palette scans every frame:
+  precompute static wall/dead-end fields and replan only on events (arrival at
+  intersection, target consumed, enemy near, map change).
+- **Pick nearest safe target** from distance fields (nearest pellet/dot or
+  unvisited corridor). Avoid dead ends unless forced; commit to a waypoint or
+  direction until the next intersection or until the target disappears.
+- **Prevent oscillation.** Add hysteresis: do not reverse direction on
+  consecutive frames, keep the current key held through corridors, and pulse
+  only at intersections. Prefer the shortest path that does not cross an
+  enemy's predicted cell.
+- **Handle enemies.** Threat radius scales with calibrated tile speed and
+  measured FPS. When the nearest enemy ETA is low, run a distance field from
+  enemy cells and flee to the reachable branch with the greatest enemy
+  distance, preferring a path toward a power-up; use power-ups when enemies
+  are close or a safe route allows, then chase only while vulnerable.
+- **Loop, restart, and verify.** Each iteration reads a fresh
+  `api.next_frame`, updates tracking, and steers with held keys
+  (`api.key_down`/`api.key_up`, `api.press` for discrete menu actions). Detect
+  game-over/win via OCR HUD and full-frame state. On death, checkpoint, restart
+  via the explicit prompt/menu if the task allows, reset run state (visited,
+  tracks) while keeping calibrated map if the geometry is unchanged. Call
+  `api.checkpoint` per run/score; finish only when level clear/win is verified.
 
-## Real-time 2D/arcade and 3D games
-- Classify the scene by color blobs, motion, templates, or OCR HUD; keep a
-  compact running state in `api.state` across frames.
-- Control continuously with `api.key_down(key)`/`api.key_up(key)` and
-  `api.release_keys()` before returning. Use `api.press` only for discrete
-  state changes with a short debounce.
-- Aim with relative mouse movement (`api.move_relative(dx, dy)`) or drag deltas
-  (`api.move`, `api.mouse_down`/`api.mouse_up`, `api.drag`), not absolute
-  clicks on stale guesses. Calibrate relative mouse sensitivity with
-  `api.estimate_motion(prev, cur, region=...)`: measure the content shift after
-  a known delta before trusting aim gains. Aim targets at the screen
-  center/crosshair; use `api.find_all_color` to track multiple blobs/enemies
-  sorted by area.
-- Cap reaction latency: loop with `api.next_frame`/`api.wait_change`, act on
-  fresh frames only, and measure per-frame processing time in PROBE. Never spam
-  inputs on stale frames or flip directions every frame.
-- Finish early with `api.finish(...)` on goal/win, missing expected state,
-  unstable tracking, or no progress (~6s static / stalled cutoff).
+```python
+while api.elapsed_s < deadline:
+    frame = api.next_frame(50)
+    if frame.shape[:2] != size: recalibrate(frame)
+    ents = track_entities(frame, roi, palette)      # dynamic ROI only
+    if goal_verified(frame): api.finish("level clear verified", success=True)
+    if game_over(frame):
+        api.checkpoint("game_over", summary(ents)); restart_run(); continue
+    if should_replan(ents):
+        field = choose_target_field(ents, cached_fields)
+        waypoint = first_step(field, player_cell(ents))
+    drive(waypoint)                                  # committed key, no flip-flop
+    if tick % 60 == 0: api.checkpoint("run", compact_stats(ents, api.stats()))
+```
 
-## 3D FPS / Minecraft-style block-sandbox loops
-- Read HUD regions with `api.ocr`/`api.find_text` (health, ammo, score, timers)
-  and store baseline numbers in `api.state`.
-- Track targets centered near the crosshair with color/motion/components on a
-  small center ROI; move the mouse by delta (`api.move_relative`) to center the
-  target before acting, calibrating sensitivity with `api.estimate_motion`.
-- Hold movement keys for traversal and release them before turning or stopping;
-  keep a simple state machine (explore, approach, aim, act, retreat).
-- Log a periodic state summary (HUD values, target offset, current action) as
-  compact JSON or `api.checkpoint(tag, payload=...)` so failures are diagnosable
-  from Logs/checkpoints/state_snapshot. Prune stale `api.state` keys by
-  overwriting or deleting (`del api.state['key']`) so snapshots stay small.
-- Wait for animations/transitions to settle (`api.sleep(200)` + stable frame
-  check) before reading changing board, tile or HUD values.
+## 3D FPS / Minecraft-style sandbox games
+- **Never guess controls.** Inspect the menu/options/controls/help or
+  on-screen key hints with OCR first; otherwise test one action at a time and
+  confirm the frame diff or motion. Do not assume a key is "use", "fire", or
+  "jump" — verify and log the binding map in `api.state`.
+- **Confirm focus and pointer lock.** Click the canvas center once, then verify
+  that relative mouse motion changes the view and a movement key changes
+  position; handle pause/menu overlays by re-clicking or dismissing as needed.
+- **Calibrate mouse sensitivity before aiming.** Move by a known
+  `api.move_relative(dx, dy)`, measure the scene shift with
+  `api.estimate_motion` on a scene ROI (or track a fixed landmark), compute
+  gain, and verify on a second point. Aim with relative deltas only, never
+  absolute clicks on stale positions.
+- **Movement and turns.** Hold movement keys with `api.key_down` for traversal
+  and release with `api.key_up` (or `release_keys`) before turning. Use
+  discrete calibrated turns for navigation; keep a state machine: explore ->
+  approach -> aim -> act (fire or use) -> retreat. Keep use/interact and
+  fire/attack keys distinct and confirmed.
+- **HUD checks.** OCR health, ammo, keys, armor, objective and timers from
+  cropped HUD regions; detect bars by calibrated color-mask width ratios.
+  Track deltas: health drop means damage, ammo drop confirms fire, objective
+  text change confirms progress.
+- **Navigation.** Wall-following on the calibrated wall color/local occupancy
+  or visual landmarks/minimap OCR; re-perceive after each turn. If the scene
+  stops changing while moving, strafe or turn to escape the obstacle.
+- **Combat centered on the crosshair.** Track targets in a small center ROI
+  (`api.find_all_color`, `components`, motion); convert target offset to mouse
+  deltas with the calibrated gain; fire only when centered within tolerance,
+  strafe while firing, reload when low, and retreat when health is low (e.g.
+  bottom quarter or losing health twice quickly) or ammo is dry.
+- **Verify exits and survive.** Find switches/exits via OCR/text or distinct
+  palette; verify level/objective change after interacting. Checkpoint
+  periodically (health, ammo, objective) and after cleared areas. On death,
+  restart cleanly through the menu/restart prompt; if a trap kills repeatedly,
+  change route/approach and log the diagnosis.
+
+```python
+hud = read_hud(frame)                                # ocr + bar masks
+assert controls_verified and sensitivity_gain       # probe before full loop
+while api.elapsed_s < deadline:
+    frame = api.next_frame(50); hud = read_hud(frame)
+    if hud.dead: api.checkpoint("death", hud); restart_clean(); continue
+    if hud.health < low or hud.ammo == 0: retreat_or_use_heal()
+    target = acquire_center_target(frame, roi)       # crosshair-centered
+    if target: aim_with_gain(target); fire_if_centered(target)
+    else: navigate_step(frame, wall_mask, landmarks)
+    if verify_exit(frame, hud): api.finish("exit/level verified", success=True)
+```
+
+## Performance rules (target >= 20fps)
+- Read fresh frames only via `api.next_frame` / `api.wait_change`; avoid
+  blind sleeps and stale-frame input.
+- Crop ROIs (`api.grab_roi` or region kwargs) for masks, OCR, and diffs;
+  downsample/quantize masks and use vectorized numpy boolean ops — no
+  per-pixel Python loops.
+- Cache static geometry, wall masks, corridor graphs, palettes and distance
+  fields; update only dynamic entity ROIs between events. No full-frame BFS
+  or palette scan per frame.
+- Throttle HUD OCR (on change or ~1-2Hz), planning (events/intersections), and
+  logging (counters, not per-frame arrays).
+- Check `api.stats()` for fps/grab latency/tracking stability. If the loop
+  drops below ~15-20fps or tracking becomes unstable, checkpoint/finish early
+  with the diagnosis instead of burning the budget.
 
 ## Diagnostics
-Controller results include `counts`, `stats`/`Telemetry`, `input_events`,
-`state_keys`, and a bounded JSON-safe `state_snapshot` of `api.state`. Inspect
-them and `checkpoints` to refine constants; use `api.log(...)` for a single JSON
-constants line, `api.checkpoint(...)` for bounded milestones and
-`api.finish(...)` with a concise summary when done or blocked.
+- Results expose `counts`, `stats`/`Telemetry`, `input_events`, `state_keys`,
+  bounded `state_snapshot`, and `checkpoints`. Log constants as one JSON line
+  with `api.log`; record milestones with `api.checkpoint(tag, payload)`; prune
+  stale keys with `del api.state["key"]` or overwrite them so snapshots stay
+  small. Keep telemetry compact (state, score/health, fps, action).
+- Common failure signatures and fixes:
+  - No change after input -> wrong focus, key, or coordinates; verify one
+    action and re-read the frame before scaling up.
+  - Oscillation/twitching -> replanning every frame; commit to a waypoint with
+    hysteresis and wait for arrival.
+  - Entities misdetected -> palette/threshold or HUD/flash overlap; log blob
+    hypotheses, tighten ROI/tolerance, require motion consistency.
+  - Works once then breaks after resize/fullscreen -> stale fixed coordinates;
+    store fractions of the calibrated rect and recalibrate on frame-info change.
+  - Loop after game over -> no game-over detection; OCR/mask the overlay,
+    restart only via explicit prompt, and reset run state.
+  - Dies repeatedly or can't hit -> unverified controls or sensitivity;
+    calibrate `move_relative` with `estimate_motion`, watch health HUD, and
+    retreat earlier.
+  - Slow loop -> full-frame scans or BFS per frame; cache grids, crop ROIs,
+    use fast masks and replan on events.
+- If blocked, finish with a concise summary of verified state and what failed;
+  never fabricate success.
