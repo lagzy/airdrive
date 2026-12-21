@@ -1584,20 +1584,21 @@ class PiHarness:
                 "api.press('space',100)/press('e',120); api.click(x,y,...); api.elapsed_s property(not call); "
                 "api.finish(msg,success=True); seconds 1-240(up to 240s).",
                 "GAME CLASS CRIB (generic):",
-                "- Grid calibration: after start call api.find_board_grid(frame) on the ACTIVE frame; use returned "
-                "bbox/cols/rows exactly — never guess insets/fixed rows/cols. None => menu/overlay/transition: NEVER "
-                "write your own fallback grid search; click Play via OCR/find_buttons or Enter/Space then "
-                "poll find_board_grid every ~200ms up to ~8s; re-calibrate after restart/death. "
-                "Palette=api.top_colors(region=rect); occupancy=api.cell_fractions(...).",
+                "- Grid calibration/start: call api.start_game(frame) to click Play (never pick buttons by area); if "
+                "not started press ONE arrow/Enter/Space, wait 300ms, grab + api.find_board_grid(frame) ONCE. None => "
+                "max 3 tries (~250ms), else api.finish(blocker). NEVER write fallback grid/green-mask calibration; "
+                "never poll 40x/~8s. Define/import all names at top (no locals/getattr); <=140 lines; "
+                "palette=top_colors(rect); occupancy=cell_fractions(...).",
+                "- next_frame returns frame only (wait_change returns (frame,changed)).",
                 "- Entity front/head: identify by face/eyes/front pixels or motion (new leading cell after a move); NEVER "
                 "min/max bbox corner. Vectorize per-frame cell masks (cell_fractions/mask_grid), no Python per-cell loops/"
                 "OCR in tight loop; target >=10fps; handle death/menu restart inside.",
-                "- Grid play state: ordered body head→tail; block body minus tail; take a BFS step only if post-move flood "
-                "space >= len+3 or tail reachable, else follow tail/maximize space; never reverse into neck. Sudden "
-                "occupancy jump (>2 cells/frame or >board/3) or missing HUD = menu/death/overlay, NOT growth: growth "
-                "must be +1 per move, never count jumps as eaten; reset baseline, restart via OCR/find_buttons, poll "
-                "find_board_grid and verify active board; finish success only with HUD/score OCR or stable growth on "
-                "active board.",
+                "- Grid play state: every loop find_board_grid(frame); None (menu/overlay) or find_buttons shows Play "
+                "=> menu/death (menus reuse entity colors; never count menu pixels): call api.start_game(frame), wait "
+                "250ms, refind grid, reset baseline, continue. Ordered body head→tail; BFS step if post-move flood >= "
+                "len+3 or tail reachable, else max space; never reverse. Sudden occupancy jump (>2 cells/frame or "
+                ">board/3) or missing HUD = menu/death/overlay, NOT growth. finish success ONLY when requested target "
+                "is reached (HUD score/tile/level == target; one apple is NOT score 10).",
                 "- 2D arcade/maze: COARSE grid ~20-60 cells (never 200-400); dot/pellet/wall lattice pitch; cache "
                 "static wall grid/flood once. Per cell api.maze_step(player_cell,dot_cells,ghost_cells,wall_grid,"
                 "power=pellet_cells); press key for res['step']; direction key on EVERY cell entry; turn only at "

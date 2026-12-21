@@ -95,14 +95,30 @@ model turns.
 ## 2D board/grid games
 - Start the game first, then calibrate on an **active** frame: call
   `api.find_board_grid(frame)` (returns the exact board `bbox` plus
-  `cols`/`rows`/`cell_w`/`cell_h`/`confidence`). If it returns `None`, a menu,
-  popup or transition is still covering/dimming the board — click Play via
-  OCR/`api.find_buttons` or Enter/Space, then poll `api.find_board_grid` every
-  ~200ms up to ~8s. **Never write your own fallback grid/checkerboard search**
-  or guess insets/fixed dimensions when it returns `None`; a wrong grid makes
-  every later observation wrong. If it returns a grid, reuse that exact rect
-  and `cols`/`rows`; call `api.detect_grid` only when `find_board_grid` is
-  unavailable.
+  `cols`/`rows`/`cell_w`/`cell_h`/`confidence`). **Visible menu/Play button**:
+  click OCR `Play`/`Играть` or `api.find_buttons(frame)[0]` (the first wide
+  labeled button, never a uniform preview strip). **Start splash with no
+  button**: press ONE movement key (Right/arrow) or Enter/Space once, wait
+  ~300ms, THEN grab and call `find_board_grid` once — do not click random UI
+  or sit polling while the splash stays up. If it still returns `None`, try
+  OCR Play / `api.find_buttons` / one arrow or Enter/Space, wait ~300ms, grab
+  again, max **3 attempts total**, then `api.finish` a blocker with observed
+  OCR/state. **Never poll 40x or wait 8s**, and **never write your own
+  fallback checkerboard/green-mask grid** or guess insets/fixed dimensions
+  when it returns `None`; a wrong grid makes every later observation wrong.
+  If it returns a grid, reuse that exact rect and `cols`/`rows`; call
+  `api.detect_grid` only when `find_board_grid` is unavailable.
+- `api.next_frame(timeout_ms=...)` returns the frame only;
+  `api.wait_change(...)` returns `(frame, changed)`.
+- **Success must be real:** finish `success=True` only when the requested
+  target/win/level-clear is visibly reached (HUD score/tile value equals the
+  target, win overlay text, level transition). One apple/point is not score
+  10; never hardcode a success message or infer victory from one growth step.
+- **Static validation:** define/import every referenced name at the top of
+  the script (even in dead branches); avoid blocked builtins
+  (`locals`/`globals`/`getattr`/`eval`). Keep controllers compact and reuse
+  `api.bfs(start, goal, blocked_2d, width=cols, height=rows)` instead of
+  duplicating BFS code.
 - Read every cell with `api.cell_fractions`/`api.mask_grid` (vectorized) or
   `api.sample_cells` medians plus `api.ocr`/`api.find_text` glyphs into a
   state matrix (empty, wall, piece, goal, score). Never loop over every cell
@@ -116,11 +132,13 @@ model turns.
   except the tail; take a BFS step only if the post-move flood space is at
   least body length + 3 (or the tail remains reachable), otherwise follow the
   tail/maximize space and never reverse into the neck. A sudden occupancy jump
-  (>2 cells in one frame or >board/3) or missing HUD means a menu/death/
-  overlay, **not growth** (growth is +1 per move; never count jumps as
-  eaten): reset the baseline, restart via OCR/find_buttons, poll
-  `find_board_grid`, verify the active board, and finish success only with
-  HUD/score OCR or stable growth on an active board.
+  (>2 cells in one frame or >board/3), missing HUD, `find_board_grid() is
+  None`, or `find_buttons` showing Play means a menu/death/overlay, **not
+  growth**; menus often reuse entity colors (a blue menu card can look like
+  a huge entity), so never count menu pixels as entities/score. Click
+  `find_buttons[0]` or OCR Play, wait ~250ms, re-find the grid, reset the
+  baseline, and retry; finish success only when the requested target is
+  visibly reached (HUD score/target tile/level clear).
 - Plan in controller code before sending input: simulate moves, run
   search/lookahead/heuristics (`api.bfs` or plain Python), and track visited
   states/hashes to avoid repeating dead positions. Choose the best move, not

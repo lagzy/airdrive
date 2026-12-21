@@ -3588,6 +3588,11 @@ class PiToolHost:
             "target_app": target_app,
             "target_title": target_title,
             "require_target_focus": bool(target_pids),
+            # Game tasks get transparent menu recovery in the controller:
+            # when an active board disappears behind a Play/start menu the
+            # controller API can re-click the primary button so generated
+            # scripts do not get stuck on a game-over screen.
+            "auto_game_menu": bool(game_ctx is not None),
         }
 
         # Use the main capturer's high-fps shared frame channel when the
