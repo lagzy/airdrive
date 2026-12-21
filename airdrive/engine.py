@@ -6670,9 +6670,37 @@ class AirDriveEngine:
                     self._idle_state()
             return
 
+        game_needs_pi = getattr(self, "_pending_game_context", None) is not None
         if pi_available():
             if await self._task_body_pi(task_text, from_voice=from_voice, from_partial=from_partial):
                 return
+        if game_needs_pi:
+            # Never hand a real-time game to the legacy one-command-per-turn
+            # brain: it walks the snake into the wall and restarts forever.
+            self._reset_pending_game_open()
+            msg = (
+                "Pi harness unavailable; game control needs the controller runtime. "
+                "Restart AirDrive and retry."
+            )
+            self._local_fail(msg)
+            remaining = self._take_pending_inputs()
+            self._active_brain = None
+            self._active_executor = None
+            self._active_killswitch = None
+            self._task_active = False
+            self._finish_task(
+                task_text,
+                "error",
+                msg,
+                getattr(self, "_task_started", 0.0),
+            )
+            self._clear_coalesced_steer()
+            self._last_step = None
+            self._capturer_idle_fps()
+            self._voice_processing_on = False
+            if remaining:
+                self._schedule_followups(remaining, task_text)
+            return
         # Pi unavailable/could not start: never leave a lazy game page-open behind.
         self._reset_pending_game_open()
         clock = self.clock

@@ -410,6 +410,38 @@ def _engine(tmp_path) -> AirDriveEngine:
     return engine
 
 
+def test_game_task_never_falls_back_to_legacy_brain_when_pi_fails(tmp_path, monkeypatch):
+    engine = _engine(tmp_path)
+    engine._task_active = True
+    engine._task_started = time.monotonic()
+    engine._pending_game_context = {
+        "game": "snake",
+        "url": SNAKE_URL,
+        "target_score": 20,
+    }
+    calls: list[str] = []
+
+    async def local_miss(*args, **kwargs):
+        return LocalOutcome.MISS
+
+    async def pi_down(*args, **kwargs):
+        calls.append("pi")
+        return False
+
+    monkeypatch.setattr(engine, "_try_local_task", local_miss)
+    monkeypatch.setattr(engine, "_task_body_pi", pi_down)
+    monkeypatch.setattr(engine_mod, "pi_available", lambda: True)
+    monkeypatch.setattr(engine, "_schedule_followups", lambda *a, **k: None)
+
+    asyncio.run(
+        engine._task_body("play snake until score 20", from_voice=True, from_partial=False)
+    )
+    assert calls == ["pi"]
+    assert engine._pending_game_context is None
+    assert engine._task_final_status == "error"
+    assert "Pi harness unavailable" in engine._task_final_summary
+
+
 def test_engine_open_game_uses_launcher_and_skips_pi(tmp_path, monkeypatch):
     engine = _engine(tmp_path)
     shared = object()

@@ -35,7 +35,14 @@ PROXY_BASE_URL = "http://127.0.0.1:8179/v1"
 PROVIDER_ID = "airdrive-proxy"
 PI_RUNTIME_DIR = Path(__file__).resolve().parent / "pi_runtime"
 BRIDGE_SCRIPT = PI_RUNTIME_DIR / "bridge.mjs"
-READY_TIMEOUT_S = 25.0
+# Node + Pi SDK cold start is slow on loaded laptops (observed 13-40s).
+# 25s caused spurious fallback to the command-per-turn legacy brain.
+try:
+    READY_TIMEOUT_S = max(
+        10.0, float(os.environ.get("AIRDRIVE_PI_READY_TIMEOUT", "60") or 60)
+    )
+except (TypeError, ValueError):
+    READY_TIMEOUT_S = 60.0
 LINE_LIMIT = 16 * 1024 * 1024
 VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 GAME_MAX_TURNS = 48
