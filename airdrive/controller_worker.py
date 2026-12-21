@@ -242,7 +242,7 @@ class ControllerWorker:
         if config.get("reset_state"):
             self.state.clear()
         try:
-            validate_controller_code(code)
+            code = validate_controller_code(code)
         except ControllerValidationError as exc:
             _send(
                 {

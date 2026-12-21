@@ -124,10 +124,15 @@ model turns.
   state matrix (empty, wall, piece, goal, score). Never loop over every cell
   in Python on each frame when a fraction grid can compute occupancy in one
   pass; target ≥10 fps and keep OCR out of the tight loop.
-- Identify the moving entity's **front/head** from face/eyes/front pixels or
-  from motion between frames (the new leading cell after a known move); never
-  take an arbitrary bounding-box corner/rightmost cell as the head. Confirm
-  direction on the first move, and re-calibrate after restart/death.
+- Identify the moving entity's **front/head from motion only**. After Play,
+  press one direction key immediately (Right first; if no cell moves after
+  ~0.5s try Up/Down/Left once) — never sit 3s while paused or under the hand
+  overlay. After a move, the head is the new cell in
+  `body_now - body_prev` adjacent to the previous body. Never use eyes,
+  highlights, min/max bbox corners, or mean-patch thresholds: eye whites also
+  appear on the tail and rounded end cells vanish from mean patches. Re-confirm
+  direction after restart/death and classify occupancy from
+  `api.cell_fractions`/`api.sample_cells` cell centers, not broad patches.
 - For grid movement: keep the ordered body head→tail; block body cells
   except the tail; take a BFS step only if the post-move flood space is at
   least body length + 3 (or the tail remains reachable), otherwise follow the

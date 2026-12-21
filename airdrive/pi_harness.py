@@ -1590,9 +1590,9 @@ class PiHarness:
                 "never poll 40x/~8s. Define/import all names at top (no locals/getattr); <=140 lines; "
                 "palette=top_colors(rect); occupancy=cell_fractions(...).",
                 "- next_frame returns frame only (wait_change returns (frame,changed)).",
-                "- Entity front/head: identify by face/eyes/front pixels or motion (new leading cell after a move); NEVER "
-                "min/max bbox corner. Vectorize per-frame cell masks (cell_fractions/mask_grid), no Python per-cell loops/"
-                "OCR in tight loop; target >=10fps; handle death/menu restart inside.",
+                "- Entity head/body MOTION ONLY: press right after Play (static 0.5s->other arrows); head=new cell "
+                "in body_now-body_prev; NEVER eyes; NEVER min/max bbox corner; occupancy=cell_fractions; Vectorize "
+                "per-frame cell masks (cell_fractions/mask_grid); >=10fps; death/menu reset.",
                 "- Grid play state: every loop find_board_grid(frame); None (menu/overlay) or find_buttons shows Play "
                 "=> menu/death (menus reuse entity colors; never count menu pixels): call api.start_game(frame), wait "
                 "250ms, refind grid, reset baseline, continue. Ordered body head→tail; BFS step if post-move flood >= "

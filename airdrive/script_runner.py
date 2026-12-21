@@ -29,6 +29,7 @@ import types
 import math
 import numbers
 import os
+import re
 import subprocess
 import symtable
 import sys
@@ -656,7 +657,11 @@ def _undefined_global_names(code: str, tree: ast.AST) -> dict[str, int]:
 
 
 def validate_controller_code(code: Any) -> str:
-    """Validate source with a strict AST allowlist; return it unchanged."""
+    """Validate source with a strict AST allowlist; return runnable source.
+
+    The only repair performed is normalizing the common
+    ``frame, changed = api.next_frame(...)`` mistake into one assignment.
+    """
     if not isinstance(code, str):
         raise ControllerValidationError("code must be a string")
     if not code.strip():
@@ -761,7 +766,33 @@ def validate_controller_code(code: Any) -> str:
             f"NameError at line {line}: undefined {label} {listed}. "
             "Import the module (for example `import numpy as np`) or define the helper before use."
         )
-    return code
+    return _rewrite_next_frame_unpack(code)
+
+
+_NEXT_FRAME_PAIR_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)(?P<a>[A-Za-z]\w*)[ \t]*,[ \t]*(?P<b>[A-Za-z]\w*)"
+    r"[ \t]*=[ \t]*(?P<call>api\.next_frame\([^)\n]*\))"
+    r"(?P<comment>[ \t]*(?:#.*)?)$"
+)
+
+
+def _rewrite_next_frame_unpack(code: str) -> str:
+    """Repair the common ``frame, changed = api.next_frame(...)`` mistake.
+
+    ``next_frame`` returns one frame (``wait_change`` returns a pair). Models
+    repeatedly unpack it despite the prompt; rewriting the assignment avoids
+    an otherwise wasted controller run. ``changed`` is set True because
+    next_frame already waits for the newest published frame.
+    """
+
+    def repl(match: re.Match[str]) -> str:
+        indent = match.group("indent")
+        return (
+            f"{indent}{match.group('a')} = {match.group('call')}{match.group('comment')}\n"
+            f"{indent}{match.group('b')} = True"
+        )
+
+    return _NEXT_FRAME_PAIR_RE.sub(repl, code)
 
 
 class _ModuleFacade:
@@ -1556,6 +1587,8 @@ class ControllerAPI:
         self._grid_checked_ok = False
         self._auto_game_menu = bool(config.get("auto_game_menu"))
         self._auto_menu_busy = False
+        self._auto_menu_restarts = 0
+        self._auto_menu_last_click = 0.0
         self._safety_gate = None
         self._stop_lock = threading.RLock()
         self._stop_flag = False
@@ -2930,13 +2963,46 @@ class ControllerAPI:
                 continue
             if not (0.08 * w <= cx <= 0.92 * w and 0.20 * h <= cy <= 0.93 * h):
                 continue
+            # Reject AirDrive's own orb/capsule/overlay controls at their true
+            # window geometry, not a guessed top-margin heuristic.
+            if getattr(self, "_owner_pid", 0):
+                try:
+                    gx, gy = self._to_global(cx, cy)
+                    if point_is_own_window(gx, gy, self._owner_pid):
+                        continue
+                except Exception:
+                    pass
             out.append(b)
         return out
 
     def _primary_play_button(self, frame, region=None):
-        """Return the topmost normal-sized Play/menu button, never own UI."""
+        """Return the topmost normal-sized Play/menu button, never own UI.
+
+        Prefer a button that belongs to a tightly stacked vertical menu group
+        (Play + Settings + ...); this skips isolated illustrations inside a
+        preview card that happen to look like a wide blue bar.
+        """
         items = self._normal_menu_buttons(frame, region=region)
-        return items[0] if items else None
+        if not items:
+            return None
+        for a in items:
+            for b in items:
+                if a is b:
+                    continue
+                try:
+                    ax0, ay0, ax1, ay1 = (float(v) for v in a["bbox"])
+                    bx0, by0, bx1, by1 = (float(v) for v in b["bbox"])
+                    aw, ah = ax1 - ax0, ay1 - ay0
+                    bw, bh = bx1 - bx0, by1 - by0
+                except Exception:
+                    continue
+                overlap = min(ax1, bx1) - max(ax0, bx0)
+                if overlap < 0.5 * min(aw, bw):
+                    continue
+                gap = max(by0 - ay1, ay0 - by1)
+                if -2.0 <= gap <= max(18.0, 0.9 * min(ah, bh)):
+                    return a
+        return items[0]
 
     def _auto_game_menu_recover(self, frame):
         """Click the primary menu button after an active board disappears.
@@ -2976,6 +3042,7 @@ class ControllerAPI:
                     self.click(float(cx), float(cy))
                     self._grid_checked_at = None
                     self._grid_checked_ok = False
+                    self._auto_menu_last_click = time.monotonic()
                     self.log(f"auto_menu_start: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
                 except (ControllerStopped, ControllerFinished):
                     raise
@@ -2999,6 +3066,11 @@ class ControllerAPI:
         self._grid_checked_ok = self._validate_cached_grid(frame, cache, now)
         self._grid_checked_at = now
         if self._grid_checked_ok:
+            return frame
+        # Cap consecutive auto-restarts and space them out. A broken
+        # controller can otherwise die immediately, get auto-restarted, and
+        # loop until the user stops the task.
+        if self._auto_menu_restarts >= 4 or (now - self._auto_menu_last_click) < 0.9:
             return frame
         # Menus are overlaid on the board, so the cached board bbox contains
         # Play/New Game while excluding browser chrome and AirDrive's own
@@ -3028,6 +3100,8 @@ class ControllerAPI:
                 self.click(float(cx), float(cy))
                 self._grid_checked_at = None
                 self._grid_checked_ok = False
+                self._auto_menu_restarts += 1
+                self._auto_menu_last_click = now
                 self.log(f"auto_menu_restart: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
             except (ControllerStopped, ControllerFinished):
                 raise
@@ -5513,7 +5587,7 @@ async def run_controller_subprocess(
     import shutil
     import tempfile
 
-    validate_controller_code(code)
+    code = validate_controller_code(code)
     worker_key = str(config.get("worker_key") or "")
     if worker_key:
         return await _session_for(worker_key).run(
@@ -5965,7 +6039,7 @@ class ControllerSession:
         progress_cb=None,
         cancel_event=None,
     ) -> dict[str, Any]:
-        validate_controller_code(code)
+        code = validate_controller_code(code)
         await self._start()
         self._seq += 1
         rid = f"{self.key}-{self._seq}"
@@ -6264,7 +6338,7 @@ def _run_script(
     script_name: str = "<controller>",
     api: ControllerAPI | None = None,
 ) -> dict[str, Any]:
-    validate_controller_code(code)
+    code = validate_controller_code(code)
     own_api = api is None
     if api is None:
         api = ControllerAPI(config)

@@ -1294,6 +1294,66 @@ def test_cached_board_rejects_dimmed_menu_and_never_clicks_own_ui():
     assert backend.events
 
 
+def test_next_frame_pair_unpack_is_repaired_before_execution():
+    code = (
+        "def run(api):\n"
+        "    frame, changed = api.next_frame(timeout_ms=1)\n"
+        "    return str(int(frame.shape[0])) + '|' + str(bool(changed))\n"
+    )
+    normalized = script_runner.validate_controller_code(code)
+    assert "frame = api.next_frame(timeout_ms=1)" in normalized
+    assert "changed = True" in normalized
+    cfg = _config(seconds=10.0)
+    api = _make_api(cfg)
+    try:
+        out = script_runner._run_script(code, cfg, api=api)
+    finally:
+        api.close()
+    assert out["ok"] is True, out
+    assert out["status"] == "done"
+    assert out["result"] == "720|True"
+
+
+def test_primary_play_skips_preview_illustration_and_own_window(monkeypatch):
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), (41, 55, 20), dtype=np.uint8)
+    # Isolated blue illustration at y~366 (used to outrank Play).
+    frame[350:382, 560:690] = (17, 85, 204)
+    frame[360:372, 640:668] = (245, 245, 245)
+    # Tightly stacked menu buttons: Play + Settings.
+    frame[465:504, 516:716] = (17, 85, 204)
+    frame[478:492, 590:642] = (245, 245, 245)
+    frame[514:553, 516:765] = (17, 85, 204)
+    frame[527:541, 600:690] = (245, 245, 245)
+    api = _make_api(_config(seconds=10.0))
+    try:
+        pick = api._primary_play_button(frame)
+        assert pick is not None
+        assert pick["bbox"] == (516, 465, 716, 504)
+    finally:
+        api.close()
+
+    # Own-window geometry is rejected even below the top-20% heuristic.
+    orb = np.full((720, 1280, 3), (41, 55, 20), dtype=np.uint8)
+    orb[160:200, 470:650] = (17, 85, 204)
+    orb[172:188, 520:600] = (245, 245, 245)
+    orb[465:504, 516:716] = (17, 85, 204)
+    orb[478:492, 590:642] = (245, 245, 245)
+    monkeypatch.setattr(
+        script_runner,
+        "point_is_own_window",
+        lambda gx, gy, pid: gy < 300,
+    )
+    api = _make_api(_config(seconds=10.0, owner_pid=4242))
+    try:
+        pick = api._primary_play_button(orb)
+        assert pick is not None
+        assert pick["bbox"] == (516, 465, 716, 504)
+    finally:
+        api.close()
+
+
 def test_start_game_clicks_topmost_labeled_primary_button():
     import numpy as np
 
