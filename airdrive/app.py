@@ -258,6 +258,27 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def _connect_capture_hidden(bridge, ui, qt_connection=None) -> bool:
+    """Route controller capture-hidden changes to the UI (queued to Qt thread)."""
+    sig = getattr(bridge, "capture_hidden_changed", None)
+    setter = getattr(ui, "set_capture_hidden", None)
+    if sig is None or not callable(setter):
+        return False
+
+    def _apply(hidden: bool) -> None:
+        _safe(setter, bool(hidden))
+
+    try:
+        if qt_connection is not None:
+            sig.connect(_apply, qt_connection)
+        else:
+            sig.connect(_apply)
+        return True
+    except Exception:
+        log_error("capture_hidden_changed connect failed:\n" + traceback.format_exc())
+        return False
+
+
 def _make_ui(bridge, settings: dict):
     from .porcelain import AirDriveUi
 
@@ -368,6 +389,9 @@ def main(argv=None) -> int:
     overlay.show()
 
     ui = _make_ui(bridge, settings)
+    set_overlay = getattr(ui, "set_overlay", None)
+    if callable(set_overlay):
+        _safe(set_overlay, overlay)
     try:
         ui.show()
     except Exception:
@@ -486,6 +510,7 @@ def main(argv=None) -> int:
         bridge.stt_model_changed.connect(
             on_stt_model_changed, Qt.ConnectionType.QueuedConnection
         )
+    _connect_capture_hidden(bridge, ui, Qt.ConnectionType.QueuedConnection)
     if hasattr(bridge, "drawings_changed") and hasattr(ui, "set_drawing_count"):
         bridge.drawings_changed.connect(lambda n: _safe(ui.set_drawing_count, n))
     if hasattr(bridge, "level") and hasattr(ui, "set_level"):

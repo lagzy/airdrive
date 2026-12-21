@@ -11,10 +11,13 @@ import pytest
 from airdrive import vision_kit
 from airdrive.vision_kit import (
     bfs_path,
+    cell_colors,
     color_fraction_grid,
     connected_components,
     describe_scene,
     detect_grid,
+    estimate_motion,
+    find_all_color,
     find_color,
     frame_diff,
     mask_fraction_grid,
@@ -470,6 +473,57 @@ def test_sample_grid_exact_cells_partial_rect_and_clipping():
     # Edges are [0, 2, 5]: first cell mean 5, second cell mean 30.
     assert cells[0, 0, 0] == pytest.approx(5.0)
     assert cells[0, 1, 0] == pytest.approx(30.0)
+
+
+def test_cell_colors_median_and_inset_ignores_borders_and_glyphs():
+    frame = np.full((20, 40, 3), (250, 250, 250), dtype=np.uint8)
+    bases = [(10, 20, 30), (200, 100, 50)]
+    glyphs = [(250, 0, 0), (0, 0, 255)]
+    for i, (base, glyph) in enumerate(zip(bases, glyphs)):
+        x = i * 20
+        frame[6:14, x + 6 : x + 14] = base
+        # 16 "glyph" pixels out of 64: the median must stay the base color.
+        frame[6:10, x + 6 : x + 10] = glyph
+
+    grid = cell_colors(frame, (0, 0, 40, 20), cols=2, rows=1, inset=0.3)
+    assert grid.shape == (1, 2, 3)
+    assert grid.dtype == np.float64
+    np.testing.assert_allclose(grid[0, 0], bases[0])
+    np.testing.assert_allclose(grid[0, 1], bases[1])
+
+    # Without inset, the 336 border pixels dominate the 64 inner pixels.
+    raw = cell_colors(frame, (0, 0, 40, 20), cols=2, rows=1, inset=0.0)
+    np.testing.assert_allclose(raw[0, 0], (250, 250, 250))
+    np.testing.assert_allclose(raw[0, 1], (250, 250, 250))
+
+    # Rect clipping and empty rects behave like sample_grid.
+    clipped = cell_colors(frame, (-5, -5, 45, 25), cols=2, rows=1, inset=0.3)
+    np.testing.assert_allclose(clipped, grid)
+    empty = cell_colors(frame, (5, 5, 5, 10), cols=2, rows=1)
+    assert empty.shape == (1, 2, 3)
+    assert not empty.any()
+    outside = cell_colors(frame, (-10, -10, -5, -5), cols=2, rows=1)
+    assert not outside.any()
+
+    # Even-sized sample median averages the two middle values.
+    strip = np.zeros((1, 4, 3), dtype=np.uint8)
+    strip[0, :, 0] = [0, 0, 10, 100]
+    one = cell_colors(strip, (0, 0, 4, 1), cols=1, rows=1, inset=0)
+    assert one[0, 0, 0] == pytest.approx(5.0)
+
+
+def test_cell_colors_validation_errors():
+    frame = np.zeros((10, 10, 3), dtype=np.uint8)
+    with pytest.raises(ValueError):
+        cell_colors(np.zeros((10, 10), dtype=np.uint8), (0, 0, 10, 10), 1, 1)
+    with pytest.raises(ValueError):
+        cell_colors(frame, (0, 0, 10, 10), 0, 1)
+    with pytest.raises(ValueError):
+        cell_colors(frame, (0, 0, 10, 10), 1, 1, inset=-0.1)
+    with pytest.raises(ValueError):
+        cell_colors(frame, (0, 0, 10, 10), 1, 1, inset=0.6)
+    with pytest.raises(ValueError, match="too large"):
+        cell_colors(frame, (0, 0, 10, 10), 10**6, 10**6)
 
 
 def test_sample_grid_matches_naive_small_grid_clipping_and_empty_rects():
@@ -1023,6 +1077,73 @@ def test_detect_grid_runtime_sanity():
 
 
 # -------------------------------------------------------------- performance
+def test_find_all_color_sorted_bounded_and_region_coords():
+    frame = np.zeros((100, 120, 3), dtype=np.uint8)
+    frame[10:20, 10:20] = (200, 30, 40)  # area 100
+    frame[30:50, 30:60] = (200, 30, 40)  # area 600
+    frame[80:81, 80:81] = (200, 30, 40)  # area 1 speck
+    blobs = find_all_color(frame, (200, 30, 40), tol=2, min_area=6)
+    assert [b["area"] for b in blobs] == [600, 100]
+    assert blobs[0]["bbox"] == (30, 30, 60, 50)
+    assert blobs[1]["bbox"] == (10, 10, 20, 20)
+    regional = find_all_color(
+        frame, (200, 30, 40), tol=2, min_area=6, region=(5, 5, 25, 25)
+    )
+    assert len(regional) == 1 and regional[0]["bbox"] == (10, 10, 20, 20)
+    assert [b["area"] for b in find_all_color(frame, (200, 30, 40), tol=2, limit=1)] == [600]
+    assert find_all_color(frame, (200, 30, 40), tol=2, limit=0) == []
+    assert find_all_color(frame, (1, 2, 3), tol=0) == []
+    assert find_all_color(frame, (200, 30, 40), tol=2, region=(110, 60, 120, 100)) == []
+
+
+def _shifted(prev, dx, dy):
+    out = np.zeros_like(prev)
+    height, width = prev.shape[:2]
+    y0, y1 = max(0, dy), min(height, height + dy)
+    x0, x1 = max(0, dx), min(width, width + dx)
+    out[y0:y1, x0:x1] = prev[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
+    return out
+
+
+def test_estimate_motion_synthetic_integer_shifts_and_region():
+    rng = np.random.default_rng(7)
+    prev = rng.integers(0, 255, (120, 160, 3), dtype=np.uint8)
+    for dx, dy in ((5, -4), (-6, 7), (0, 0)):
+        cur = _shifted(prev, dx, dy)
+        out = estimate_motion(prev, cur, max_shift=24)
+        assert out is not None
+        assert (out["dx"], out["dy"]) == (dx, dy)
+        assert isinstance(out["dx"], int) and isinstance(out["dy"], int)
+        assert 0.0 < out["confidence"] <= 1.0
+        assert out["confidence"] > 0.5
+    # Region is clipped and uses the same content-displacement sign.
+    cur = _shifted(prev, 3, 2)
+    regional = estimate_motion(prev, cur, region=(20, 10, 140, 110), max_shift=16)
+    assert regional is not None
+    assert (regional["dx"], regional["dy"]) == (3, 2)
+    assert regional["confidence"] > 0.3
+    # Grayscale input also works.
+    gray = prev[..., 0]
+    gray_out = estimate_motion(gray, _shifted(gray, -2, 4), max_shift=16)
+    assert gray_out is not None and (gray_out["dx"], gray_out["dy"]) == (-2, 4)
+
+
+def test_estimate_motion_flat_and_invalid_inputs():
+    flat = np.full((40, 60, 3), 120, dtype=np.uint8)
+    out = estimate_motion(flat, flat.copy())
+    assert out == {"dx": 0, "dy": 0, "confidence": 0.0}
+    moved = flat.copy()
+    moved[5:10, 5:10] = 200
+    assert estimate_motion(flat, moved) == {"dx": 0, "dy": 0, "confidence": 0.0}
+    frame = np.zeros((40, 60, 3), dtype=np.uint8)
+    assert estimate_motion(frame, frame[:20]) is None
+    assert estimate_motion(frame, frame[:, :, 0]) is None
+    assert estimate_motion(frame, frame, region=(70, 30, 80, 40)) is None
+    assert estimate_motion(frame, frame, region=(10, 10, 10, 10)) is None
+    with pytest.raises(ValueError):
+        estimate_motion(frame, frame, max_shift=0)
+
+
 def test_connected_components_300x300_performance():
     rng = np.random.default_rng(2024)
     mask = rng.random((300, 300)) < 0.5

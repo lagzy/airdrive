@@ -778,6 +778,8 @@ class AirDriveEngine:
         self._partial_started: tuple[str, float] | None = None
         self._local_acted = False
         self._last_game: str | None = None
+        self._shared_game_browser: Any | None = None
+        self._pending_game_context: dict[str, Any] | None = None
         self._fast_intent_state: tuple[str, tuple, int] | None = None
         self._coalesced_steer: tuple[str, float] | None = None
         self._coalesced_steer_task: asyncio.Task | None = None
@@ -839,6 +841,7 @@ class AirDriveEngine:
         self._controller_capture_depth = 0
         self._controller_capture_token: dict[str, Any] | None = None
         self._controller_capture_prev_fps: float | None = None
+        self._capture_hidden_active = False
 
         self._thread = threading.Thread(target=self._thread_main, daemon=True, name="airdrive-engine")
 
@@ -2017,6 +2020,18 @@ class AirDriveEngine:
         self._set_capturer_fps(1.0)
 
     # ---------------- controller capture sharing ----------------
+    def _emit_capture_hidden(self, hidden: bool) -> None:
+        """Tell the UI to hide/show its own overlays during controller capture."""
+        self._capture_hidden_active = bool(hidden)
+        bridge = getattr(self, "bridge", None)
+        signal = getattr(bridge, "capture_hidden_changed", None)
+        emit = getattr(signal, "emit", None)
+        if callable(emit):
+            try:
+                emit(bool(hidden))
+            except Exception:
+                pass
+
     async def begin_controller_capture(self) -> dict[str, Any] | None:
         """Start high-fps shared frames for a local controller run.
 
@@ -2060,6 +2075,7 @@ class AirDriveEngine:
         token = {"name": name, "width": width, "height": height}
         self._controller_capture_token = token
         self._controller_capture_depth = 1
+        self._emit_capture_hidden(True)
         # Wait for the first published frame (up to 1.2s); controllers read
         # frames directly from shared memory and should never start blind.
         deadline = time.monotonic() + 1.2
@@ -2084,6 +2100,7 @@ class AirDriveEngine:
             self._controller_capture_prev_fps = None
             self._controller_capture_token = None
             self._controller_capture_depth = 0
+            self._emit_capture_hidden(False)
             raise
         if seq <= 0:
             _debug("controller shared capture produced no initial frame; falling back")
@@ -2096,6 +2113,7 @@ class AirDriveEngine:
             self._controller_capture_prev_fps = None
             self._controller_capture_token = None
             self._controller_capture_depth = 0
+            self._emit_capture_hidden(False)
             return None
         return token
 
@@ -2116,6 +2134,7 @@ class AirDriveEngine:
             self._controller_capture_depth -= 1
         if self._controller_capture_depth > 0:
             return
+        self._emit_capture_hidden(False)
         capturer = getattr(self, "capturer", None)
         name = None
         if isinstance(token, dict):
@@ -2740,7 +2759,12 @@ class AirDriveEngine:
             await asyncio.to_thread(game_launcher.close_game_session)
         except Exception:
             pass
+        self._shared_game_browser = None
         # Release any shared controller frame buffer before stopping capture.
+        if getattr(self, "_capture_hidden_active", False):
+            self._emit_capture_hidden(False)
+        self._controller_capture_depth = 0
+        self._controller_capture_token = None
         try:
             capturer = getattr(self, "capturer", None)
             if capturer is not None and hasattr(capturer, "end_shared_frames"):
@@ -5582,11 +5606,13 @@ class AirDriveEngine:
         return LocalOutcome.HANDLED
 
     async def _handle_game(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
-        """Zero-AI web-game routing: open a game page or start local autopilot.
+        """Zero-AI web-game page routing with a general Pi handoff.
 
-        Open launches the visible page (and clicks Play via the DOM when
-        possible, with a controller start_only fallback). Play reuses or opens
-        the page and immediately starts ControllerAPI.play_game. Never calls Pi.
+        Open launches the shared visible game browser and clicks Play via the
+        DOM when possible; it never runs a local vision controller. A score
+        target on an open request is treated as a play intent. Play opens or
+        reuses the page, records the game context, and returns MISS so the
+        general Pi + controller harness plays it. Never calls Pi here.
         """
         if mode != "drive" or self._shutdown_requested:
             return LocalOutcome.MISS
@@ -5604,9 +5630,11 @@ class AirDriveEngine:
                 target_score = None
             if target_score is not None and target_score <= 0:
                 target_score = None
-        # "play it" needs remembered context, but a score-only play request
-        # ("играй пока счёт не 20") can let play_game auto-detect the game.
-        if not game and not (action == "play" and target_score is not None):
+        if action == "open" and target_score is not None:
+            action = "play"
+        # Play without a remembered game has no target page to open; let Pi
+        # handle it (it may inspect the screen or ask the user).
+        if not game:
             return LocalOutcome.MISS
         game = game_launcher.canonical_game(game) or game
         display_game = game or "game"
@@ -5620,14 +5648,6 @@ class AirDriveEngine:
             + (f" to {target_score}" if target_score is not None else "")
         )
         ok = False
-        # Start the warm controller worker while Chrome/Edge is opening so its
-        # cold start overlaps with browser launch/foreground activation.
-        prewarm_task: asyncio.Task | None = None
-        if game and game_launcher.is_known_game(game):
-            try:
-                prewarm_task = asyncio.create_task(self._prewarm_game_controller())
-            except Exception:
-                prewarm_task = None
         try:
             if action == "open":
                 try:
@@ -5635,81 +5655,74 @@ class AirDriveEngine:
                         game_launcher.open_game,
                         game,
                         click_play=True,
-                        prefer_session=False,
                     )
                 except game_launcher.GameLaunchError as exc:
                     raise _LocalTerminalFailure(str(exc)) from None
+                launch = launch or {}
                 self._local_acted = True
                 self._last_game = game
+                self._shared_game_browser = game_launcher.get_shared_session()
                 play_clicked = bool(launch.get("play_clicked"))
                 self._log(
                     f"game page: {launch.get('backend')} in "
                     f"{int((time.monotonic() - started) * 1000)}ms "
                     f"play_clicked={play_clicked}"
                 )
-                if not play_clicked and game_launcher.is_known_game(game):
-                    # Plain browser launch (or no Play button in the DOM
-                    # snapshot): the local controller polls the page and
-                    # clicks Play/Играть as soon as it renders.
-                    await self._await_game_prewarm(prewarm_task)
-                    prewarm_task = None
+                if not play_clicked:
                     self._log(
-                        f"game autopilot: starting +{int((time.monotonic() - started) * 1000)}ms"
+                        "game play button not clicked via DOM; page opened, "
+                        "handing any play follow-up to the general Pi harness"
                     )
-                    outcome = await self._run_game_controller(
-                        game, target_score=None, start_only=True
-                    )
-                    if self._shutdown_requested or self._game_stopped(outcome):
-                        raise _LocalStopped()
-                    if not outcome.get("ok"):
-                        raise _LocalFailure(self._game_controller_error(outcome, "start"))
                 summary = f"Opened {short(game, 24)} game"
-            else:
-                try:
-                    launch = await asyncio.to_thread(
-                        game_launcher.open_game,
-                        game,
-                        click_play=False,
-                        reuse=True,
-                        prefer_session=False,
-                    )
-                except game_launcher.GameLaunchError as exc:
-                    raise _LocalTerminalFailure(str(exc)) from None
-                self._local_acted = True
-                if game:
-                    self._last_game = game
-                self._log(
-                    f"game page: {launch.get('backend')} in "
-                    f"{int((time.monotonic() - started) * 1000)}ms"
-                )
-                await self._await_game_prewarm(prewarm_task)
-                prewarm_task = None
-                self._log(
-                    f"game autopilot: starting +{int((time.monotonic() - started) * 1000)}ms"
-                )
-                outcome = await self._run_game_controller(
+                self._set_state("done", summary)
+                self._remember_task(raw, summary)
+                ok = True
+                return LocalOutcome.HANDLED
+            self._last_game = game
+            try:
+                launch = await asyncio.to_thread(
+                    game_launcher.open_game,
                     game,
-                    target_score=target_score,
-                    start_only=False,
+                    click_play=False,
+                    reuse=True,
+                    prefer_session=True,
                 )
-                if self._shutdown_requested or self._game_stopped(outcome):
-                    raise _LocalStopped()
-                if not outcome.get("ok"):
-                    raise _LocalFailure(self._game_controller_error(outcome, "play"))
-                summary = f"Playing {short(display_game, 24)}"
-                if target_score is not None:
-                    summary += f" to {target_score}"
-            self._set_state("done", summary)
-            self._remember_task(raw, summary)
+            except game_launcher.GameLaunchError as exc:
+                self._log(f"game open failed before Pi handoff: {exc}")
+                ok = True
+                return LocalOutcome.MISS
+            launch = launch or {}
+            self._local_acted = True
+            self._shared_game_browser = game_launcher.get_shared_session()
+            backend = str(launch.get("backend") or "")
+            url = str(launch.get("url") or game_launcher.game_url(game))
+            self._pending_game_context = {
+                "game": game,
+                "url": url,
+                "target_score": target_score,
+                "backend": backend,
+                "foreground": bool(launch.get("foreground")),
+                "play_clicked": bool(launch.get("play_clicked")),
+                "reused": bool(launch.get("reused")),
+                "title": str(launch.get("title") or ""),
+                "opened_at": time.time(),
+            }
+            self._log(
+                f"game page: {backend} in "
+                f"{int((time.monotonic() - started) * 1000)}ms "
+                f"foreground={self._pending_game_context['foreground']}"
+            )
+            # Opening pages is a zero-AI fast path; gameplay itself is always
+            # handled by the general Pi + controller harness so any web game
+            # works without per-game solvers.
+            self._log(
+                f"game play handed to Pi harness (general controller) +"
+                f"{int((time.monotonic() - started) * 1000)}ms"
+            )
+            self._set_state("thinking", f"Playing {short(display_game, 24)}…")
             ok = True
-            return LocalOutcome.HANDLED
+            return LocalOutcome.MISS
         finally:
-            if prewarm_task is not None and not prewarm_task.done():
-                prewarm_task.cancel()
-                try:
-                    await asyncio.gather(prewarm_task, return_exceptions=True)
-                except Exception:
-                    pass
             self._step_end(ok, time.monotonic() - started)
 
     def _game_worker_key(self) -> str:
@@ -5740,185 +5753,6 @@ class AirDriveEngine:
         except Exception:
             return False
         return bool(isinstance(outcome, dict) and outcome.get("ok"))
-
-    @staticmethod
-    async def _await_game_prewarm(task: asyncio.Task | None) -> None:
-        if task is None:
-            return
-        try:
-            await task
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-
-    @staticmethod
-    def _game_stopped(outcome: dict[str, Any]) -> bool:
-        status = str((outcome or {}).get("status") or "").strip().lower()
-        return status in ("stopped", "cancelled", "canceled", "steered")
-
-    @staticmethod
-    def _game_controller_error(outcome: dict[str, Any], verb: str) -> str:
-        err = str((outcome or {}).get("error") or "").strip()
-        if err:
-            return f"Could not {verb} the game: {err}"
-        status = str((outcome or {}).get("status") or "controller failed").strip()
-        return f"Could not {verb} the game ({status})."
-
-    async def _run_game_controller(
-        self,
-        game: str,
-        *,
-        target_score: int | None = None,
-        start_only: bool = False,
-    ) -> dict[str, Any]:
-        """Run ControllerAPI.play_game locally with shared capture frames.
-
-        Mirrors PiToolHost.desktop_controller's setup (frame/display config,
-        persistent warm worker, shared frame channel, progress + cancellation)
-        without involving Pi or any LLM turn.
-        """
-        from . import script_runner
-
-        code = game_launcher.controller_code(
-            game,
-            target_score=None if start_only else target_score,
-            start_only=start_only,
-        )
-        frame = await self._fresh_frame(0.6)
-        if frame is None:
-            ring = getattr(self, "ring", None)
-            try:
-                frame = ring.newest() if ring is not None else None
-            except Exception:
-                frame = None
-        disp = getattr(self, "display", None) or getattr(frame, "display", None)
-        if disp is not None:
-            display_cfg = {
-                "display_id": int(getattr(disp, "display_id", 1) or 1),
-                "x": float(getattr(disp, "x", 0.0) or 0.0),
-                "y": float(getattr(disp, "y", 0.0) or 0.0),
-                "width_pt": float(getattr(disp, "width_pt", 0.0) or 0.0),
-                "height_pt": float(getattr(disp, "height_pt", 0.0) or 0.0),
-                "scale": float(getattr(disp, "scale", 1.0) or 1.0),
-                "is_main": bool(getattr(disp, "is_main", True)),
-            }
-        else:
-            display_cfg = {
-                "display_id": 1,
-                "x": 0.0,
-                "y": 0.0,
-                "width_pt": 1280.0,
-                "height_pt": 720.0,
-                "scale": 1.0,
-                "is_main": True,
-            }
-        if frame is not None:
-            width = int(getattr(frame, "width", 0) or 0) or int(display_cfg["width_pt"] or 1280)
-            height = int(getattr(frame, "height", 0) or 0) or int(display_cfg["height_pt"] or 720)
-        else:
-            width = int(display_cfg["width_pt"] or 1280)
-            height = int(display_cfg["height_pt"] or 720)
-        if not display_cfg["width_pt"]:
-            display_cfg["width_pt"] = float(width)
-        if not display_cfg["height_pt"]:
-            display_cfg["height_pt"] = float(height)
-        if start_only:
-            seconds = game_launcher.START_SECONDS
-        elif target_score is not None:
-            seconds = game_launcher.PLAY_SECONDS_TARGET
-        else:
-            seconds = game_launcher.PLAY_SECONDS
-        config: dict[str, Any] = {
-            "frame_width": width,
-            "frame_height": height,
-            "display": display_cfg,
-            "seconds": seconds,
-            "owner_pid": os.getpid(),
-            "worker_key": f"airdrive-{os.getpid()}-{id(self)}",
-            "reset_state": False,
-        }
-        shared_token = None
-        begin_shared = getattr(self, "begin_controller_capture", None)
-        if callable(begin_shared):
-            try:
-                shared = begin_shared()
-                if hasattr(shared, "__await__"):
-                    shared = await shared
-                if isinstance(shared, dict) and shared.get("name"):
-                    config["shared_frame_name"] = str(shared["name"])
-                    shared_token = shared
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                shared_token = None
-
-        ks = KillSwitch()
-        prev_ks = getattr(self, "_active_killswitch", None)
-        self._active_killswitch = ks
-        engine = self
-
-        class _CancelEvent:
-            def is_set(self) -> bool:
-                return bool(ks.stopped or engine._shutdown_requested)
-
-        cancel_event = _CancelEvent()
-        label = ("Starting " if start_only else "Playing ") + f"{short(game or 'game', 24)}"
-        self._log(
-            f"game controller: {label} (target={target_score}, seconds={seconds:g})"
-        )
-        last_ui = 0.0
-
-        def progress_cb(event: dict[str, Any]) -> None:
-            nonlocal last_ui
-            if not isinstance(event, dict) or event.get("type") != "progress":
-                return
-            now = time.monotonic()
-            if now - last_ui < 0.5:
-                return
-            last_ui = now
-            try:
-                elapsed_v = float(event.get("elapsed_s") or 0.0)
-                fps_v = float(event.get("fps") or 0.0)
-                self._set_state("working", f"{label} · {elapsed_v:.1f}s · {fps_v:.0f} fps")
-            except Exception:
-                pass
-
-        try:
-            outcome = await script_runner.run_controller_subprocess(
-                code,
-                config,
-                timeout_s=seconds + 10.0,
-                progress_cb=progress_cb,
-                cancel_event=cancel_event,
-            )
-            if isinstance(outcome, dict):
-                brief = (
-                    f"game result: ok={bool(outcome.get('ok'))} "
-                    f"status={outcome.get('status')} "
-                    f"result={str(outcome.get('result') or '')[:160]!r}"
-                )
-                if outcome.get("error"):
-                    brief += f" error={str(outcome.get('error'))[:200]!r}"
-                self._log(brief)
-                tail = [
-                    str(line)
-                    for line in (outcome.get("logs") or [])
-                    if str(line).strip()
-                ][-6:]
-                if tail:
-                    self._log("game logs: " + " | ".join(tail)[:500])
-        finally:
-            self._active_killswitch = prev_ks
-            end_shared = getattr(self, "end_controller_capture", None)
-            if callable(end_shared):
-                try:
-                    ended = end_shared(shared_token)
-                    if hasattr(ended, "__await__"):
-                        await ended
-                except Exception:
-                    pass
-        return outcome if isinstance(outcome, dict) else {}
 
     async def _try_local_task(self, task_text: str, *, from_voice: bool) -> LocalOutcome:
         """Run a zero-AI local command/workflow if the text matches exactly.
@@ -6103,6 +5937,7 @@ class AirDriveEngine:
         late_to_run: list[str] = []
         finish_status: str | None = None
         finish_summary = ""
+        game_context: dict[str, Any] | None = None
         try:
             # A final transcript that landed while the previous setup ran is
             # authoritative for a partial-started task.
@@ -6113,6 +5948,9 @@ class AirDriveEngine:
                 self.bridge.task_changed.emit(task_text)
             if self._numbers_active():
                 self._clear_numbers()
+
+            game_context = getattr(self, "_pending_game_context", None)
+            self._pending_game_context = None
 
             killswitch = KillSwitch()
             executor = AirDriveExecutor(
@@ -6222,6 +6060,10 @@ class AirDriveEngine:
                     f"route: tier={route.tier} model={route.model} "
                     f"effort={route.effort or 'default'} reason={route.reason}"
                 )
+                host_kwargs: dict[str, Any] = {}
+                browser_session = getattr(self, "_shared_game_browser", None)
+                if browser_session is not None:
+                    host_kwargs["browser_session"] = browser_session
                 host = PiToolHost(
                     self,
                     executor=executor,
@@ -6229,6 +6071,7 @@ class AirDriveEngine:
                     gate=gate,
                     mode=mode,
                     task_text=task_text,
+                    **host_kwargs,
                 )
                 harness = PiHarness(
                     current_service,
@@ -6241,6 +6084,7 @@ class AirDriveEngine:
                     max_seconds=float(getattr(self.cfg, "max_seconds", 0.0)),
                     killswitch=killswitch,
                     from_voice=from_voice,
+                    game_context=game_context,
                 )
                 self._active_brain = harness
                 self._active_pi_host = host
@@ -6369,6 +6213,7 @@ class AirDriveEngine:
             self._active_pi_host = None
             self._pi_speculative = False
             self._pi_provisional_text = None
+            self._pending_game_context = None
             self._active_brain = None
             self._active_killswitch = None
             self._active_executor = None

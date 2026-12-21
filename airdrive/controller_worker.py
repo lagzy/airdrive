@@ -58,6 +58,9 @@ _PROGRESS_KEYS = (
     "screen_changes",
     "held_keys",
     "held_buttons",
+    "ocr_calls",
+    "ocr_ms",
+    "ocr_available",
 )
 MAX_STATE_KEYS = 128
 MAX_STATE_KEY_LEN = 128
@@ -159,6 +162,7 @@ class ControllerWorker:
         self._heartbeat_stop = threading.Event()
         self._shutdown = False
         self._pre_stopped: set[str] = set()
+        self._ocr_service: Any = None
 
     # ------------------------------------------------------------ threads
     def _read_commands(self) -> None:
@@ -251,6 +255,8 @@ class ControllerWorker:
                     "logs": [],
                     "counts": {},
                     "stats": {},
+                    "state_snapshot": {},
+                    "checkpoints": [],
                     "exit_code": 1,
                     "duration_ms": 0.0,
                     "timed_out": False,
@@ -272,6 +278,8 @@ class ControllerWorker:
                     "logs": [],
                     "counts": {},
                     "stats": {},
+                    "state_snapshot": {},
+                    "checkpoints": [],
                     "exit_code": 1,
                     "duration_ms": 0.0,
                     "timed_out": False,
@@ -290,7 +298,12 @@ class ControllerWorker:
                     }
                 )
 
-        api = ControllerAPI(config, state=self.state, event_cb=event_cb)
+        api = ControllerAPI(
+            config,
+            state=self.state,
+            event_cb=event_cb,
+            ocr_service=self._ocr_service,
+        )
         with self._current_lock:
             self.current_api = api
             self.current_id = rid
@@ -358,7 +371,14 @@ class ControllerWorker:
                 raw_counts = api.counts if isinstance(api.counts, dict) else {}
                 counts = {
                     key: int(raw_counts.get(key, 0) or 0)
-                    for key in ("frames", "keys", "mouse", "typed_chars", "scrolls")
+                    for key in (
+                        "frames",
+                        "keys",
+                        "mouse",
+                        "mouse_relative",
+                        "typed_chars",
+                        "scrolls",
+                    )
                 }
                 input_events = []
                 for ev in list(api._input_events)[-40:]:
@@ -402,6 +422,16 @@ class ControllerWorker:
                 ]
             except Exception:
                 state_keys = []
+            try:
+                state_snapshot = script_runner._state_snapshot(self.state)
+            except Exception:
+                state_snapshot = {}
+            try:
+                checkpoints = script_runner._checkpoint_snapshot(
+                    getattr(api, "_checkpoints", []) or []
+                )
+            except Exception:
+                checkpoints = []
             _send(
                 {
                     "type": "result",
@@ -415,6 +445,8 @@ class ControllerWorker:
                     "stats": stats,
                     "input_events": input_events,
                     "state_keys": state_keys,
+                    "state_snapshot": state_snapshot,
+                    "checkpoints": checkpoints,
                     "exit_code": 0 if ok else 1,
                     "duration_ms": duration_ms,
                     "timed_out": False,
@@ -439,6 +471,22 @@ class ControllerWorker:
             from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat  # noqa: F401
         except Exception:
             pass
+        # Warm the OCR engine before advertising readiness so the first
+        # controller OCR call does not pay engine startup; the worker owns
+        # and closes this instance.
+        try:
+            from . import ocr as _ocr
+
+            service = _ocr.make_ocr()
+            self._ocr_service = service
+            starter = getattr(service, "start", None)
+            if callable(starter):
+                try:
+                    starter()
+                except Exception:
+                    pass
+        except Exception:
+            self._ocr_service = None
         _send({"type": "ready", "pid": os.getpid(), "protocol": 1})
         reader = threading.Thread(target=self._read_commands, name="controller-stdin", daemon=True)
         reader.start()
@@ -468,6 +516,15 @@ class ControllerWorker:
                 beat.join(timeout=0.5)
             except Exception:
                 pass
+            service = self._ocr_service
+            self._ocr_service = None
+            if service is not None:
+                stopper = getattr(service, "stop", None) or getattr(service, "close", None)
+                if callable(stopper):
+                    try:
+                        stopper()
+                    except Exception:
+                        pass
         return 0
 
 

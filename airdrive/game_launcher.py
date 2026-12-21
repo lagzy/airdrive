@@ -3,21 +3,17 @@
 Turns a game name (English or Russian, any inflected form for the catalog
 names) into a direct web URL and opens it visibly as fast as possible:
 
-  * preferred: a persistent visible Chrome/Edge CDP session (the same
-    isolated browser used by ``desktop_browser``) that can also click the
-    page's Play/Играть button through the DOM instead of OCR/coordinates;
-  * fallback: launch a visible Chrome/Edge window on the URL, or open it in
-    the default browser, and return as soon as the browser window is in the
-    foreground.
+  * primary: a persistent visible, maximized Chrome/Edge CDP session (the
+    same isolated browser used by ``desktop_browser``) that can also click
+    the page's Play/Играть button through the DOM instead of OCR/coordinates;
+  * fallback: open the URL in the default browser through ``open_targets``
+    and report foreground honestly.
 
 Unknown game names fall back to a Google search URL. No LLM is involved.
 """
 from __future__ import annotations
 
-import os
 import re
-import subprocess
-import sys
 import threading
 import time
 import unicodedata
@@ -29,21 +25,15 @@ __all__ = [
     "GameLaunchError",
     "GAME_CATALOG",
     "GAME_ALIASES",
-    "PLAY_SECONDS",
-    "PLAY_SECONDS_TARGET",
-    "START_SECONDS",
     "canonical_game",
     "is_known_game",
     "game_url",
     "search_url",
-    "controller_code",
+    "get_shared_session",
+    "prewarm_session",
     "open_game",
     "close_game_session",
 ]
-
-PLAY_SECONDS = 90.0
-PLAY_SECONDS_TARGET = 120.0
-START_SECONDS = 8.0
 
 
 class GameLaunchError(RuntimeError):
@@ -64,6 +54,7 @@ GAME_CATALOG: dict[str, str] = {
     "tic tac toe": "https://playtictactoe.org/",
     "dino": "https://chromedino.com/",
     "flappy bird": "https://flappybird.io/",
+    "doom": "https://silentspacemarine.com/",
 }
 
 
@@ -149,6 +140,10 @@ GAME_ALIASES: dict[str, str] = {
     "flappy": "flappy bird",
     "флаппи": "flappy bird",
     "флаппи берд": "flappy bird",
+    # doom (browser Wasm shareware)
+    "doom": "doom",
+    "дум": "doom",
+    "дума": "doom",
 }
 
 # Words stripped from the outside of a game name. Internal words ("of" in
@@ -242,80 +237,72 @@ def game_url(game: Any) -> str:
     return search_url(name)
 
 
-def controller_code(
-    game: str,
-    *,
-    target_score: int | None = None,
-    seconds: float | None = None,
-    start_only: bool = False,
-) -> str:
-    """Controller source for ControllerAPI.play_game (AST-validated runner)."""
-    name = canonical_game(game) or str(game or "").strip()
-    if seconds is None:
-        if start_only:
-            seconds = START_SECONDS
-        elif target_score is not None:
-            seconds = PLAY_SECONDS_TARGET
-        else:
-            seconds = PLAY_SECONDS
-    if start_only:
-        # Keep polling until the page renders its Play/Start button (or the
-        # game is already running), so a fast plain Chrome launch can defer
-        # the click to this controller instead of waiting on a cold CDP open.
-        wait_s = max(0.8, min(float(seconds), START_SECONDS))
-        call_args = [f"game={name!r}", f"seconds={float(seconds)!r}", "start_only=True"]
-        return (
-            "def run(api):\n"
-            f"    deadline = api.elapsed_s + {wait_s!r}\n"
-            "    result = 'no play button'\n"
-            "    while api.elapsed_s < deadline and not api.stop_requested:\n"
-            f"        result = api.play_game({', '.join(call_args)})\n"
-            "        if result in ('clicked play', 'already playing'):\n"
-            "            return result\n"
-            "        api.sleep(140)\n"
-            "    return result\n"
-        )
-    args = [f"game={name!r}"]
-    if target_score is not None:
-        args.append(f"target_score={int(target_score)!r}")
-    args.append(f"seconds={float(seconds)!r}")
-    args.append("start_only=False")
-    return f"def run(api):\n    return api.play_game({', '.join(args)})\n"
-
-
 # ------------------------------------------------------------------ visible CDP session
 _SESSION_LOCK = threading.RLock()
 _SESSION: Any = None
+
+
+def _new_session() -> Any:
+    from .core.browser import BrowserSession
+
+    return BrowserSession(
+        headless=False,
+        maximized=True,
+        launch_timeout=10.0,
+        cdp_timeout=4.0,
+        nav_timeout=8.0,
+        action_timeout=4.0,
+        close_timeout=2.0,
+    )
 
 
 def _get_session() -> Any:
     global _SESSION
     with _SESSION_LOCK:
         if _SESSION is None:
-            from .core.browser import BrowserSession
-
-            _SESSION = BrowserSession(
-                headless=False,
-                launch_timeout=10.0,
-                cdp_timeout=4.0,
-                nav_timeout=8.0,
-                action_timeout=4.0,
-                close_timeout=2.0,
-            )
+            _SESSION = _new_session()
         return _SESSION
 
 
-def close_game_session() -> None:
-    """Close the persistent visible game browser (engine teardown)."""
+def get_shared_session() -> Any:
+    """Return the module-wide visible game browser session (lazily created)."""
+    return _get_session()
+
+
+def prewarm_session() -> bool:
+    """Create and launch the shared visible game session if not running."""
+    try:
+        sess = get_shared_session()
+        ensure = getattr(sess, "ensure_launched", None)
+        if callable(ensure):
+            ensure()
+        else:
+            open_fn = getattr(sess, "open", None)
+            if callable(open_fn) and not bool(getattr(sess, "running", False)):
+                open_fn(None)
+        return bool(getattr(sess, "running", False))
+    except Exception:
+        return False
+
+
+def _discard_session(expected: Any = None) -> None:
+    """Close and forget the singleton session (used before a fresh retry)."""
     global _SESSION
     with _SESSION_LOCK:
         sess = _SESSION
+        if expected is not None and sess is not expected:
+            return
         _SESSION = None
     if sess is not None:
         try:
             sess.close()
         except Exception:
             pass
+
+
+def close_game_session() -> None:
+    """Close the persistent visible game browser (engine teardown)."""
+    _discard_session()
 
 
 def _bring_to_front(sess: Any) -> None:
@@ -379,6 +366,19 @@ def find_play_button(elements: Any) -> dict[str, Any] | None:
     return fallback
 
 
+def _focus_session(sess: Any) -> bool:
+    """Bring the session's own browser window to the foreground (verified)."""
+    ok = False
+    method = getattr(sess, "bring_to_front", None)
+    if callable(method):
+        try:
+            ok = bool(method())
+        except Exception:
+            ok = False
+    _bring_to_front(sess)
+    return ok
+
+
 def _session_open(url: str, *, click_play: bool, reuse: bool) -> dict[str, Any]:
     with _SESSION_LOCK:
         sess = _get_session()
@@ -393,11 +393,14 @@ def _session_open(url: str, *, click_play: bool, reuse: bool) -> dict[str, Any]:
             if str(status.get("url") or "") == url:
                 reused = True
         if not reused:
+            ensure = getattr(sess, "ensure_launched", None)
+            if callable(ensure):
+                ensure()
+            _focus_session(sess)
             snap = sess.open(url, include_image=False)
         else:
             snap = None
-        _bring_to_front(sess)
-        _activate_browser_window()
+        foreground = _focus_session(sess)
         play_clicked = False
         title = str((snap or {}).get("title") or "")
         if click_play:
@@ -422,14 +425,13 @@ def _session_open(url: str, *, click_play: bool, reuse: bool) -> dict[str, Any]:
                     play_clicked = True
                 except Exception:
                     play_clicked = False
-        fg = open_targets.foreground_app_name()
         return {
             "ok": True,
             "backend": "cdp",
             "browser": "chrome",
             "play_clicked": play_clicked,
             "reused": reused,
-            "foreground": _is_browser(fg),
+            "foreground": foreground,
             "title": title,
         }
 
@@ -453,220 +455,28 @@ def _is_browser(name: Any) -> bool:
     return any(marker in n for marker in _BROWSER_MARKERS)
 
 
-def _resolve_browser_exe() -> tuple[str, str] | None:
-    for name in ("chrome", "edge"):
-        try:
-            spec = open_targets.resolve_target(name)
-        except Exception:
-            continue
-        target = str(getattr(spec, "target", "") or "")
-        if (
-            getattr(spec, "kind", "") == "app"
-            and target
-            and not target.startswith(("uwp:", "shell:"))
-            and not target.lower().endswith(".lnk")
-        ):
-            return name, target
+def _fallback_open(url: str, *, wait_s: float) -> dict[str, Any]:
+    """Open the URL via the OS default browser and report foreground honestly."""
     try:
-        from .core.browser import find_browser_executable
-
-        exe = find_browser_executable()
-        if exe:
-            return ("edge" if "edge" in exe.lower() else "chrome", exe)
-    except Exception:
-        pass
-    return None
-
-
-def _spawn_visible(args: list[str]) -> None:
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        )
-    elif sys.platform.startswith("linux"):
-        kwargs["start_new_session"] = True
-    subprocess.Popen(args, **kwargs)  # noqa: S603 - allow-listed local browser exe
-
-
-def _activate_browser_window() -> bool:
-    """Maximize and foreground the active Chrome/Edge/Firefox window on Windows.
-
-    Chrome ignores ``--start-maximized`` when forwarding a URL to an already
-    running instance (and can restore a half-screen window), and sending a tab
-    to an existing window does not reliably raise it. This uses Win32 directly
-    so the game page is full-screen and foreground for screenshots/input.
-    """
-    if sys.platform != "win32":
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.GetWindowThreadProcessId.argtypes = [
-            wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
-        ]
-        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.IsIconic.argtypes = [wintypes.HWND]
-        user32.IsIconic.restype = wintypes.BOOL
-        user32.IsZoomed.argtypes = [wintypes.HWND]
-        user32.IsZoomed.restype = wintypes.BOOL
-        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-        user32.GetWindowTextLengthW.restype = ctypes.c_int
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-        user32.SetForegroundWindow.restype = wintypes.BOOL
-        user32.BringWindowToTop.argtypes = [wintypes.HWND]
-        user32.BringWindowToTop.restype = wintypes.BOOL
-        user32.GetWindowRect.argtypes = [
-            wintypes.HWND, ctypes.POINTER(wintypes.RECT),
-        ]
-        user32.GetWindowRect.restype = wintypes.BOOL
-        kernel32.OpenProcess.argtypes = [
-            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
-        ]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD,
-            wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        hints = ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe")
-
-        def exe_of(hwnd: Any) -> str:
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if not pid.value:
-                return ""
-            proc = kernel32.OpenProcess(0x1000, False, pid.value)
-            if not proc:
-                return ""
-            try:
-                buf = ctypes.create_unicode_buffer(1024)
-                size = wintypes.DWORD(1024)
-                if kernel32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
-                    return buf.value.lower()
-                return ""
-            finally:
-                kernel32.CloseHandle(proc)
-
-        try:
-            fg_hwnd = user32.GetForegroundWindow()
-        except Exception:
-            fg_hwnd = None
-        found: list[tuple[int, int, Any]] = []
-        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
-        user32.EnumWindows.restype = wintypes.BOOL
-
-        def callback(hwnd: Any, _lparam: Any) -> bool:
-            try:
-                if not user32.IsWindowVisible(hwnd):
-                    return True
-                if user32.GetWindowTextLengthW(hwnd) <= 0:
-                    return True
-                exe = exe_of(hwnd)
-                if not any(exe.endswith(h) for h in hints):
-                    return True
-                rect = wintypes.RECT()
-                user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
-                found.append((1 if hwnd == fg_hwnd else 0, area, hwnd))
-            except Exception:
-                pass
-            return True
-
-        user32.EnumWindows(enum_proc(callback), 0)
-        if not found:
-            return False
-        found.sort(reverse=True)
-        hwnd = found[0][2]
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        if not user32.IsZoomed(hwnd):
-            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-        return True
-    except Exception:
-        return False
-
-
-def _wait_browser_foreground(before: Any, wait_s: float) -> tuple[bool, str]:
-    started = time.monotonic()
-    deadline = started + max(0.0, float(wait_s))
-    latest = ""
-    last_activate = -1e9
+        open_targets.open_target(url)
+    except Exception as exc:
+        raise GameLaunchError(f"Could not open the browser: {exc}") from None
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    fg_name = ""
+    foreground = False
     while True:
-        now = time.monotonic()
         try:
-            fg = str(open_targets.foreground_app_name() or "")
+            fg_name = str(open_targets.foreground_app_name() or "")
         except Exception:
-            fg = ""
-        latest = fg
-        if _is_browser(fg):
-            if not before or str(before) != fg or now - started >= 0.12:
-                _activate_browser_window()
-                try:
-                    fg2 = str(open_targets.foreground_app_name() or "")
-                except Exception:
-                    fg2 = ""
-                return True, (fg2 if _is_browser(fg2) else fg)
-        # Existing Chrome may receive the URL without taking foreground:
-        # raise/maximize its window ourselves instead of waiting out wait_s.
-        if now - last_activate >= 0.12:
-            last_activate = now
-            if _activate_browser_window():
-                try:
-                    fg2 = str(open_targets.foreground_app_name() or "")
-                except Exception:
-                    fg2 = ""
-                if _is_browser(fg2):
-                    return True, fg2
-        if now >= deadline:
-            return False, latest
-        time.sleep(0.04)
-
-
-def _visible_launch(url: str, *, wait_s: float) -> dict[str, Any]:
-    try:
-        before = open_targets.foreground_app_name()
-    except Exception:
-        before = ""
-    resolved = _resolve_browser_exe()
-    if resolved is not None:
-        name, exe = resolved
-        # No --new-window: with an existing Chrome this opens a tab in the
-        # current window instead of restoring a stale half-screen geometry.
-        _spawn_visible([exe, "--start-maximized", url])
-        backend = "browser"
-        browser = name
-    else:
-        try:
-            open_targets.open_target(url)
-        except Exception as exc:
-            raise GameLaunchError(f"Could not open the browser: {exc}") from None
-        backend = "default"
-        browser = "default"
-    foreground, fg_name = _wait_browser_foreground(before, wait_s)
+            fg_name = ""
+        foreground = _is_browser(fg_name)
+        if foreground or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
     return {
         "ok": True,
-        "backend": backend,
-        "browser": browser,
+        "backend": "default",
+        "browser": "default",
         "play_clicked": False,
         "reused": False,
         "foreground": foreground,
@@ -712,14 +522,27 @@ def open_game(
     errors: list[str] = []
     use_session = allow_session and (prefer_session or _session_matches(url))
     if use_session:
-        try:
-            result = _session_open(url, click_play=click_play, reuse=reuse or not prefer_session)
-            result.update({"game": canonical, "url": url})
-            return result
-        except Exception as exc:
-            errors.append(f"{type(exc).__name__}: {exc}")
+        for attempt in range(2):
+            try:
+                result = _session_open(
+                    url,
+                    click_play=click_play,
+                    reuse=(reuse or not prefer_session) and attempt == 0,
+                )
+                result.update({"game": canonical, "url": url})
+                return result
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                # Drop the failed session so the next attempt starts fresh and
+                # a fallback never leaves a broken singleton behind.
+                _discard_session()
+                if attempt == 0:
+                    # A failed session launch gets one clean retry with a fresh
+                    # browser process before falling back to the OS browser.
+                    continue
+                break
     try:
-        result = _visible_launch(url, wait_s=wait_s)
+        result = _fallback_open(url, wait_s=wait_s)
         result.update({"game": canonical, "url": url})
         if errors:
             result["session_error"] = errors[-1]

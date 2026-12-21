@@ -414,6 +414,23 @@ class LinuxBackend:
             self._sync()
             _set_synthetic_pointer(xi, yi)
 
+    def _relative_motion(self, dx: float, dy: float) -> None:
+        # XTEST FakeInput detail=1 is XTestFakeRelativeMotionEvent: rootX/rootY
+        # are deltas from the current pointer, not absolute coordinates.
+        xi = int(round(float(dx)))
+        yi = int(round(float(dy)))
+        if xi == 0 and yi == 0:
+            return
+        with _SYNTH_LOCK:
+            self._xtest.fake_input(
+                self.display,
+                self._X.MotionNotify,
+                detail=1,
+                x=xi,
+                y=yi,
+            )
+            self._sync()
+
     def _button(self, name: str, press: bool, *, move_to: tuple[float, float] | None = None) -> None:
         with _SYNTH_LOCK:
             if move_to is not None:
@@ -446,6 +463,9 @@ class LinuxBackend:
         if kind == "mouse_move":
             if e.x is not None and e.y is not None:
                 self._motion(e.x, e.y)
+            return
+        if kind == "mouse_relative":
+            self._relative_motion(float(e.dx or 0), float(e.dy or 0))
             return
         if kind == "mouse_drag":
             if e.x is not None and e.y is not None:

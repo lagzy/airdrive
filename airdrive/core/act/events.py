@@ -13,7 +13,7 @@ from .mapping import Mapping
 
 @dataclass
 class OSEvent:
-    kind: str  # mouse_move | mouse_down | mouse_up | mouse_drag | key_down | key_up | scroll | unicode | sleep
+    kind: str  # mouse_move | mouse_relative | mouse_down | mouse_up | mouse_drag | key_down | key_up | scroll | unicode | sleep
     x: float | None = None
     y: float | None = None
     button: str = "left"
@@ -22,8 +22,8 @@ class OSEvent:
     key: str | None = None
     flags: int = 0
     text: str | None = None
-    dx: int = 0
-    dy: int = 0
+    dx: int | float = 0
+    dy: int | float = 0
     ms: int = 0
 
     def describe(self) -> str:
@@ -33,6 +33,8 @@ class OSEvent:
             fl = f" flags=0x{self.flags:x}" if self.flags else ""
             where = "cursor" if self.x is None or self.y is None else f"{self.x:.1f},{self.y:.1f}"
             return f"{self.kind}({where}){extra}{cs}{fl}"
+        if self.kind == "mouse_relative":
+            return f"mouse_relative(dx={self.dx}, dy={self.dy})"
         if self.kind in {"key_down", "key_up"}:
             if sys.platform == "win32":
                 # The Windows backend sends the key name's virtual-key code and

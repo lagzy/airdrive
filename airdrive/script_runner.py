@@ -22,6 +22,7 @@ import builtins
 import json
 import types
 import math
+import numbers
 import os
 import subprocess
 import symtable
@@ -29,7 +30,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,12 @@ MAX_AST_NODES = 30_000
 MAX_LOGS = 250
 MAX_LOG_CHARS = 2_000
 MAX_TYPED_CHARS = 1_000
+STATE_SNAPSHOT_MAX_KEYS = 32
+STATE_SNAPSHOT_MAX_BYTES = 3072
+MAX_CHECKPOINTS = 16
+MAX_CHECKPOINT_BYTES = 4096
+MAX_CHECKPOINT_TAG_CHARS = 64
+MAX_MOUSE_RELATIVE = 10_000.0
 MAX_HOLD_MS = 2_000
 MAX_DRAG_MS = 5_000
 MAX_MOVE_MS = 2_000
@@ -181,7 +188,6 @@ BLOCKED_ATTRS = frozenset(
         "recfromtxt",
         "remove",
         "rename",
-        "replace",
         "rmdir",
         "save",
         "savetxt",
@@ -707,16 +713,22 @@ _PUBLIC_API_ATTRS = frozenset(
     {
         "bfs",
         "cell_fractions",
+        "checkpoint",
         "click",
         "color_mask",
         "components",
         "detect_grid",
+        "describe_scene",
         "diff",
         "drag",
         "elapsed_s",
+        "estimate_motion",
+        "find_all_color",
         "find_color",
+        "find_text",
         "finish",
         "frame_height",
+        "frame_info",
         "frame_width",
         "grab",
         "grab_roi",
@@ -728,14 +740,16 @@ _PUBLIC_API_ATTRS = frozenset(
         "mouse_down",
         "mouse_up",
         "move",
+        "move_relative",
         "next_frame",
-        "play_game",
+        "ocr",
         "press",
         "press_edge",
         "progress",
         "range_mask",
         "read_screen",
         "release_keys",
+        "sample_cells",
         "sample_grid",
         "scroll",
         "sleep",
@@ -993,6 +1007,7 @@ class ControllerAPI:
         clock=time.monotonic,
         state: dict[str, Any] | None = None,
         event_cb=None,
+        ocr_service: Any = None,
     ) -> None:
         self.frame_width = int(config.get("frame_width", 1280) or 1280)
         self.frame_height = int(config.get("frame_height", 720) or 720)
@@ -1009,6 +1024,13 @@ class ControllerAPI:
         self._backend = backend
         self._capture = capture
         self._capture_created_here = False
+        self._ocr_service = ocr_service
+        self._ocr_owned = False
+        self._ocr_calls = 0
+        self._ocr_ms = 0.0
+        self._ocr_available = False
+        self._ocr_cache: "OrderedDict[Any, Any]" = OrderedDict()
+        self._ocr_lock = threading.RLock()
         self._safety_gate = None
         self._stop_flag = False
         self._stop_reason = "stopped by user"
@@ -1016,11 +1038,14 @@ class ControllerAPI:
         # Persistent plain-data workspace shared by controller runs in the
         # same AirDrive task (e.g. learned board geometry/thresholds).
         self.state: dict[str, Any] = state if isinstance(state, dict) else {}
+        self._checkpoints: list[dict[str, Any]] = []
         self._shared_name = str(config.get("shared_frame_name") or "")
         self._shared_reader = None
         self._shared_failed = not bool(self._shared_name)
         self._shared_last_seq: int | None = None
         self._last_seq_seen: int | None = None
+        self._frame_info_seq: int | None = None
+        self._frame_info_at: float | None = None
         try:
             self._frame_wait_s = max(0.0, min(0.25, float(config.get("frame_wait_s", 0.04) or 0.04)))
         except (TypeError, ValueError):
@@ -1051,6 +1076,7 @@ class ControllerAPI:
             "frames": 0,
             "keys": 0,
             "mouse": 0,
+            "mouse_relative": 0,
             "typed_chars": 0,
             "scrolls": 0,
         }
@@ -1208,6 +1234,19 @@ class ControllerAPI:
 
     def close(self) -> None:
         self._release_all_input()
+        with self._ocr_lock:
+            ocr_service = self._ocr_service
+            ocr_owned = self._ocr_owned
+            self._ocr_service = None
+            self._ocr_owned = False
+            self._ocr_cache.clear()
+        if ocr_service is not None and ocr_owned:
+            stopper = getattr(ocr_service, "stop", None) or getattr(ocr_service, "close", None)
+            if callable(stopper):
+                try:
+                    stopper()
+                except Exception:
+                    pass
         reader = self._shared_reader
         self._shared_reader = None
         if reader is not None:
@@ -1524,6 +1563,35 @@ class ControllerAPI:
         if duration > 0:
             detail += f" in {duration:g}ms"
         self._mark_input("move", detail)
+
+    @staticmethod
+    def _relative_delta(value: Any, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise ValueError(f"{name} must be a finite number")
+        delta = float(value)
+        if not math.isfinite(delta):
+            raise ValueError(f"{name} must be finite")
+        if abs(delta) > MAX_MOUSE_RELATIVE:
+            raise ValueError(
+                f"{name} must be between -{MAX_MOUSE_RELATIVE:g} and {MAX_MOUSE_RELATIVE:g}"
+            )
+        return delta
+
+    def move_relative(self, dx: float, dy: float) -> None:
+        """Move the pointer by relative pixels (dx, dy); for mouse-look/aiming."""
+        self.check_stop()
+        from .core.act.events import OSEvent
+
+        ddx = self._relative_delta(dx, "dx")
+        ddy = self._relative_delta(dy, "dy")
+        self._check_keyboard_focus()
+        with self._input_lock:
+            self.check_stop()
+            backend = self._get_backend()
+            backend.post(OSEvent("mouse_relative", dx=ddx, dy=ddy))
+        self.counts["mouse"] += 1
+        self.counts["mouse_relative"] = self.counts.get("mouse_relative", 0) + 1
+        self._mark_input("mouse_relative", f"{ddx:.1f},{ddy:.1f}")
 
     @staticmethod
     def _mouse_button(button: Any) -> str:
@@ -1849,6 +1917,9 @@ class ControllerAPI:
                     frame = snap.array
                     seq = int(snap.seq)
                     self._shared_last_seq = seq
+                    if self._frame_info_seq != seq:
+                        self._frame_info_seq = seq
+                        self._frame_info_at = float(self._clock())
                     self._capture_backend = "shared"
             except ControllerStopped:
                 raise
@@ -2033,6 +2104,9 @@ class ControllerAPI:
             "screen_changes": int(self._screen_changes),
             "held_keys": len(self._held_keys.keys) if self._held_keys else 0,
             "held_buttons": len(self._held_buttons),
+            "ocr_calls": int(self._ocr_calls),
+            "ocr_ms": round(float(self._ocr_ms), 2),
+            "ocr_available": bool(self._ocr_is_available()),
         }
 
     # Generic, app-agnostic vision helpers (pure numpy; implemented in
@@ -2056,6 +2130,22 @@ class ControllerAPI:
         from . import vision_kit
 
         return vision_kit.find_color(frame, rgb, tol=tol, min_area=min_area, region=region)
+
+    def find_all_color(
+        self,
+        frame,
+        rgb,
+        tol: int = 40,
+        min_area: int = 6,
+        region=None,
+        limit: int = 32,
+    ):
+        """All blobs matching ``rgb``, sorted by area descending (bounded)."""
+        from . import vision_kit
+
+        return vision_kit.find_all_color(
+            frame, rgb, tol=tol, min_area=min_area, region=region, limit=limit
+        )
 
     def top_colors(self, frame, count: int = 8, quantize: int = 16, region=None, n: int | None = None):
         if n is not None:
@@ -2089,6 +2179,17 @@ class ControllerAPI:
             max_components=max_components,
         )
 
+    def estimate_motion(self, prev, cur, region=None, max_shift: int = 64):
+        """Estimate integer content displacement prev->cur; None on bad input."""
+        try:
+            from . import vision_kit
+
+            return vision_kit.estimate_motion(
+                prev, cur, region=region, max_shift=max_shift
+            )
+        except Exception:
+            return None
+
     def sample_grid(self, frame, rect, cols: int, rows: int):
         from . import vision_kit
 
@@ -2099,11 +2200,51 @@ class ControllerAPI:
 
         return vision_kit.color_fraction_grid(frame, rect, cols, rows, rgb, tol=tol)
 
-    def detect_grid(self, frame, rect, min_cell: float = 8.0, max_cols: int = 64, max_rows: int = 64):
+    def detect_grid(
+        self,
+        frame,
+        rect,
+        min_cell: float = 8.0,
+        max_cols: int = 64,
+        max_rows: int = 64,
+        cols: int | None = None,
+        rows: int | None = None,
+    ):
+        """Detect a board grid; optional cols/rows hints fall back when detection fails."""
         from . import vision_kit
 
-        return vision_kit.detect_grid(
+        detected = vision_kit.detect_grid(
             frame, rect, min_cell=min_cell, max_cols=max_cols, max_rows=max_rows
+        )
+        if detected is not None or cols is None or rows is None:
+            return detected
+        if not self._is_positive_int(cols) or not self._is_positive_int(rows):
+            return None
+        cols_i = int(cols)
+        rows_i = int(rows)
+        import numpy as np
+
+        arr = np.asarray(frame)
+        if arr.ndim < 2:
+            return None
+        x0, y0, x1, y1 = vision_kit._clip_region(arr.shape, rect)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return {
+            "cols": cols_i,
+            "rows": rows_i,
+            "cell_w": (x1 - x0) / cols_i,
+            "cell_h": (y1 - y0) / rows_i,
+            "source": "hint",
+            "confidence": 0.0,
+        }
+
+    @staticmethod
+    def _is_positive_int(value: Any) -> bool:
+        return (
+            isinstance(value, numbers.Integral)
+            and not isinstance(value, bool)
+            and int(value) > 0
         )
 
     def bfs(self, start, goal, blocked, width: int | None = None, height: int | None = None):
@@ -2140,31 +2281,473 @@ class ControllerAPI:
 
         return vision_kit.match_template(frame, template, threshold=threshold, region=region)
 
-    # ------------------------------------------------------------- game autopilot
-    def play_game(
-        self,
-        game: str = "",
-        target_score: int | None = None,
-        seconds: float | None = None,
-        start_only: bool = False,
-    ) -> str:
-        """Play the local screen game using AirDrive's built-in visual autopilot.
+    # ------------------------------------------------------------- perception
+    _OCR_CACHE_LIMIT = 16
 
-        Handles Google Snake / generic grid snake and Pong/Breakout from live
-        frames; ``game=''`` auto-detects the game from the screen.  ``seconds``
-        defaults to this controller's time budget.  With ``start_only=True`` it
-        only finds and clicks the Play/Start button and returns promptly.
+    def _ocr_is_available(self) -> bool:
+        service = self._ocr_service
+        if service is None:
+            return False
+        try:
+            available = getattr(service, "available", True)
+            if callable(available):
+                available = available()
+            return bool(available)
+        except Exception:
+            return False
+
+    def _ensure_ocr_service(self):
+        with self._ocr_lock:
+            if self._ocr_service is not None:
+                return self._ocr_service
+            try:
+                from . import ocr as ocr_mod
+
+                service = ocr_mod.make_ocr()
+            except Exception:
+                service = None
+            self._ocr_service = service
+            self._ocr_owned = service is not None
+            self._ocr_available = bool(service is not None)
+            return service
+
+    @staticmethod
+    def _call_ocr_service(service, jpeg: bytes, width: int, height: int):
+        read_sync = getattr(service, "read_sync", None)
+        if callable(read_sync):
+            return read_sync(jpeg, width, height)
+        read = getattr(service, "read", None)
+        if not callable(read):
+            return None
+        result = read(jpeg, width, height)
+        if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+            try:
+                asyncio.get_running_loop()
+                running = True
+            except RuntimeError:
+                running = False
+            if not running:
+                return asyncio.run(result)
+            box: dict[str, Any] = {}
+
+            def _worker() -> None:
+                try:
+                    box["result"] = asyncio.run(result)
+                except BaseException:
+                    pass
+
+            helper = threading.Thread(target=_worker, name="airdrive-ocr-call", daemon=True)
+            helper.start()
+            helper.join(max(1.0, float(getattr(service, "timeout", 2.5) or 2.5)) + 2.0)
+            return box.get("result")
+        return result
+
+    @staticmethod
+    def _normalize_ocr_lines(result, crop_w: int, crop_h: int, src_w: int, src_h: int, ocr_mod):
+        """Convert an OcrResult (scaled source coords) to crop-origin line dicts."""
+        sx = float(crop_w) / float(max(1, int(src_w)))
+        sy = float(crop_h) / float(max(1, int(src_h)))
+        lines = getattr(result, "lines", None)
+        if lines is None and isinstance(result, dict):
+            lines = result.get("lines")
+        try:
+            line_iter = list(lines or [])
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for li, line in enumerate(line_iter):
+            words = getattr(line, "words", None)
+            if words is None and isinstance(line, dict):
+                words = line.get("words")
+            try:
+                word_iter = list(words or [])
+            except Exception:
+                continue
+            line_words: list[dict[str, Any]] = []
+            for word in word_iter:
+                try:
+                    if isinstance(word, dict):
+                        text = str(word.get("text") or "").strip()
+                        wx = float(word.get("x", 0.0))
+                        wy = float(word.get("y", 0.0))
+                        ww = float(word.get("w", 0.0))
+                        wh = float(word.get("h", 0.0))
+                    else:
+                        text = str(getattr(word, "text", "") or "").strip()
+                        wx = float(getattr(word, "x", 0.0))
+                        wy = float(getattr(word, "y", 0.0))
+                        ww = float(getattr(word, "w", 0.0))
+                        wh = float(getattr(word, "h", 0.0))
+                except Exception:
+                    continue
+                if not text:
+                    continue
+                fx = wx * sx
+                fy = wy * sy
+                fw = ww * sx
+                fh = wh * sy
+                if fw <= 0.0 or fh <= 0.0:
+                    continue
+                line_words.append(
+                    {
+                        "text": text,
+                        "x": float(fx),
+                        "y": float(fy),
+                        "w": float(fw),
+                        "h": float(fh),
+                        "cx": float(fx + fw / 2.0),
+                        "cy": float(fy + fh / 2.0),
+                        "line": int(li),
+                        "last": False,
+                    }
+                )
+            if not line_words:
+                continue
+            line_words[-1]["last"] = True
+            line_text = " ".join(w["text"] for w in line_words).strip()
+            if not line_text:
+                continue
+            if ocr_mod._SENSITIVE.search(line_text):
+                continue
+            lx = min(w["x"] for w in line_words)
+            ly = min(w["y"] for w in line_words)
+            lx2 = max(w["x"] + w["w"] for w in line_words)
+            ly2 = max(w["y"] + w["h"] for w in line_words)
+            lw = max(0.0, lx2 - lx)
+            lh = max(0.0, ly2 - ly)
+            out.append(
+                {
+                    "text": line_text,
+                    "x": float(lx),
+                    "y": float(ly),
+                    "w": float(lw),
+                    "h": float(lh),
+                    "cx": float(lx + lw / 2.0),
+                    "cy": float(ly + lh / 2.0),
+                    "words": line_words,
+                }
+            )
+        return out
+
+    @staticmethod
+    def _shift_ocr_lines(lines, dx: float, dy: float) -> list[dict[str, Any]]:
+        """Return fresh line dicts translated by ``(dx, dy)`` into frame coords."""
+        out: list[dict[str, Any]] = []
+        try:
+            dx = float(dx)
+            dy = float(dy)
+        except Exception:
+            dx = dy = 0.0
+        for line in lines or ():
+            words_out: list[dict[str, Any]] = []
+            for word in line.get("words", ()) or ():
+                try:
+                    wx = float(word.get("x", 0.0)) + dx
+                    wy = float(word.get("y", 0.0)) + dy
+                    ww = float(word.get("w", 0.0))
+                    wh = float(word.get("h", 0.0))
+                except Exception:
+                    continue
+                words_out.append(
+                    {
+                        "text": str(word.get("text", "")),
+                        "x": wx,
+                        "y": wy,
+                        "w": ww,
+                        "h": wh,
+                        "cx": wx + ww / 2.0,
+                        "cy": wy + wh / 2.0,
+                        "line": int(word.get("line", 0) or 0),
+                        "last": bool(word.get("last", False)),
+                    }
+                )
+            if not words_out:
+                continue
+            lx = min(w["x"] for w in words_out)
+            ly = min(w["y"] for w in words_out)
+            lx2 = max(w["x"] + w["w"] for w in words_out)
+            ly2 = max(w["y"] + w["h"] for w in words_out)
+            lw = max(0.0, lx2 - lx)
+            lh = max(0.0, ly2 - ly)
+            out.append(
+                {
+                    "text": str(line.get("text", " ".join(w["text"] for w in words_out))),
+                    "x": float(lx),
+                    "y": float(ly),
+                    "w": float(lw),
+                    "h": float(lh),
+                    "cx": float(lx + lw / 2.0),
+                    "cy": float(ly + lh / 2.0),
+                    "words": words_out,
+                }
+            )
+        return out
+
+    def ocr(self, frame=None, region=None, scale: float = 1.0):
+        """Read visible text lines from the current frame (full-frame coords).
+
+        Returns a list of plain dicts, one per line::
+
+            {"text", "x", "y", "w", "h", "cx", "cy",
+             "words": [{"text", "x", "y", "w", "h", "cx", "cy", "line", "last"}]}
+
+        Coordinates are in full frame pixels.  Optional ``region=(x0, y0, x1,
+        y1)`` restricts OCR to a half-open crop and ``scale`` resizes that crop
+        before recognition (results are mapped back).  Credential-like lines
+        are omitted.  Results are cached by crop content; when OCR is
+        unavailable or errors, returns ``[]`` and never raises.
         """
-        from .gameplay import autoplay
+        t0 = time.perf_counter()
+        self._ocr_calls += 1
+        try:
+            import hashlib
+            import io
 
-        secs = float(self.seconds) if seconds is None else float(seconds)
-        return autoplay(
-            self,
-            game=game,
-            target_score=target_score,
-            seconds=secs,
-            start_only=bool(start_only),
-        )
+            import numpy as np
+            from PIL import Image
+
+            from . import ocr as ocr_mod
+
+            if frame is None:
+                frame = self.grab()
+            arr = np.asarray(frame)
+            if arr.ndim != 3 or arr.shape[2] < 3:
+                return []
+            arr = arr[:, :, :3]
+            height, width = int(arr.shape[0]), int(arr.shape[1])
+            if width <= 0 or height <= 0:
+                return []
+            if region is None:
+                x0, y0, x1, y1 = 0, 0, width, height
+            else:
+                try:
+                    rx0, ry0, rx1, ry1 = (int(round(float(v))) for v in region)
+                except Exception:
+                    return []
+                x0 = max(0, min(width, rx0))
+                x1 = max(0, min(width, rx1))
+                y0 = max(0, min(height, ry0))
+                y1 = max(0, min(height, ry1))
+                if x1 < x0:
+                    x1 = x0
+                if y1 < y0:
+                    y1 = y0
+            if x1 <= x0 or y1 <= y0:
+                return []
+            try:
+                scale_f = float(scale)
+            except Exception:
+                scale_f = 1.0
+            if not math.isfinite(scale_f) or scale_f <= 0.0:
+                scale_f = 1.0
+            crop = np.ascontiguousarray(arr[y0:y1, x0:x1])
+            crop_h, crop_w = int(crop.shape[0]), int(crop.shape[1])
+            digest = hashlib.blake2b(crop.tobytes(), digest_size=16).digest()
+            cache_key = (digest, crop_w, crop_h, round(scale_f, 4))
+            with self._ocr_lock:
+                cached = self._ocr_cache.get(cache_key)
+                if cached is not None:
+                    self._ocr_cache.move_to_end(cache_key)
+            if cached is None:
+                service = self._ensure_ocr_service()
+                if service is None:
+                    self._ocr_available = False
+                    return []
+                starter = getattr(service, "start", None)
+                if callable(starter):
+                    try:
+                        starter()
+                    except Exception:
+                        pass
+                self._ocr_available = self._ocr_is_available()
+                if not self._ocr_available:
+                    return []
+                src_w = max(1, int(round(crop_w * scale_f)))
+                src_h = max(1, int(round(crop_h * scale_f)))
+                img = Image.fromarray(crop, mode="RGB")
+                if src_w != crop_w or src_h != crop_h:
+                    img = img.resize((src_w, src_h), Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=92)
+                jpeg = buf.getvalue()
+                try:
+                    result = self._call_ocr_service(service, jpeg, src_w, src_h)
+                except Exception:
+                    self._ocr_available = self._ocr_is_available()
+                    return []
+                if result is None:
+                    self._ocr_available = self._ocr_is_available()
+                    return []
+                normalized = self._normalize_ocr_lines(
+                    result, crop_w, crop_h, src_w, src_h, ocr_mod
+                )
+                with self._ocr_lock:
+                    self._ocr_cache[cache_key] = normalized
+                    self._ocr_cache.move_to_end(cache_key)
+                    while len(self._ocr_cache) > self._OCR_CACHE_LIMIT:
+                        self._ocr_cache.popitem(last=False)
+                self._ocr_available = self._ocr_is_available()
+                cached = normalized
+            return self._shift_ocr_lines(cached, x0, y0)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            return []
+        finally:
+            try:
+                self._ocr_ms += (time.perf_counter() - t0) * 1000.0
+            except Exception:
+                pass
+
+    def find_text(self, text, frame=None, region=None, near=None):
+        """Find one unambiguous OCR label; return a match dict or ``None``.
+
+        Uses the same full-frame pixel coordinates as :meth:`ocr`.  The
+        returned dict has ``text, x, y, w, h, cx, cy, number, badge_x,
+        badge_y``.  Duplicate/ambiguous labels return ``None`` unless
+        ``near=(x, y)`` narrows them to one.
+        """
+        try:
+            import numpy as np
+
+            from . import ocr as ocr_mod
+
+            target = str(text or "").strip()
+            if not target:
+                return None
+            if frame is None:
+                frame = self.grab()
+            arr = np.asarray(frame)
+            if arr.ndim != 3 or arr.shape[2] < 3:
+                return None
+            lines = self.ocr(frame=arr[:, :, :3], region=region, scale=1.0)
+            if not lines:
+                return None
+            ocr_lines: list[Any] = []
+            for li, line in enumerate(lines):
+                words = []
+                for word in line.get("words", ()) or ():
+                    try:
+                        words.append(
+                            ocr_mod.OcrWord(
+                                text=str(word.get("text", "")),
+                                x=float(word.get("x", 0.0)),
+                                y=float(word.get("y", 0.0)),
+                                w=float(word.get("w", 0.0)),
+                                h=float(word.get("h", 0.0)),
+                                line=int(word.get("line", li) or 0),
+                                last=bool(word.get("last", False)),
+                            )
+                        )
+                    except Exception:
+                        continue
+                if words:
+                    ocr_lines.append(ocr_mod.OcrLine(tuple(words)))
+            if not ocr_lines:
+                return None
+            result = ocr_mod.OcrResult(
+                lines=tuple(ocr_lines),
+                width=int(arr.shape[1]),
+                height=int(arr.shape[0]),
+            )
+            near_xy = None
+            if near is not None:
+                try:
+                    near_xy = (float(near[0]), float(near[1]))
+                except Exception:
+                    return None
+            found = ocr_mod.find_label(result, target, near=near_xy)
+            if found is None:
+                return None
+            return {
+                "text": str(found.text),
+                "x": float(found.x),
+                "y": float(found.y),
+                "w": float(found.w),
+                "h": float(found.h),
+                "cx": float(found.x + found.w / 2.0),
+                "cy": float(found.y + found.h / 2.0),
+                "number": int(getattr(found, "number", 0) or 0),
+                "badge_x": float(getattr(found, "badge_x", 0.0) or 0.0),
+                "badge_y": float(getattr(found, "badge_y", 0.0) or 0.0),
+            }
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            return None
+
+    def describe_scene(self, frame=None, max_colors: int = 12):
+        """Plain scene summary: dominant colors with their largest blobs.
+
+        Returns a list of plain dicts ``{"rgb", "fraction", "blobs"}`` where
+        each blob is ``{"area", "bbox", "center"}`` in full-frame pixels.
+        Uses :func:`vision_kit.describe_scene` with ``max_colors`` entries.
+        """
+        if frame is None:
+            frame = self.grab()
+        from . import vision_kit
+
+        scene = vision_kit.describe_scene(frame, max_colors=int(max_colors))
+        out: list[dict[str, Any]] = []
+        for entry in scene or ():
+            rgb = tuple(int(v) for v in entry.get("rgb", (0, 0, 0)))
+            blobs = []
+            for blob in entry.get("blobs", ()) or ():
+                center = tuple(float(v) for v in blob.get("center", (0.0, 0.0)))
+                bbox = tuple(int(v) for v in blob.get("bbox", (0, 0, 0, 0)))
+                blobs.append(
+                    {
+                        "area": int(blob.get("area", 0)),
+                        "bbox": bbox,
+                        "center": center,
+                    }
+                )
+            out.append(
+                {
+                    "rgb": rgb,
+                    "fraction": float(entry.get("fraction", 0.0)),
+                    "blobs": blobs,
+                }
+            )
+        return out
+
+    def sample_cells(self, frame, rect, cols: int, rows: int, inset: float = 0.3):
+        """Median RGB per grid cell as plain nested lists ``rows x cols x 3``.
+
+        ``rect=(x0, y0, x1, y1)`` is split into ``cols`` x ``rows`` cells; each
+        cell trims ``inset`` (0..0.5) of its width/height from every side
+        before taking the per-channel median, avoiding borders and glyphs.
+        """
+        if frame is None:
+            frame = self.grab()
+        from . import vision_kit
+
+        grid = vision_kit.cell_colors(frame, rect, cols, rows, inset=inset)
+        return grid.tolist()
+
+    def frame_info(self) -> dict[str, Any]:
+        """Info about the last shared-memory frame: width, height, seq, age_ms.
+
+        ``width``/``height`` are the configured frame pixels.  ``seq`` and
+        ``age_ms`` describe the newest shared frame observed (``None`` when no
+        shared frame is available).
+        """
+        seq = self._frame_info_seq
+        age_ms = None
+        if seq is not None and self._frame_info_at is not None:
+            try:
+                age_ms = round(
+                    max(0.0, (float(self._clock()) - float(self._frame_info_at)) * 1000.0),
+                    1,
+                )
+            except Exception:
+                age_ms = None
+        return {
+            "width": int(self.frame_width),
+            "height": int(self.frame_height),
+            "seq": int(seq) if seq is not None else None,
+            "age_ms": age_ms,
+        }
 
     # --------------------------------------------------------------- reporting
     def log(self, *args: Any) -> None:
@@ -2185,6 +2768,50 @@ class ControllerAPI:
         except Exception:
             pass
 
+    def checkpoint(self, tag: Any, payload: Any = None, wake: bool = False) -> dict[str, Any]:
+        """Store a bounded JSON-safe milestone in ``api._checkpoints`` and log it.
+
+        ``tag`` must be a short non-empty string; ``payload`` is sanitized and
+        capped. When ``wake=True`` the controller finishes cleanly with a
+        summary containing the tag/payload so the model can inspect progress.
+        """
+        if not isinstance(tag, str):
+            raise ValueError("checkpoint tag must be a string")
+        clean_tag = " ".join(tag.split())
+        if not clean_tag:
+            raise ValueError("checkpoint tag must not be empty")
+        if len(clean_tag) > MAX_CHECKPOINT_TAG_CHARS:
+            raise ValueError(
+                f"checkpoint tag is too long (max {MAX_CHECKPOINT_TAG_CHARS} chars)"
+            )
+        clean_payload = _checkpoint_payload(payload)
+        entry = {
+            "t": round(float(self.elapsed_s), 2),
+            "tag": clean_tag,
+            "payload": clean_payload,
+        }
+        self._checkpoints.append(entry)
+        while len(self._checkpoints) > MAX_CHECKPOINTS or (
+            self._checkpoints and _json_size(self._checkpoints) > MAX_CHECKPOINT_BYTES
+        ):
+            self._checkpoints.pop(0)
+        summary = f"checkpoint {clean_tag}"
+        if clean_payload is not None:
+            try:
+                encoded = json.dumps(
+                    clean_payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            except Exception:
+                encoded = str(clean_payload)
+            summary += f": {encoded[:300]}"
+        self.log(summary)
+        if wake:
+            self.finish(summary[:1_000])
+        return entry
+
     def finish(self, message: str = "") -> None:
         self.finished_message = str(message or "")[:2_000]
         self._release_all_input()
@@ -2197,6 +2824,130 @@ class ControllerAPI:
     def progress(self, note: Any = "") -> None:
         """Emit a lightweight progress line (useful for long look/waits)."""
         self.log(note if str(note).strip() else f"progress {self.elapsed_s:.1f}s")
+
+
+def _snapshot_value(value: Any, depth: int = 0) -> Any:
+    """Convert one state value into a small JSON-safe plain Python value."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, str):
+        return value if len(value) <= 200 else value[:197] + "..."
+    if depth < 2:
+        if isinstance(value, (list, tuple)):
+            return [_snapshot_value(v, depth + 1) for v in list(value)[:8]]
+        if isinstance(value, dict):
+            out: dict[str, Any] = {}
+            for k, v in list(value.items())[:8]:
+                out[str(k)[:64]] = _snapshot_value(v, depth + 1)
+            return out
+    try:
+        text = repr(value)
+    except Exception:
+        text = f"<{type(value).__name__}>"
+    return text if len(text) <= 200 else text[:197] + "..."
+
+
+def _state_snapshot(
+    state: Any,
+    *,
+    max_keys: int = STATE_SNAPSHOT_MAX_KEYS,
+    max_bytes: int = STATE_SNAPSHOT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Bounded JSON-safe view of controller state for model-facing reports."""
+    out: dict[str, Any] = {}
+    if not isinstance(state, dict):
+        return out
+    for key, value in list(state.items())[: max(0, int(max_keys))]:
+        name = str(key)[:80]
+        if not name:
+            name = "key"
+        out[name] = _snapshot_value(value)
+
+    def _size(obj: Any) -> int:
+        try:
+            data = json.dumps(
+                obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
+            return len(data.encode("utf-8"))
+        except Exception:
+            return int(max_bytes) + 1
+
+    while out and _size(out) > int(max_bytes):
+        last_key = next(reversed(out))
+        last_val = out[last_key]
+        if isinstance(last_val, str) and len(last_val) > 8:
+            excess = max(1, _size(out) - int(max_bytes))
+            new_len = max(8, len(last_val) - excess - 4)
+            if new_len >= len(last_val):
+                new_len = len(last_val) // 2
+            out[last_key] = last_val[:new_len]
+            continue
+        out.pop(last_key)
+    return out
+
+
+def _json_size(obj: Any) -> int:
+    try:
+        data = json.dumps(
+            obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
+        return len(data.encode("utf-8"))
+    except Exception:
+        return 0
+
+
+def _checkpoint_payload(payload: Any) -> Any:
+    """Return a small JSON-safe copy of a checkpoint payload."""
+    if payload is None:
+        return None
+    limit = 2048
+    try:
+        clean = _snapshot_value(payload)
+    except Exception:
+        clean = None
+    try:
+        json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except Exception:
+        clean = _snapshot_value(str(clean))
+    if _json_size({"payload": clean}) > limit:
+        if isinstance(clean, dict):
+            trimmed: dict[str, Any] = {}
+            for key, value in clean.items():
+                trial = dict(trimmed)
+                trial[str(key)] = value
+                if _json_size({"payload": trial}) > limit:
+                    break
+                trimmed = trial
+            clean = trimmed or None
+        elif isinstance(clean, list):
+            trimmed_list: list[Any] = []
+            for value in clean:
+                trial_list = trimmed_list + [value]
+                if _json_size({"payload": trial_list}) > limit:
+                    break
+                trimmed_list = trial_list
+            clean = trimmed_list or None
+        else:
+            text = str(clean)
+            clean = text[:200]
+    return clean
+
+
+def _checkpoint_snapshot(checkpoints: Any) -> list[dict[str, Any]]:
+    """Copy recent checkpoint entries into a bounded result-safe list."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(checkpoints, (list, tuple)):
+        return out
+    for entry in list(checkpoints)[-MAX_CHECKPOINTS:]:
+        if isinstance(entry, dict):
+            out.append(entry)
+    while len(out) > 1 and _json_size(out) > MAX_CHECKPOINT_BYTES:
+        out.pop(0)
+    return out
 
 
 def _controller_env() -> dict[str, str]:
@@ -2447,6 +3198,8 @@ async def run_controller_subprocess(
     ok = bool(data.get("ok")) if data else (exit_code == 0 and not timed_out)
     if timed_out:
         ok = False
+    snap_raw = data.get("state_snapshot") if isinstance(data, dict) else None
+    state_snapshot = dict(snap_raw) if isinstance(snap_raw, dict) else {}
     return {
         "ok": ok,
         "status": status,
@@ -2457,6 +3210,8 @@ async def run_controller_subprocess(
         "stats": dict(data.get("stats") or {}),
         "input_events": list(data.get("input_events") or []),
         "state_keys": list(data.get("state_keys") or []),
+        "state_snapshot": state_snapshot,
+        "checkpoints": _checkpoint_snapshot(data.get("checkpoints")),
         "stdout": (out or b"").decode("utf-8", "replace"),
         "stderr": (err or b"").decode("utf-8", "replace"),
         "exit_code": exit_code,
@@ -2776,6 +3531,7 @@ class ControllerSession:
             "counts": {},
             "stats": {},
             "input_events": [],
+            "checkpoints": [],
         }
         timed_out = False
 
@@ -2904,6 +3660,8 @@ class ControllerSession:
                     "counts": dict(partial["counts"]),
                     "stats": dict(partial["stats"]),
                     "input_events": list(partial["input_events"]),
+                    "state_snapshot": {},
+                    "checkpoints": [],
                     "exit_code": 0,
                     "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
                     "timed_out": False,
@@ -2944,6 +3702,8 @@ class ControllerSession:
                     "counts": dict(partial["counts"]),
                     "stats": dict(partial["stats"]),
                     "input_events": list(partial["input_events"]),
+                    "state_snapshot": {},
+                    "checkpoints": [],
                     "exit_code": None,
                     "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
                     "timed_out": True,
@@ -2952,6 +3712,8 @@ class ControllerSession:
         duration_ms = float(result.get("duration_ms") or 0.0)
         if duration_ms <= 0.0:
             duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+        snap_raw = result.get("state_snapshot")
+        state_snapshot = dict(snap_raw) if isinstance(snap_raw, dict) else {}
         outcome = {
             "ok": bool(result.get("ok")),
             "status": str(result.get("status") or ("done" if result.get("ok") else "error")),
@@ -2962,6 +3724,8 @@ class ControllerSession:
             "stats": dict(result.get("stats") or partial["stats"]),
             "input_events": list(result.get("input_events") or []),
             "state_keys": list(result.get("state_keys") or []),
+            "state_snapshot": state_snapshot,
+            "checkpoints": _checkpoint_snapshot(result.get("checkpoints")),
             "stdout": "",
             "stderr": "",
             "exit_code": result.get("exit_code"),
@@ -2985,6 +3749,8 @@ class ControllerSession:
             "stats": dict(partial.get("stats") or {}),
             "input_events": [],
             "state_keys": [],
+            "state_snapshot": {},
+            "checkpoints": [],
             "stdout": "",
             "stderr": "",
             "exit_code": None,
@@ -3092,6 +3858,8 @@ def _run_script(
         "stats": api.stats() if hasattr(api, "stats") else {},
         "input_events": list(getattr(api, "_input_events", []) or [])[-40:],
         "state_keys": sorted(str(k) for k in (getattr(api, "state", {}) or {}).keys()),
+        "state_snapshot": _state_snapshot(getattr(api, "state", {}) or {}),
+        "checkpoints": _checkpoint_snapshot(getattr(api, "_checkpoints", []) or []),
         "elapsed_ms": elapsed_ms,
     }
 

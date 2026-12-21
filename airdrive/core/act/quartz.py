@@ -112,6 +112,21 @@ class QuartzBackend:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
             return
+        if e.kind == "mouse_relative":
+            # Best effort: post a moved/dragged event at the current location with
+            # CGEvent deltas set. Never warp the cursor to a guessed absolute point.
+            dx = int(round(float(e.dx or 0)))
+            dy = int(round(float(e.dy or 0)))
+            if dx == 0 and dy == 0:
+                return
+            x, y = self._cursor()
+            _down_t, _up_t, drag_t, btn = self._mouse_types("left")
+            etype = drag_t if self.buttons_down else Q.kCGEventMouseMoved
+            ev = Q.CGEventCreateMouseEvent(self.source, etype, (x, y), btn)
+            Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventDeltaX, dx)
+            Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventDeltaY, dy)
+            self._post(ev, e.flags)
+            return
         if e.kind in {"mouse_move", "mouse_down", "mouse_up", "mouse_drag"}:
             x, y = (e.x, e.y) if e.x is not None else self._cursor()
             down_t, up_t, drag_t, btn = self._mouse_types(e.button)

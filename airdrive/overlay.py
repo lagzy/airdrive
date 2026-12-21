@@ -8,7 +8,7 @@ dismiss drawings.
 """
 from __future__ import annotations
 
-import ctypes
+
 import math
 import os
 import sys
@@ -138,32 +138,47 @@ class CloseButton(QWidget):
         self.setWindowTitle("AirDrive dismiss")
         self._hover = False
         self._excluded = True
+        self._capture_forced = False
 
     # capture exclusion
     def set_excluded(self, excluded: bool) -> None:
         self._excluded = bool(excluded)
-        if self._excluded:
-            self.apply_exclusion()
-        else:
+        if not self._excluded:
+            self._capture_forced = False
             self._set_affinity(theme.WDA_NONE)
+        else:
+            self.apply_exclusion()
+
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_forced = bool(hidden)
+        self.apply_exclusion()
 
     def _set_affinity(self, value: int) -> None:
-        if sys.platform != "win32":
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        if not hwnd:
+            return
+        if int(value) == int(theme.WDA_NONE):
+            theme.restore_from_capture(hwnd)
+        else:
+            theme.exclude_from_capture(hwnd, force=True)
+
+    def apply_exclusion(self) -> None:
+        if not self._excluded and not self._capture_forced:
             return
         try:
             hwnd = int(self.winId())
-            if hwnd:
-                ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), int(value))
         except Exception:
-            pass
-
-    def apply_exclusion(self) -> None:
-        if not self._excluded or theme.capture_visible():
             return
-        try:
-            theme.exclude_from_capture(int(self.winId()))
-        except Exception:
-            pass
+        if self._capture_forced:
+            theme.exclude_from_capture(hwnd, force=True)
+        elif self._excluded and not theme.capture_visible():
+            theme.exclude_from_capture(hwnd)
+        else:
+            theme.restore_from_capture(hwnd)
 
     # events
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -243,6 +258,7 @@ class AirDriveOverlay(QWidget):
         self._hover_id: str | None = None
         self._close_btn: CloseButton | None = None
         self._capture_excluded = True
+        self._capture_forced = False
         self._preview_hover_id: str | None = None
 
         self._timer = QTimer(self)
@@ -572,16 +588,21 @@ class AirDriveOverlay(QWidget):
             pass
 
     def set_capture_excluded(self, excluded: bool) -> None:
-        """Turn screen-capture exclusion (WDA_EXCLUDEFROMCAPTURE) on or off."""
-        self._capture_excluded = bool(excluded)
-        if self._capture_excluded:
+        """Turn screen-capture exclusion (WDA_EXCLUDEFROMCAPTURE) on or off.
+
+        ``True`` forces exclusion even when ``capture_visible()`` is true
+        (controller shared frames). ``False`` restores the launch-time policy:
+        WDA_NONE unless ``--hide-from-capture`` keeps the overlay hidden.
+        """
+        self._capture_forced = bool(excluded)
+        if self._capture_forced:
             self._apply_capture_exclusion()
-            if self._close_btn is not None:
-                self._close_btn.set_excluded(True)
+        elif not theme.capture_visible():
+            self._apply_capture_exclusion()
         else:
             self._set_affinity(theme.WDA_NONE)
-            if self._close_btn is not None:
-                self._close_btn.set_excluded(False)
+        if self._close_btn is not None:
+            self._close_btn.set_capture_hidden(self._capture_forced)
 
     # ------------------------------------------------------------------ geometry / time helpers
     def _scales(self, frame_w: int, frame_h: int) -> tuple[float, float]:
@@ -927,6 +948,7 @@ class AirDriveOverlay(QWidget):
             btn = CloseButton()
             btn.clicked.connect(self._on_close_clicked)
             btn.set_excluded(self._capture_excluded)
+            btn.set_capture_hidden(self._capture_forced)
             self._close_btn = btn
         return self._close_btn
 
@@ -1014,27 +1036,32 @@ class AirDriveOverlay(QWidget):
 
     # ------------------------------------------------------------------ capture exclusion
     def _set_affinity(self, value: int) -> None:
-        if sys.platform != "win32":
-            return
         try:
             hwnd = int(self.winId())
-            if hwnd:
-                ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), int(value))
         except Exception:
-            pass
+            return
+        if not hwnd:
+            return
+        if int(value) == int(theme.WDA_NONE):
+            theme.restore_from_capture(hwnd)
+        else:
+            theme.exclude_from_capture(hwnd, force=True)
 
     def _apply_capture_exclusion(self) -> None:
-        if not self._capture_excluded or theme.capture_visible():
+        forced = bool(getattr(self, "_capture_forced", False))
+        if not forced and (not self._capture_excluded or theme.capture_visible()):
             return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.exclude_from_capture(int(self.winId()), force=forced)
         except Exception:
             pass
         if self._close_btn is not None and self._close_btn.isVisible():
             self._close_btn.apply_exclusion()
 
     def _capture_tick(self) -> None:
-        if self._capture_excluded and not theme.capture_visible():
+        if self._capture_forced or (
+            self._capture_excluded and not theme.capture_visible()
+        ):
             self._apply_capture_exclusion()
 
     # ------------------------------------------------------------------ Qt events

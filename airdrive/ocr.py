@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Iterable
+from typing import Any, Iterable
 
 __all__ = [
     "OcrWord",
@@ -365,11 +365,12 @@ class WinOcr:
 
     def start(self, timeout: float = 4.0) -> None:
         with self._lock:
-            if self._thread is not None:
-                return
-            self._ready.clear()
-            self._thread = threading.Thread(target=self._run, daemon=True, name="airdrive-ocr")
-            self._thread.start()
+            if self._thread is None:
+                self._ready.clear()
+                self._thread = threading.Thread(
+                    target=self._run, daemon=True, name="airdrive-ocr"
+                )
+                self._thread.start()
         self._ready.wait(timeout)
 
     def _run(self) -> None:
@@ -461,6 +462,63 @@ class WinOcr:
         if raw is None:
             return OcrResult(width=width, height=height)
         return _extract(raw, width, height)
+
+    def read_sync(
+        self,
+        jpeg: bytes,
+        width: int,
+        height: int,
+        timeout: float | None = None,
+    ) -> OcrResult:
+        """Blocking OCR bridge for synchronous controller scripts.
+
+        Submits :meth:`read` to the worker's own asyncio loop and waits. Never
+        raises and never hangs the caller: unavailable/failed/timed-out OCR
+        returns an empty :class:`OcrResult` with the requested dimensions.
+        """
+        try:
+            empty = OcrResult(width=int(width), height=int(height))
+        except Exception:
+            empty = OcrResult()
+        try:
+            if not jpeg:
+                return empty
+            self.start()
+            loop = self._loop
+            if (
+                self._closed
+                or self._error is not None
+                or self._engine is None
+                or loop is None
+                or not loop.is_running()
+                or (self._thread is not None and threading.current_thread() is self._thread)
+            ):
+                return empty
+            limit = self.timeout if timeout is None else float(timeout)
+            if not math.isfinite(limit) or limit <= 0:
+                limit = self.timeout
+            coro = self.read(jpeg, width, height)
+            try:
+                fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            except Exception:
+                try:
+                    coro.close()
+                except Exception:
+                    pass
+                return empty
+            try:
+                result = fut.result(timeout=max(0.05, limit) + 0.25)
+            except Exception:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+                return empty
+            if isinstance(result, OcrResult):
+                return result
+            return empty
+        except BaseException:
+            return empty
 
     async def read_native(
         self,
@@ -738,6 +796,59 @@ class LinuxOcr:
         if native.empty:
             return empty
         return _scale_result(native, png_w, png_h, width, height)
+
+    def read_sync(
+        self,
+        jpeg: bytes,
+        width: int,
+        height: int,
+        timeout: float | None = None,
+    ) -> OcrResult:
+        """Blocking OCR bridge for synchronous controller scripts.
+
+        Runs :meth:`read` on a private event loop (or a short-lived helper
+        thread when the caller already has a running loop). Never raises;
+        unavailable/failed/timed-out OCR returns an empty result.
+        """
+        try:
+            empty = OcrResult(width=int(width), height=int(height))
+        except Exception:
+            empty = OcrResult()
+        try:
+            if not jpeg:
+                return empty
+            limit = self.timeout if timeout is None else float(timeout)
+            if not math.isfinite(limit) or limit <= 0:
+                limit = self.timeout
+
+            async def _bounded() -> OcrResult:
+                return await asyncio.wait_for(
+                    self.read(jpeg, width, height), timeout=max(0.05, limit)
+                )
+
+            try:
+                asyncio.get_running_loop()
+                running = True
+            except RuntimeError:
+                running = False
+            if not running:
+                result = asyncio.run(_bounded())
+                return result if isinstance(result, OcrResult) else empty
+            box: dict[str, Any] = {}
+
+            def _worker() -> None:
+                try:
+                    box["result"] = asyncio.run(_bounded())
+                except BaseException:
+                    pass
+
+            helper = threading.Thread(target=_worker, name="airdrive-linux-ocr-sync", daemon=True)
+            helper.start()
+            helper.join(max(0.05, limit) + 0.5)
+            result = box.get("result")
+            return result if isinstance(result, OcrResult) else empty
+        except BaseException:
+            return empty
 
 
 def make_ocr(*, language: str = "en-US", timeout: float = 2.5):

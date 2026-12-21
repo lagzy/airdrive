@@ -98,6 +98,201 @@ def test_launch_args_use_ephemeral_profile_and_required_flags(tmp_path):
     assert "--headless=new" in headless
 
 
+def test_launch_args_maximized_uses_start_maximized_without_fixed_window_size(tmp_path):
+    profile = tmp_path / "airdrive-browser-max"
+    args = browser.launch_args("chrome.exe", profile, headless=False, maximized=True)
+    assert "--start-maximized" in args
+    assert not any(a.startswith("--window-size=") for a in args)
+    assert "--headless=new" not in args
+    plain = browser.launch_args("chrome.exe", profile, headless=False)
+    assert any(a.startswith("--window-size=") for a in plain)
+    assert "--start-maximized" not in plain
+    headless = browser.launch_args("chrome.exe", profile, headless=True, maximized=True)
+    assert "--headless=new" in headless
+    assert "--start-maximized" not in headless
+
+
+def test_choose_main_hwnd_filters_pid_and_picks_largest_titled_window():
+    candidates = [
+        {"hwnd": 10, "pid": 111, "visible": True, "title_len": 12, "area": 500},
+        {"hwnd": 11, "pid": 111, "visible": True, "title_len": 12, "area": 900},
+        {"hwnd": 12, "pid": 222, "visible": True, "title_len": 12, "area": 5000},
+        {"hwnd": 13, "pid": 111, "visible": False, "title_len": 12, "area": 9000},
+        {"hwnd": 14, "pid": 111, "visible": True, "title_len": 0, "area": 9000},
+    ]
+    assert browser.choose_main_hwnd(candidates, 111) == 11
+    assert browser.choose_main_hwnd(candidates, 333) is None
+    assert browser.choose_main_hwnd(candidates, None) is None
+    assert browser.choose_main_hwnd([], 111) is None
+
+
+def test_browser_session_pid_and_bring_to_front_use_launched_process(monkeypatch):
+    session = BrowserSession(headless=False, maximized=True)
+    assert session._maximized is True
+    assert session.pid is None
+    assert session.bring_to_front() is False
+
+    class FakeProc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    session._proc = FakeProc()
+    assert session.pid == 4242
+    seen: list[int] = []
+    monkeypatch.setattr(
+        browser,
+        "_win32_bring_to_front",
+        lambda pid: seen.append(pid) or True,
+    )
+    assert session.bring_to_front() is True
+    assert seen == [4242]
+    session._proc = None
+
+
+def test_browser_session_ensure_launched_launches_once(monkeypatch):
+    session = BrowserSession(headless=False, maximized=True)
+    calls: list[int] = []
+
+    def fake_launch():
+        calls.append(1)
+        session._proc = SimpleNamespace(pid=77, poll=lambda: None)
+        session._browser_conn = SimpleNamespace(_closed=False)
+        session._page_conn = SimpleNamespace(_closed=False)
+        session._closed = False
+
+    monkeypatch.setattr(session, "_launch_locked", fake_launch)
+    status = session.ensure_launched()
+    assert status["running"] is True
+    assert calls == [1]
+    status = session.ensure_launched()
+    assert status["running"] is True
+    assert calls == [1]
+    session._proc = None
+    session._browser_conn = None
+    session._page_conn = None
+
+
+def test_cdp_connection_disables_keepalive_and_closes_quietly(monkeypatch):
+    captured: dict = {}
+
+    class FakeWS:
+        def __init__(self):
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+            raise RuntimeError("close failed")
+
+    fake_ws = FakeWS()
+
+    def fake_connect(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return fake_ws
+
+    monkeypatch.setattr(browser, "ws_connect", fake_connect)
+    conn = browser._CDPConnection(
+        "ws://127.0.0.1:1234/devtools/page/x",
+        timeout=1.0,
+        on_event=lambda *args: None,
+    )
+    assert captured["ping_interval"] is None
+    assert captured["ping_timeout"] is None
+    assert conn.is_open() is True
+    conn._close_quietly()
+    conn._close_quietly()
+    assert conn._closed is True
+    assert conn.is_open() is False
+    assert fake_ws.close_calls == 1
+
+
+def test_browser_session_reconnects_closed_cdp_without_relaunch(monkeypatch):
+    session = BrowserSession(headless=False, maximized=True)
+    opened: list[tuple[int, str]] = []
+
+    def fake_open_cdp(port, browser_path, *, deadline):
+        opened.append((port, browser_path))
+        session._browser_conn = SimpleNamespace(_closed=False)
+        session._page_conn = SimpleNamespace(_closed=False)
+        session._closed = False
+
+    def _boom():
+        raise AssertionError("a live browser process must be reconnected, not relaunched")
+
+    monkeypatch.setattr(session, "_open_cdp_locked", fake_open_cdp)
+    monkeypatch.setattr(session, "_launch_locked", _boom)
+    monkeypatch.setattr(
+        browser, "_win32_bring_to_front", lambda pid: pid == 555
+    )
+    session._proc = SimpleNamespace(pid=555, poll=lambda: None)
+    session._port = 9222
+    session._browser_path = "/devtools/browser/abc"
+    session._browser_conn = SimpleNamespace(_closed=True)
+    session._page_conn = SimpleNamespace(_closed=True)
+    session._closed = False
+
+    status = session.ensure_launched()
+    assert opened == [(9222, "/devtools/browser/abc")]
+    assert status["running"] is True
+
+    # A later idle drop is repaired by the next bring_to_front too.
+    session._browser_conn = SimpleNamespace(_closed=True)
+    session._page_conn = SimpleNamespace(_closed=True)
+    assert session.bring_to_front() is True
+    assert opened == [
+        (9222, "/devtools/browser/abc"),
+        (9222, "/devtools/browser/abc"),
+    ]
+    session._proc = None
+    session._browser_conn = None
+    session._page_conn = None
+
+
+def test_game_launcher_shared_session_is_visible_maximized_singleton(monkeypatch):
+    from airdrive import game_launcher
+
+    created: list[object] = []
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.running = False
+            self.ensure_calls = 0
+            self.closed = False
+            created.append(self)
+
+        def ensure_launched(self):
+            self.ensure_calls += 1
+            self.running = True
+            return {"running": True}
+
+        def close(self):
+            self.running = False
+            self.closed = True
+
+    # Production session factory builds a visible, maximized session.
+    real = game_launcher._new_session()
+    assert isinstance(real, BrowserSession)
+    assert real._headless is False and real._maximized is True
+    real.close()
+
+    monkeypatch.setattr(game_launcher, "_SESSION", None)
+    monkeypatch.setattr(game_launcher, "_new_session", lambda: FakeSession())
+
+    first = game_launcher.get_shared_session()
+    second = game_launcher.get_shared_session()
+    assert first is second
+    assert first.running is False
+    assert game_launcher.prewarm_session() is True
+    assert first.ensure_calls == 1
+    assert first.running is True
+    game_launcher.close_game_session()
+    assert first.closed is True
+    assert game_launcher.get_shared_session() is not first
+
+
 def test_parse_key_spec_maps_enter_chords_and_rejects_bad_keys():
     enter = parse_key_spec("Enter")
     assert enter["key"] == "Enter" and enter["code"] == "Enter"

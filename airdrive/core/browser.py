@@ -166,6 +166,7 @@ def launch_args(
     *,
     headless: bool = False,
     extra_args: list[str] | None = None,
+    maximized: bool = False,
 ) -> list[str]:
     """Build the isolated browser command line (used by tests)."""
     args = [
@@ -180,14 +181,53 @@ def launch_args(
         "--disable-default-apps",
         "--disable-component-update",
         "--disable-features=Translate,MediaRouter",
-        f"--window-size={VIEWPORT_WIDTH},{VIEWPORT_HEIGHT}",
     ]
+    if maximized and not headless:
+        args.append("--start-maximized")
+    else:
+        args.append(f"--window-size={VIEWPORT_WIDTH},{VIEWPORT_HEIGHT}")
     if headless:
         args.append("--headless=new")
     if extra_args:
         args.extend(str(a) for a in extra_args if str(a).strip())
     args.append(_ABOUT_BLANK)
     return args
+
+
+def choose_main_hwnd(candidates: Any, pid: int | None) -> int | None:
+    """Pick the main visible top-level window hwnd belonging to ``pid``.
+
+    ``candidates`` is an iterable of dicts with ``hwnd``, ``pid``,
+    ``visible``, ``title_len`` and ``area`` keys. Only windows owned by
+    ``pid`` are eligible; the largest titled visible window wins.
+    """
+    try:
+        want = int(pid or 0)
+    except (TypeError, ValueError):
+        return None
+    if want <= 0 or not candidates:
+        return None
+    best: tuple[int, int] | None = None
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        try:
+            if int(cand.get("pid") or 0) != want:
+                continue
+            hwnd = int(cand.get("hwnd") or 0)
+            if hwnd <= 0:
+                continue
+            if not cand.get("visible", True):
+                continue
+            if int(cand.get("title_len") or 0) <= 0:
+                continue
+            area = int(cand.get("area") or 0)
+        except (TypeError, ValueError):
+            continue
+        key = (area, hwnd)
+        if best is None or key > best:
+            best = key
+    return best[1] if best is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -198,28 +238,53 @@ class _CDPConnection:
     """One synchronous CDP websocket with strict per-command timeouts."""
 
     def __init__(self, url: str, *, timeout: float, on_event: Any, max_size: int = MAX_IMAGE_BYTES):
+        # Disable websockets' client-side ping keepalive: an idle CDP socket
+        # can be quiet for minutes while a controller runs, and a missed pong
+        # makes the library fail the connection with a 1011 timeout traceback
+        # from its background thread. A closed socket is detected lazily and
+        # reconnected on the next open/bring_to_front instead.
         self._ws = ws_connect(
             url,
             proxy=None,
             open_timeout=timeout,
             close_timeout=min(1.0, timeout),
             max_size=max_size,
+            ping_interval=None,
+            ping_timeout=None,
         )
         self._timeout = timeout
         self._on_event = on_event
         self._id = 0
         self._events: list[tuple[str, dict[str, Any]]] = []
         self._closed = False
+        self._ws_closed = False
         self._safe_url = "loopback CDP"
 
-    def _close_quietly(self) -> None:
+    def is_open(self) -> bool:
+        """Whether the websocket still looks usable without touching it."""
         if self._closed:
-            return
+            return False
+        state = getattr(self._ws, "state", None)
+        if state is not None:
+            try:
+                from websockets.protocol import State
+
+                return state is State.OPEN
+            except Exception:
+                pass
+        return True
+
+    def _close_quietly(self) -> None:
         self._closed = True
-        try:
-            self._ws.close()
-        except Exception:
-            pass
+        if self._ws_closed:
+            return
+        self._ws_closed = True
+        ws = getattr(self, "_ws", None)
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
 
     def send(self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None) -> dict[str, Any]:
         if self._closed:
@@ -287,7 +352,10 @@ class _CDPConnection:
             remaining = max(0.001, deadline - time.monotonic())
             try:
                 raw = self._ws.recv(timeout=remaining)
-            except (TimeoutError, ConnectionClosed, WebSocketException, OSError):
+            except TimeoutError:
+                return
+            except (ConnectionClosed, WebSocketException, OSError):
+                self._closed = True
                 return
             try:
                 msg = json.loads(raw if isinstance(raw, str) else raw.decode("utf-8", "replace"))
@@ -640,6 +708,7 @@ class BrowserSession:
         self,
         *,
         headless: bool = False,
+        maximized: bool = False,
         executable: str | None = None,
         launch_timeout: float = LAUNCH_TIMEOUT_S,
         cdp_timeout: float = CDP_TIMEOUT_S,
@@ -650,6 +719,7 @@ class BrowserSession:
         screenshot_quality: int = 72,
     ):
         self._headless = bool(headless)
+        self._maximized = bool(maximized)
         self._executable = executable
         self._launch_timeout = max(1.0, float(launch_timeout))
         self._cdp_timeout = max(0.5, float(cdp_timeout))
@@ -663,6 +733,7 @@ class BrowserSession:
         self._profile_dir: Path | None = None
         self._browser_name = "browser"
         self._port = 0
+        self._browser_path = ""
         self._browser_conn: _CDPConnection | None = None
         self._page_conn: _CDPConnection | None = None
         self._page_target_id = ""
@@ -685,6 +756,18 @@ class BrowserSession:
 
     # ---------------- lifecycle ----------------
 
+    @staticmethod
+    def _conn_open(conn: Any) -> bool:
+        if conn is None:
+            return False
+        checker = getattr(conn, "is_open", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return not bool(getattr(conn, "_closed", False))
+
     @property
     def running(self) -> bool:
         with self._lock:
@@ -692,9 +775,48 @@ class BrowserSession:
                 not self._closed
                 and self._proc is not None
                 and self._proc.poll() is None
-                and self._page_conn is not None
-                and not self._page_conn._closed
+                and self._conn_open(self._page_conn)
             )
+
+    @property
+    def pid(self) -> int | None:
+        """OS process id of the launched browser, or None when not running."""
+        with self._lock:
+            proc = self._proc
+            if proc is None:
+                return None
+            try:
+                if proc.poll() is not None:
+                    return None
+                return int(proc.pid)
+            except Exception:
+                return None
+
+    def ensure_launched(self) -> dict[str, Any]:
+        """Launch the browser if needed and return its status (no navigation)."""
+        with self._lock:
+            self._closed = False
+            self._ensure_alive_locked()
+            return self.status()
+
+    def bring_to_front(self) -> bool:
+        """Maximize and foreground this session's own browser window.
+
+        Targets only the launched browser PID and verifies that the window is
+        the actual foreground window afterwards. If an idle CDP connection was
+        closed while the browser process kept running, reconnect first so
+        follow-up calls see a live session.
+        """
+        with self._lock:
+            pid = self.pid
+            if not pid:
+                return False
+            if not self._alive_locked():
+                self._reconnect_locked()
+            try:
+                return bool(_win32_bring_to_front(int(pid)))
+            except Exception:
+                return False
 
     def open(self, url: str | None = None, *, include_image: bool = True) -> dict[str, Any]:
         """Launch the isolated browser if needed and optionally navigate."""
@@ -703,14 +825,23 @@ class BrowserSession:
             target = validate_url(url)
         with self._lock:
             self._closed = False
-            if not self._alive_locked():
-                self._launch_locked()
-            if target is not None:
-                current = self._current_url_quick()
-                if target != _ABOUT_BLANK or current != _ABOUT_BLANK:
-                    self._navigate_locked(target)
-            self._enforce_locked()
-            snap = self._observe_locked(include_image=include_image)
+            self._ensure_alive_locked()
+            try:
+                if target is not None:
+                    current = self._current_url_quick()
+                    if target != _ABOUT_BLANK or current != _ABOUT_BLANK:
+                        self._navigate_locked(target)
+                self._enforce_locked()
+                snap = self._observe_locked(include_image=include_image)
+            except BrowserError as exc:
+                if not self._is_closed_error(exc) or not self._reconnect_locked():
+                    raise
+                if target is not None:
+                    current = self._current_url_quick()
+                    if target != _ABOUT_BLANK or current != _ABOUT_BLANK:
+                        self._navigate_locked(target)
+                self._enforce_locked()
+                snap = self._observe_locked(include_image=include_image)
             snap["summary"] = "Opened isolated browser" + (f" at {target}" if target else "")
             return snap
 
@@ -893,6 +1024,14 @@ class BrowserSession:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            if not self._alive_locked() and self._proc is not None:
+                proc = self._proc
+                try:
+                    alive_proc = proc.poll() is None
+                except Exception:
+                    alive_proc = False
+                if alive_proc:
+                    self._reconnect_locked()
             running = self._alive_locked()
             if not running and self._proc is not None:
                 self._cleanup_locked(keep_profile=False)
@@ -923,14 +1062,100 @@ class BrowserSession:
             not self._closed
             and self._proc is not None
             and self._proc.poll() is None
-            and self._browser_conn is not None
-            and self._page_conn is not None
-            and not self._browser_conn._closed
-            and not self._page_conn._closed
+            and self._conn_open(self._browser_conn)
+            and self._conn_open(self._page_conn)
         )
+
+    @staticmethod
+    def _is_closed_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "connection closed" in text or "connection is closed" in text
+
+    def _ensure_alive_locked(self) -> None:
+        """Reconnect to a running browser, or cleanly launch a new one."""
+        if self._alive_locked():
+            return
+        if self._reconnect_locked():
+            return
+        if self._proc is not None:
+            self._cleanup_locked(keep_profile=False)
+        self._launch_locked()
+
+    def _reconnect_locked(self) -> bool:
+        """Reconnect CDP sockets to an already-running browser process.
+
+        Keeps the existing window/page instead of relaunching after an idle
+        websocket drop. Returns False when the process/endpoint is gone.
+        """
+        proc = self._proc
+        if proc is None:
+            return False
+        try:
+            if proc.poll() is not None:
+                return False
+        except Exception:
+            return False
+        port = int(self._port or 0)
+        if not (0 < port < 65536):
+            return False
+        browser_path = str(self._browser_path or "")
+        if not browser_path and self._profile_dir is not None:
+            try:
+                lines = [
+                    ln.strip()
+                    for ln in (self._profile_dir / "DevToolsActivePort")
+                    .read_text(encoding="utf-8", errors="replace")
+                    .splitlines()
+                ]
+                if (
+                    len(lines) >= 2
+                    and lines[0].isdigit()
+                    and int(lines[0]) == port
+                    and lines[1].startswith("/devtools/browser/")
+                ):
+                    browser_path = lines[1]
+            except OSError:
+                browser_path = ""
+        if not browser_path:
+            return False
+        old_browser = self._browser_conn
+        old_page = self._page_conn
+        self._browser_conn = None
+        self._page_conn = None
+        self._active_refs = {}
+        self._selector_refs = {}
+        self._snapshot_token = None
+        self._queue_close_targets.clear()
+        self._dialog_pending = False
+        for conn in (old_page, old_browser):
+            if conn is not None:
+                try:
+                    conn._close_quietly()
+                except Exception:
+                    pass
+        deadline = time.monotonic() + max(1.0, min(self._launch_timeout, 5.0))
+        try:
+            self._open_cdp_locked(port, browser_path, deadline=deadline)
+        except Exception:
+            new_browser = self._browser_conn
+            new_page = self._page_conn
+            self._browser_conn = None
+            self._page_conn = None
+            for conn in (new_page, new_browser):
+                if conn is not None:
+                    try:
+                        conn._close_quietly()
+                    except Exception:
+                        pass
+            return False
+        self._closed = False
+        self._browser_path = browser_path
+        return True
 
     def _require_running_locked(self) -> None:
         if not self._alive_locked():
+            if self._reconnect_locked():
+                return
             if self._proc is not None:
                 self._cleanup_locked(keep_profile=False)
             raise BrowserError("No browser is open. Call desktop_browser with action 'open' first.")
@@ -946,7 +1171,12 @@ class BrowserSession:
                 os.chmod(self._profile_dir, 0o700)
             except OSError:
                 pass
-        args = launch_args(exe, self._profile_dir, headless=self._headless)
+        args = launch_args(
+            exe,
+            self._profile_dir,
+            headless=self._headless,
+            maximized=self._maximized,
+        )
         creationflags = 0
         start_new_session = False
         if os.name == "nt":
@@ -1000,6 +1230,10 @@ class BrowserSession:
         if not port or not browser_path:
             raise BrowserError("Browser did not expose a DevTools endpoint in time.")
         self._port = port
+        self._browser_path = browser_path
+        self._open_cdp_locked(port, browser_path, deadline=deadline)
+
+    def _open_cdp_locked(self, port: int, browser_path: str, *, deadline: float) -> None:
         browser_url = f"ws://127.0.0.1:{port}{browser_path}"
 
         def on_browser_event(method: str, params: dict[str, Any]) -> None:
@@ -1052,19 +1286,20 @@ class BrowserSession:
             self._page_conn.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=self._cdp_timeout)
         except BrowserError:
             pass
-        try:
-            self._page_conn.send(
-                "Emulation.setDeviceMetricsOverride",
-                {
-                    "width": VIEWPORT_WIDTH,
-                    "height": VIEWPORT_HEIGHT,
-                    "deviceScaleFactor": 1,
-                    "mobile": False,
-                },
-                timeout=self._cdp_timeout,
-            )
-        except BrowserError:
-            pass
+        if not self._maximized:
+            try:
+                self._page_conn.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": VIEWPORT_WIDTH,
+                        "height": VIEWPORT_HEIGHT,
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                    },
+                    timeout=self._cdp_timeout,
+                )
+            except BrowserError:
+                pass
         self._closed = False
         self._last_url = _ABOUT_BLANK
         self._last_title = ""
@@ -1582,7 +1817,10 @@ class BrowserSession:
         self._queue_close_targets.clear()
         self._dialog_pending = False
         if page_conn is not None:
-            page_conn._close_quietly()
+            try:
+                page_conn._close_quietly()
+            except Exception:
+                pass
         if browser_conn is not None:
             try:
                 browser_conn._close_quietly()
@@ -1629,6 +1867,138 @@ class BrowserSession:
                     shutil.rmtree(profile, ignore_errors=True)
                     return
                 time.sleep(0.1 * (attempt + 1))
+
+
+# ---------------------------------------------------------------------------
+# Windows foreground activation (PID-targeted)
+
+
+def _win32_bring_to_front(pid: int) -> bool:
+    """Maximize and foreground the main window of browser process ``pid``."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.IsZoomed.argtypes = [wintypes.HWND]
+        user32.IsZoomed.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetFocus.argtypes = [wintypes.HWND]
+        user32.SetFocus.restype = wintypes.HWND
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.BOOL,
+        ]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.RECT),
+        ]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.keybd_event.argtypes = [
+            wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        user32.keybd_event.restype = None
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        target_pid = int(pid)
+        found: list[dict[str, Any]] = []
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+
+        def callback(hwnd: Any, _lparam: Any) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                win_pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) != target_pid:
+                    return True
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+                found.append(
+                    {
+                        "hwnd": int(hwnd),
+                        "pid": int(win_pid.value),
+                        "visible": True,
+                        "title_len": int(user32.GetWindowTextLengthW(hwnd)),
+                        "area": int(area),
+                    }
+                )
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc(callback), 0)
+        hwnd = choose_main_hwnd(found, target_pid)
+        if not hwnd:
+            return False
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+
+        cur_thread = int(kernel32.GetCurrentThreadId())
+        target_owner = wintypes.DWORD()
+        target_thread = int(
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_owner))
+        )
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_thread = 0
+        if fg_hwnd:
+            fg_owner = wintypes.DWORD()
+            fg_thread = int(
+                user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_owner))
+            )
+        attached: list[int] = []
+        for tid in (fg_thread, target_thread):
+            if tid and tid != cur_thread and tid not in attached:
+                try:
+                    if user32.AttachThreadInput(cur_thread, tid, True):
+                        attached.append(tid)
+                except Exception:
+                    pass
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            try:
+                user32.SetFocus(hwnd)
+            except Exception:
+                pass
+            if user32.GetForegroundWindow() != hwnd:
+                # Synthetic Alt tap unlocks SetForegroundWindow on Windows.
+                user32.keybd_event(0x12, 0, 0, None)
+                user32.keybd_event(0x12, 0, 2, None)
+                user32.SetForegroundWindow(hwnd)
+            return bool(user32.GetForegroundWindow() == hwnd)
+        finally:
+            for tid in attached:
+                try:
+                    user32.AttachThreadInput(cur_thread, tid, False)
+                except Exception:
+                    pass
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1861,6 +2231,7 @@ def snapshot_details(snap: dict[str, Any]) -> dict[str, Any]:
 __all__ = [
     "BrowserError",
     "BrowserSession",
+    "choose_main_hwnd",
     "find_browser_executable",
     "format_snapshot",
     "launch_args",

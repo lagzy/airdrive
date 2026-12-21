@@ -18,6 +18,7 @@ BUNDLED_SKILLS = {
     "table-extraction",
     "screenshot-annotation",
     "stuck-app",
+    "gameplay",
 }
 
 

@@ -120,28 +120,69 @@ def capture_visible() -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
-def exclude_from_capture(hwnd: int) -> bool:
-    """Hide one top-level HWND from screen capture (visible to the user only).
-
-    Uses WDA_EXCLUDEFROMCAPTURE; called again on a timer by the owning widget
-    because it may be applied before the HWND is mapped.
-    """
-    if sys.platform != "win32" or not hwnd or capture_visible():
+def _set_affinity(hwnd: int, value: int) -> bool:
+    if sys.platform != "win32" or not hwnd:
         return False
     try:
         user32 = ctypes.windll.user32
-        ok = user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), WDA_EXCLUDEFROMCAPTURE)
+        ok = user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), int(value))
         return bool(ok)
     except Exception:
         return False
 
 
-def exclude_widget(widget) -> bool:
+def exclude_from_capture(hwnd: int, *, force: bool = False) -> bool:
+    """Hide one top-level HWND from screen capture (visible to the user only).
+
+    Uses WDA_EXCLUDEFROMCAPTURE; called again on a timer by the owning widget
+    because it may be applied before the HWND is mapped. ``force=True``
+    bypasses the ``capture_visible()`` env gate for controller/game runs.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    if not force and capture_visible():
+        return False
+    return _set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+
+
+def restore_from_capture(hwnd: int) -> bool:
+    """Restore normal capture visibility (WDA_NONE) for one top-level HWND."""
+    return _set_affinity(hwnd, WDA_NONE)
+
+
+def exclude_widget(widget, *, force: bool = False) -> bool:
     """Apply capture exclusion to a Qt widget's top-level HWND."""
     try:
-        return exclude_from_capture(int(widget.winId()))
+        return exclude_from_capture(int(widget.winId()), force=force)
     except Exception:
         return False
+
+
+def restore_widget(widget) -> bool:
+    """Restore normal capture visibility to a Qt widget's top-level HWND."""
+    try:
+        return restore_from_capture(int(widget.winId()))
+    except Exception:
+        return False
+
+
+def sync_widget_capture_exclusion(widget, *, forced: bool = False) -> bool:
+    """Apply the capture affinity matching the current forced/env policy.
+
+    ``forced=True`` excludes regardless of ``capture_visible()`` (controller
+    shared frames). ``forced=False`` preserves the launch-time behavior:
+    excluded only when ``capture_visible()`` is false (``--hide-from-capture``),
+    otherwise restored to WDA_NONE.
+    """
+    try:
+        hwnd = int(widget.winId())
+    except Exception:
+        return False
+    if forced:
+        return exclude_from_capture(hwnd, force=True)
+    if not capture_visible():
+        return exclude_from_capture(hwnd)
+    return restore_from_capture(hwnd)
 
 
 # ---- focus restore (give the keyboard back to the app the user was in) ----

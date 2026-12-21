@@ -1823,6 +1823,7 @@ class SettingsDialog(QDialog):
         self.setModal(False)
         self.setFixedWidth(DIALOG_CARD_W + 2 * DIALOG_SHADOW)
         self._drag_offset: QPoint | None = None
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -2066,11 +2067,14 @@ class SettingsDialog(QDialog):
         self._capture_timer.stop()
         super().hideEvent(event)
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -2198,6 +2202,7 @@ class OrbWindow(QWidget):
         self._level_decay = QTimer(self)
         self._level_decay.setSingleShot(True)
         self._level_decay.timeout.connect(self._decay_stale_level)
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -2354,11 +2359,14 @@ class OrbWindow(QWidget):
         self.update()
 
     # -- capture exclusion ------------------------------------------------
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -2641,6 +2649,7 @@ class AskPanel(QWidget):
 
         self._error_notice_active = False
 
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -2788,11 +2797,14 @@ class AskPanel(QWidget):
         if self._orb_rect is not None:
             self.reposition_under(self._orb_rect)
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -3320,16 +3332,20 @@ class SubtitleWindow(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
         self.hide()
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 

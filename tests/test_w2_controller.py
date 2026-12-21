@@ -468,6 +468,374 @@ def test_desktop_controller_tool_hints_when_almost_no_input(monkeypatch):
     assert "short 10-20s run" in res["text"]
 
 
+from airdrive.ocr import OcrLine, OcrResult, OcrWord
+
+
+def _sample_ocr_lines():
+    return (
+        OcrLine(
+            (
+                OcrWord("Play", 10, 20, 30, 10, 0, False),
+                OcrWord("Now", 44, 20, 16, 10, 0, True),
+            )
+        ),
+        OcrLine(
+            (
+                OcrWord("password:", 5, 50, 60, 12, 1, False),
+                OcrWord("hunter2", 68, 50, 50, 12, 1, True),
+            )
+        ),
+        OcrLine((OcrWord("user@example.com", 5, 80, 120, 12, 2, True),)),
+    )
+
+
+class _FakeOcr:
+    def __init__(self, lines=(), *, available=True, fail=False):
+        self._lines = tuple(lines)
+        self.available = available
+        self.fail = fail
+        self.calls = []
+        self.stop_calls = 0
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.stop_calls += 1
+
+    def read_sync(self, jpeg, width, height, timeout=None):
+        self.calls.append(
+            {
+                "bytes": len(jpeg),
+                "width": int(width),
+                "height": int(height),
+                "timeout": timeout,
+            }
+        )
+        if self.fail:
+            raise RuntimeError("fake OCR exploded")
+        return OcrResult(lines=self._lines, width=int(width), height=int(height))
+
+
+def test_controller_ocr_region_scale_cache_redaction_and_stats():
+    import numpy as np
+
+    fake = _FakeOcr(_sample_ocr_lines(), available=True)
+    api = script_runner.ControllerAPI(
+        _config(seconds=30.0),
+        backend=_Backend(),
+        capture=_Capture(),
+        ocr_service=fake,
+    )
+    frame = np.zeros((120, 200, 3), dtype=np.uint8)
+    try:
+        lines = api.ocr(frame=frame)
+        assert len(lines) == 1, lines  # credential-like lines were omitted
+        line = lines[0]
+        assert set(line) == {"text", "x", "y", "w", "h", "cx", "cy", "words"}
+        assert line["text"] == "Play Now"
+        assert line["x"] == pytest.approx(10)
+        assert line["y"] == pytest.approx(20)
+        assert line["w"] == pytest.approx(50)
+        assert line["h"] == pytest.approx(10)
+        assert line["cx"] == pytest.approx(35)
+        assert line["cy"] == pytest.approx(25)
+        assert [w["text"] for w in line["words"]] == ["Play", "Now"]
+        assert line["words"][0]["x"] == pytest.approx(10)
+        assert line["words"][1]["x"] == pytest.approx(44)
+        assert line["words"][0]["line"] == 0
+        assert line["words"][0]["last"] is False
+        assert line["words"][1]["last"] is True
+        assert fake.calls[0]["width"] == 200 and fake.calls[0]["height"] == 120
+        assert fake.calls[0]["bytes"] > 100
+
+        # Region crop + 2x scale: word coords map back into full-frame pixels.
+        region = (50, 20, 150, 120)
+        mapped = api.ocr(frame=frame, region=region, scale=2.0)
+        assert fake.calls[-1]["width"] == 200 and fake.calls[-1]["height"] == 200
+        assert len(mapped) == 1
+        assert mapped[0]["x"] == pytest.approx(55)
+        assert mapped[0]["y"] == pytest.approx(30)
+        assert mapped[0]["w"] == pytest.approx(25)
+        assert mapped[0]["h"] == pytest.approx(5)
+        assert mapped[0]["cx"] == pytest.approx(67.5)
+        assert mapped[0]["cy"] == pytest.approx(32.5)
+        word0, word1 = mapped[0]["words"]
+        assert (word0["x"], word0["y"], word0["w"], word0["h"]) == pytest.approx(
+            (55, 30, 15, 5)
+        )
+        assert (word1["x"], word1["y"], word1["w"], word1["h"]) == pytest.approx(
+            (72, 30, 8, 5)
+        )
+
+        calls_before_cache = len(fake.calls)
+        again = api.ocr(frame=frame, region=region, scale=2.0)
+        assert again == mapped
+        assert again is not mapped and again[0] is not mapped[0]
+        assert len(fake.calls) == calls_before_cache  # crop-content cache hit
+
+        # Cache is bounded to 16 entries.
+        for i in range(20):
+            different = np.full((20, 20, 3), i * 7 % 256, dtype=np.uint8)
+            api.ocr(frame=different, region=(0, 0, 10, 10))
+        assert len(api._ocr_cache) == 16
+        assert len(fake.calls) == calls_before_cache + 20
+
+        stats = api.stats()
+        assert stats["ocr_calls"] == calls_before_cache + 20 + 1
+        assert stats["ocr_ms"] >= 0.0
+        assert stats["ocr_available"] is True
+        roundtrip = json.loads(json.dumps(stats))
+        assert roundtrip["ocr_calls"] == stats["ocr_calls"]
+        assert roundtrip["ocr_ms"] == stats["ocr_ms"]
+        assert roundtrip["ocr_available"] is True
+    finally:
+        api.close()
+    # Injected services are owned/closed by their caller, not by ControllerAPI.
+    assert fake.stop_calls == 0
+
+
+def test_controller_ocr_error_unavailable_and_ownership(monkeypatch):
+    import numpy as np
+
+    frame = np.zeros((40, 60, 3), dtype=np.uint8)
+    failing = _FakeOcr(_sample_ocr_lines(), available=True, fail=True)
+    api = script_runner.ControllerAPI(
+        _config(seconds=5.0), backend=_Backend(), capture=_Capture(), ocr_service=failing
+    )
+    try:
+        assert api.ocr(frame=frame) == []
+        assert api.find_text("Play", frame=frame) is None
+        assert not api._ocr_cache
+    finally:
+        api.close()
+
+    unavailable = _FakeOcr(_sample_ocr_lines(), available=False)
+    api2 = script_runner.ControllerAPI(
+        _config(seconds=5.0), backend=_Backend(), capture=_Capture(), ocr_service=unavailable
+    )
+    try:
+        assert api2.ocr(frame=frame) == []
+        assert unavailable.calls == []
+        assert api2.stats()["ocr_available"] is False
+    finally:
+        api2.close()
+
+    # A service created lazily by the API is stopped on close.
+    import airdrive.ocr as ocr_mod
+
+    owned = _FakeOcr(_sample_ocr_lines(), available=True)
+    monkeypatch.setattr(ocr_mod, "make_ocr", lambda **kwargs: owned)
+    api3 = script_runner.ControllerAPI(
+        _config(seconds=5.0), backend=_Backend(), capture=_Capture()
+    )
+    lines = api3.ocr(frame=frame)
+    assert lines and lines[0]["text"] == "Play Now"
+    api3.close()
+    assert owned.stop_calls == 1
+
+
+def test_controller_find_text_unambiguous_near_and_ambiguous():
+    import numpy as np
+
+    lines = (
+        OcrLine((OcrWord("Play", 10, 20, 40, 10, 0, True),)),
+        OcrLine((OcrWord("Settings", 100, 30, 60, 12, 1, True),)),
+        OcrLine((OcrWord("Play", 300, 200, 40, 10, 2, True),)),
+    )
+    fake = _FakeOcr(lines, available=True)
+    api = script_runner.ControllerAPI(
+        _config(seconds=10.0), backend=_Backend(), capture=_Capture(), ocr_service=fake
+    )
+    frame = np.zeros((300, 500, 3), dtype=np.uint8)
+    try:
+        # Duplicate visible labels are ambiguous and never guessed.
+        assert api.find_text("Play", frame=frame) is None
+        match = api.find_text("Play", frame=frame, near=(20, 25))
+        assert match is not None
+        assert match["text"] == "Play"
+        assert (match["x"], match["y"], match["w"], match["h"]) == pytest.approx(
+            (10, 20, 40, 10)
+        )
+        assert (match["cx"], match["cy"]) == pytest.approx((30, 25))
+        assert match["number"] == 0
+        other = api.find_text("settings", frame=frame)
+        assert other is not None and other["text"] == "Settings"
+        assert (other["x"], other["y"]) == pytest.approx((100, 30))
+        assert api.find_text("Missing", frame=frame) is None
+        assert api.find_text("", frame=frame) is None
+    finally:
+        api.close()
+
+
+def test_controller_facade_exposes_perception_and_blocks_removed_and_read_apis():
+    api = script_runner.ControllerAPI(
+        _config(seconds=5.0),
+        backend=_Backend(),
+        capture=_Capture(),
+        ocr_service=_FakeOcr(_sample_ocr_lines()),
+    )
+    try:
+        facade = script_runner._ControllerFacade(api)
+        for name in ("ocr", "find_text", "describe_scene", "sample_cells", "frame_info"):
+            assert name in script_runner._PUBLIC_API_ATTRS
+            assert callable(getattr(facade, name))
+        assert "play_game" not in script_runner._PUBLIC_API_ATTRS
+        assert not hasattr(api, "play_game")
+        with pytest.raises(AttributeError):
+            getattr(facade, "play_game")
+        with pytest.raises(AttributeError):
+            getattr(facade, "read_text")
+        with pytest.raises(script_runner.ControllerValidationError, match="read_text"):
+            script_runner.validate_controller_code(
+                "def run(api):\n    return api.read_text()\n"
+            )
+    finally:
+        api.close()
+
+
+def test_controller_move_relative_event_validation_and_focus_guard(monkeypatch):
+    backend = _Backend()
+    api = script_runner.ControllerAPI(_config(), backend=backend, capture=_Capture())
+    try:
+        api.mouse_down(10, 10)
+        before = len(backend.events)
+        api.move_relative(12.5, -4)
+        assert len(backend.events) == before + 1
+        ev = backend.events[-1]
+        assert (ev.kind, ev.dx, ev.dy) == ("mouse_relative", 12.5, -4.0)
+        # Relative look must never release held buttons.
+        assert "left" in api._held_buttons
+        assert api.counts["mouse_relative"] == 1 and api.counts["mouse"] >= 2
+        assert api._input_events[-1]["kind"] == "mouse_relative"
+
+        for bad in (
+            (float("nan"), 0),
+            (0, float("inf")),
+            (float("-inf"), 1),
+            (True, 1),
+            (1, False),
+            (10001, 0),
+            (0, -10001),
+            ("5", 1),
+            (None, 0),
+        ):
+            with pytest.raises(ValueError):
+                api.move_relative(*bad)
+        # Exact cap boundary is allowed.
+        api.move_relative(10000, -10000)
+    finally:
+        api.close()
+
+    monkeypatch.setattr(script_runner, "_foreground_pid", lambda: 4242)
+    guarded_backend = _Backend()
+    guarded = script_runner.ControllerAPI(
+        _config(owner_pid=4242), backend=guarded_backend, capture=_Capture()
+    )
+    try:
+        with pytest.raises(RuntimeError, match="AirDrive's own window has keyboard focus"):
+            guarded.move_relative(5, 0)
+        assert guarded_backend.events == []
+    finally:
+        guarded.close()
+
+
+def test_controller_checkpoint_bounds_json_safety_and_wake_finish():
+    import math
+
+    api = script_runner.ControllerAPI(_config(seconds=30.0), backend=_Backend(), capture=_Capture())
+    try:
+        entry = api.checkpoint(
+            "  probe 1 ",
+            {"v": 1, "nan": float("nan"), "big": "z" * 5000, "arr": [1, 2, 3]},
+        )
+        assert entry["tag"] == "probe 1" and entry["payload"]["v"] == 1
+        assert entry["payload"]["nan"] == "nan"
+        assert len(entry["payload"]["big"]) <= 203
+        assert api._checkpoints[-1] is entry
+        assert "checkpoint probe 1" in api.logs[-1]
+
+        for bad in ("", "   ", "x" * 65, 123, None):
+            with pytest.raises(ValueError):
+                api.checkpoint(bad)
+
+        for i in range(40):
+            api.checkpoint(f"t{i}", {"i": i, "text": "y" * 1000})
+        assert len(api._checkpoints) <= script_runner.MAX_CHECKPOINTS
+        assert api._checkpoints[-1]["tag"] == "t39"
+        blob = json.dumps(
+            api._checkpoints, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        assert len(blob) <= script_runner.MAX_CHECKPOINT_BYTES
+
+        api.checkpoint("obj", {"o": object(), "s": {1, 2}})
+        json.dumps(api._checkpoints, allow_nan=False)
+        assert all(math.isfinite(c["t"]) for c in api._checkpoints)
+
+        out = script_runner._run_script(
+            "def run(api):\n"
+            "    api.checkpoint('pre', {'x': 2})\n"
+            "    api.checkpoint('wake', {'level': 3}, wake=True)\n"
+            "    raise RuntimeError('unreachable')\n",
+            _config(seconds=5.0),
+            api=api,
+        )
+        assert out["ok"] is True and out["status"] == "finished"
+        assert "wake" in out["result"] and "level" in out["result"]
+        assert out["checkpoints"][-1]["tag"] == "wake"
+        assert out["checkpoints"][-1]["payload"] == {"level": 3}
+    finally:
+        api.close()
+
+
+def test_controller_detect_grid_hint_fallback_and_find_all_color():
+    import numpy as np
+
+    api = script_runner.ControllerAPI(_config(seconds=5.0), backend=_Backend(), capture=_Capture())
+    try:
+        blank = np.zeros((200, 300, 3), dtype=np.uint8)
+        assert api.detect_grid(blank, (20, 10, 220, 170)) is None
+        hint = api.detect_grid(blank, (20, 10, 220, 170), cols=5, rows=4)
+        assert hint == {
+            "cols": 5,
+            "rows": 4,
+            "cell_w": 40.0,
+            "cell_h": 40.0,
+            "source": "hint",
+            "confidence": 0.0,
+        }
+        clipped = api.detect_grid(blank, (260, 10, 340, 90), cols=4, rows=2)
+        assert clipped == {
+            "cols": 4,
+            "rows": 2,
+            "cell_w": 10.0,
+            "cell_h": 40.0,
+            "source": "hint",
+            "confidence": 0.0,
+        }
+        for cols, rows in ((0, 4), (5, 0), (-1, 2), (True, 2), (2.5, 4)):
+            assert api.detect_grid(blank, (20, 10, 220, 170), cols=cols, rows=rows) is None
+        assert api.detect_grid(blank, (20, 10, 220, 170), cols=5) is None
+
+        frame = np.zeros((100, 120, 3), dtype=np.uint8)
+        frame[10:20, 10:20] = (200, 30, 40)
+        frame[30:50, 30:60] = (200, 30, 40)
+        blobs = api.find_all_color(frame, (200, 30, 40), tol=2, min_area=6)
+        assert [b["area"] for b in blobs] == [600, 100]
+        assert api.find_all_color(frame, (200, 30, 40), tol=2, limit=1)[0]["area"] == 600
+
+        rng = np.random.default_rng(3)
+        prev = rng.integers(0, 255, (80, 100, 3), dtype=np.uint8)
+        cur = np.zeros_like(prev)
+        cur[4:, 6:] = prev[:-4, :-6]
+        motion = api.estimate_motion(prev, cur, max_shift=16)
+        assert motion is not None and (motion["dx"], motion["dy"]) == (6, 4)
+        assert motion["confidence"] > 0.3
+        assert api.estimate_motion(prev, cur[:20]) is None
+    finally:
+        api.close()
+
+
 def test_desktop_controller_tool_handles_timeout(monkeypatch):
     async def fake_timeout(code, config, *, timeout_s=None, **kwargs):
         return {

@@ -417,6 +417,52 @@ def test_controller_sandbox_blocks_module_escapes_and_api_tampering():
     assert not hasattr(pil.Image, "open")
 
 
+def test_controller_validation_allows_str_replace_but_blocks_file_attrs():
+    valid = "def run(api):\n    return 'a-b'.replace('-', '_')\n"
+    assert script_runner.validate_controller_code(valid) == valid
+    out = script_runner._run_script(
+        valid,
+        _config(seconds=5.0),
+        api=script_runner.ControllerAPI(
+            _config(seconds=5.0), backend=_Backend(), capture=_Capture()
+        ),
+    )
+    assert out["ok"] is True and out["result"] == "a_b"
+    blocked = [
+        "from pathlib import Path\ndef run(api):\n    return Path('x').read_text()\n",
+        "def run(api):\n    return open('x')\n",
+        "import numpy as np\ndef run(api):\n    return np.load('x.npy')\n",
+    ]
+    for code in blocked:
+        with pytest.raises(script_runner.ControllerValidationError):
+            script_runner.validate_controller_code(code)
+    assert "read_text" in script_runner.BLOCKED_ATTRS
+    assert "open" in script_runner.BLOCKED_ATTRS
+    assert "replace" not in script_runner.BLOCKED_ATTRS
+
+
+def test_worker_reports_checkpoints_and_validation_errors_include_key():
+    async def main():
+        await script_runner.close_controller_sessions()
+        key = "test-w3-checkpoints"
+        cfg = _config(worker_key=key, seconds=10.0)
+        code = (
+            "def run(api):\n"
+            "    api.checkpoint('half', {'score': 12}, wake=False)\n"
+            "    api.checkpoint('wake', {'score': 24}, wake=True)\n"
+            "    raise RuntimeError('unreachable')\n"
+        )
+        out = await script_runner.run_controller_subprocess(code, cfg, timeout_s=15.0)
+        assert out["ok"] is True, out
+        assert out["status"] == "finished"
+        assert [c["tag"] for c in out["checkpoints"]] == ["half", "wake"]
+        assert out["checkpoints"][-1]["payload"] == {"score": 24}
+        assert "wake" in out["result"] and "score" in out["result"]
+        await script_runner.close_controller_sessions(key)
+
+    asyncio.run(main())
+
+
 def test_controller_allows_safe_import_alias_and_hasattr_but_hides_private_api():
     cfg = _config(seconds=5.0)
     api = script_runner.ControllerAPI(
@@ -919,3 +965,164 @@ def test_mouse_down_refuses_airdrive_own_window(monkeypatch):
         assert api.stats()["held_buttons"] == 0
     finally:
         api.close()
+
+
+def test_controller_sample_cells_describe_scene_and_frame_info_plain():
+    import json
+
+    import numpy as np
+
+    api = script_runner.ControllerAPI(
+        _config(seconds=5.0), backend=_Backend(), capture=_Capture()
+    )
+    frame = np.zeros((20, 40, 3), dtype=np.uint8)
+    frame[:, :20] = (255, 0, 0)
+    frame[:, 20:] = (0, 0, 255)
+    try:
+        cells = api.sample_cells(frame, (0, 0, 40, 20), 2, 1, inset=0.3)
+        assert cells == [[[255.0, 0.0, 0.0], [0.0, 0.0, 255.0]]]
+        assert isinstance(cells, list) and isinstance(cells[0], list)
+        assert isinstance(cells[0][0], list)
+        assert json.loads(json.dumps(cells)) == cells
+
+        grabbed = api.sample_cells(None, (0, 0, 1280, 720), 2, 2, inset=0.3)
+        assert grabbed == [
+            [[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]],
+            [[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]],
+        ]
+
+        scene = api.describe_scene(frame, max_colors=4)
+        assert isinstance(scene, list) and scene
+        by_rgb = {entry["rgb"]: entry for entry in scene}
+        assert (255, 0, 0) in by_rgb and (0, 0, 255) in by_rgb
+        red = by_rgb[(255, 0, 0)]
+        assert red["fraction"] == pytest.approx(0.5)
+        assert red["blobs"][0]["area"] == 400
+        assert red["blobs"][0]["bbox"] == (0, 0, 20, 20)
+        assert json.loads(json.dumps(scene))
+        assert api.describe_scene(frame, max_colors=0) == []
+
+        assert api.frame_info() == {
+            "width": 1280,
+            "height": 720,
+            "seq": None,
+            "age_ms": None,
+        }
+        with pytest.raises(ValueError, match="too large"):
+            api.sample_cells(frame, (0, 0, 40, 20), 10**6, 10**6)
+    finally:
+        api.close()
+
+
+def test_controller_frame_info_tracks_newest_shared_frame():
+    from PIL import Image
+
+    from airdrive.core.capture.shared import SharedFrameWriter
+
+    writer = SharedFrameWriter.create(64, 48, slots=2)
+    api = None
+    try:
+        writer.write(Image.new("RGB", (64, 48), (10, 20, 30)))
+        cfg = _config(
+            frame_width=64,
+            frame_height=48,
+            seconds=10.0,
+            shared_frame_name=writer.name,
+        )
+        api = script_runner.ControllerAPI(cfg, backend=_Backend(), capture=_Capture())
+        assert api.frame_info()["seq"] is None
+        api.grab()
+        info = api.frame_info()
+        assert info["width"] == 64 and info["height"] == 48
+        assert info["seq"] == 1
+        assert info["age_ms"] is not None and info["age_ms"] >= 0.0
+
+        writer.write(Image.new("RGB", (64, 48), (200, 0, 0)))
+        api.next_frame(timeout_ms=300)
+        info2 = api.frame_info()
+        assert info2["seq"] is not None and info2["seq"] >= 2
+        assert info2["age_ms"] is not None and info2["age_ms"] >= 0.0
+    finally:
+        if api is not None:
+            api.close()
+        writer.close()
+
+
+def test_worker_state_snapshot_bounded_and_json_safe():
+    import json
+
+    async def main():
+        await script_runner.close_controller_sessions()
+        key = "test-w3-state-snapshot"
+        cfg = _config(worker_key=key, seconds=10.0)
+        code = (
+            "import numpy as np\n"
+            "def run(api):\n"
+            "    api.state['big'] = 'y' * 10000\n"
+            "    api.state['nan'] = float('nan')\n"
+            "    api.state['arr'] = np.arange(4)\n"
+            "    api.state['nested'] = {'a': [1, 'z' * 500, 3.5]}\n"
+            "    api.state['ok'] = 7\n"
+            "    for i in range(40):\n"
+            "        api.state[f'k{i}'] = i\n"
+            "    return 'ok'\n"
+        )
+        out = await script_runner.run_controller_subprocess(code, cfg, timeout_s=15.0)
+        assert out["ok"] is True, out
+        snap = out["state_snapshot"]
+        assert isinstance(snap, dict) and snap
+        assert len(snap) <= 32
+        blob = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        assert len(blob.encode("utf-8")) <= script_runner.STATE_SNAPSHOT_MAX_BYTES
+        assert snap["ok"] == 7
+        assert snap["nan"] == "nan"
+        assert isinstance(snap["arr"], str) and "array([0, 1, 2, 3])" in snap["arr"]
+        assert isinstance(snap["big"], str) and len(snap["big"]) <= 203
+        assert isinstance(snap["nested"]["a"][1], str)
+        assert len(snap["nested"]["a"][1]) <= 203
+        await script_runner.close_controller_sessions(key)
+
+    asyncio.run(main())
+
+
+def test_controller_worker_passes_owned_ocr_service_and_limits_stats(monkeypatch):
+    import airdrive.controller_worker as worker_mod
+
+    events = []
+    monkeypatch.setattr(worker_mod, "_send", lambda rec: events.append(rec))
+    real_api = worker_mod.ControllerAPI
+    captured = {}
+
+    def fake_api(config, *, state=None, event_cb=None, ocr_service=None, **kwargs):
+        captured["ocr_service"] = ocr_service
+        return real_api(
+            config,
+            state=state,
+            event_cb=event_cb,
+            ocr_service=ocr_service,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(worker_mod, "ControllerAPI", fake_api)
+    sentinel = object()
+    worker = worker_mod.ControllerWorker()
+    worker._ocr_service = sentinel
+    worker._run_one(
+        {
+            "id": "r1",
+            "code": "def run(api):\n    api.state['probe'] = 5\n    return 'ok'\n",
+            "config": _config(seconds=5.0),
+        }
+    )
+    assert captured["ocr_service"] is sentinel
+    results = [r for r in events if r.get("type") == "result"]
+    assert len(results) == 1 and results[0]["ok"] is True
+    assert results[0]["state_snapshot"] == {"probe": 5}
+    for key in ("ocr_calls", "ocr_ms", "ocr_available"):
+        assert key in worker_mod._PROGRESS_KEYS
+    safe = worker_mod._safe_stats(
+        {"frames": 3, "ocr_calls": 2, "ocr_ms": 1.5, "ocr_available": True, "junk": "x"}
+    )
+    assert safe["ocr_calls"] == 2 and safe["ocr_ms"] == 1.5
+    assert safe["ocr_available"] is True
+    assert "junk" not in safe

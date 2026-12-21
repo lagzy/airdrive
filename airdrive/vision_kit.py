@@ -26,11 +26,14 @@ __all__ = [
     "range_mask",
     "connected_components",
     "find_color",
+    "find_all_color",
     "top_colors",
     "describe_scene",
     "frame_diff",
     "motion_components",
+    "estimate_motion",
     "sample_grid",
+    "cell_colors",
     "color_fraction_grid",
     "mask_fraction_grid",
     "detect_grid",
@@ -382,6 +385,34 @@ def find_color(frame, rgb, tol=40, min_area=6, region=None):
     return comp
 
 
+def find_all_color(frame, rgb, tol=40, min_area=6, region=None, limit=32):
+    """Return every blob matching ``rgb``, largest first (full-frame coords).
+
+    Each blob dict has ``area``, ``center``, ``bbox``, ``width`` and
+    ``height`` like :func:`find_color`; results are capped to ``limit``.
+    """
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise ValueError("limit must be a positive integer") from None
+    if limit <= 0:
+        return []
+    x0, y0, x1, y1 = _clip_region(frame.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return []
+    mask = _rgb_mask_roi(frame[y0:y1, x0:x1], rgb, tol)
+    comps = connected_components(mask, min_area=min_area, max_components=limit)
+    for comp in comps:
+        cx, cy = comp["center"]
+        bx0, by0, bx1, by1 = comp["bbox"]
+        comp["center"] = (cx + x0, cy + y0)
+        comp["bbox"] = (bx0 + x0, by0 + y0, bx1 + x0, by1 + y0)
+    return comps
+
+
 # ---------------------------------------------------------------------------
 # Color statistics
 # ---------------------------------------------------------------------------
@@ -661,6 +692,148 @@ def motion_components(
         comp["center"] = (cx + x0, cy + y0)
         comp["bbox"] = (bx0 + x0, by0 + y0, bx1 + x0, by1 + y0)
     return comps
+
+
+def estimate_motion(prev, cur, region=None, max_shift=64):
+    """Integer content displacement from ``prev`` to ``cur`` via phase correlation.
+
+    Frames may be grayscale ``(H, W)`` or RGB ``(H, W, 3)``.  Returns
+    ``{"dx": int, "dy": int, "confidence": float}`` where positive ``dx``
+    means content moved right and positive ``dy`` means content moved down, in
+    pixels.  ``confidence`` is in ``0..1`` and combines peak strength with how
+    clearly the peak beats the next-best correlation outside a 5x5
+    neighbourhood.  Shape mismatches / invalid or empty regions return
+    ``None``; flat (zero-variance) frames return a zero shift with confidence
+    ``0.0``.  Only shifts within ``±max_shift`` on each axis are considered.
+    """
+    p = np.asarray(prev)
+    c = np.asarray(cur)
+    if p.ndim not in (2, 3) or c.ndim not in (2, 3):
+        return None
+    if p.shape != c.shape:
+        return None
+    if p.ndim == 3 and (p.shape[2] < 3 or c.shape[2] < 3):
+        return None
+    try:
+        max_shift = int(max_shift)
+    except (TypeError, ValueError):
+        raise ValueError("max_shift must be a positive integer") from None
+    if max_shift <= 0:
+        raise ValueError("max_shift must be positive")
+    x0, y0, x1, y1 = _clip_region(p.shape, region)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    if (y1 - y0) < 2 or (x1 - x0) < 2:
+        return None
+    try:
+        gp = _to_gray(p[y0:y1, x0:x1])
+        gc = _to_gray(c[y0:y1, x0:x1])
+    except ValueError:
+        return None
+    gp = gp - float(gp.mean())
+    gc = gc - float(gc.mean())
+    if float(np.std(gp)) < 1e-9 or float(np.std(gc)) < 1e-9:
+        return {"dx": 0, "dy": 0, "confidence": 0.0}
+
+    # Phase correlation: cur * conj(prev) gives a peak at +shift in the
+    # content-displacement direction.
+    fp = np.fft.fft2(gp)
+    fc = np.fft.fft2(gc)
+    cross = fc * np.conj(fp)
+    mag = np.abs(cross)
+    cross = np.where(mag > 1e-12, cross / np.maximum(mag, 1e-12), 0.0)
+    corr = np.fft.ifft2(cross).real
+    shifted = np.fft.fftshift(corr)
+    height, width = shifted.shape
+    shift_y = np.arange(height, dtype=np.int64) - height // 2
+    shift_x = np.arange(width, dtype=np.int64) - width // 2
+    mask = (np.abs(shift_y)[:, None] <= max_shift) & (
+        np.abs(shift_x)[None, :] <= max_shift
+    )
+    if not mask.any():
+        return {"dx": 0, "dy": 0, "confidence": 0.0}
+    masked = np.where(mask, shifted, -np.inf)
+    flat = int(np.argmax(masked))
+    py, px = divmod(flat, width)
+    dx = int(shift_x[px])
+    dy = int(shift_y[py])
+    peak = float(shifted[py, px])
+
+    # Second highest correlation outside a 5x5 neighbourhood of the peak.
+    other_mask = mask.copy()
+    other_mask[
+        max(0, py - 2) : min(height, py + 3),
+        max(0, px - 2) : min(width, px + 3),
+    ] = False
+    if other_mask.any():
+        second = float(np.max(np.where(other_mask, shifted, -np.inf)))
+    else:
+        second = 0.0
+    peak_strength = float(min(1.0, max(0.0, peak)))
+    if peak > 1e-9:
+        exclusivity = float(min(1.0, max(0.0, (peak - second) / peak)))
+    else:
+        exclusivity = 0.0
+    confidence = round(peak_strength * exclusivity, 4)
+    return {"dx": dx, "dy": dy, "confidence": confidence}
+
+
+def cell_colors(frame, rect, cols, rows, inset=0.3):
+    """Median RGB per cell over ``rect=(x0, y0, x1, y1)``.
+
+    Returns a float64 array shaped ``(rows, cols, 3)``.  Each cell is split
+    into an equal grid like :func:`sample_grid`, then ``inset`` of the cell
+    width and height is trimmed from every side (``inset=0.3`` keeps the
+    central 40% band) before taking the per-channel median.  This avoids cell
+    borders and glyph strokes dominating the reading.  Empty cells are 0.
+    """
+    frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError("frame must be an HxWx3 RGB array")
+    cols, rows = _validate_grid(cols, rows)
+    try:
+        inset_f = float(inset)
+    except (TypeError, ValueError):
+        raise ValueError("inset must be a number between 0 and 0.5") from None
+    if not math.isfinite(inset_f) or inset_f < 0.0 or inset_f > 0.5:
+        raise ValueError("inset must be between 0 and 0.5")
+    out = np.zeros((rows, cols, 3), dtype=np.float64)
+    frame_h, frame_w = frame.shape[:2]
+    x0, y0, x1, y1 = _clip_region((frame_h, frame_w), rect)
+    if x1 <= x0 or y1 <= y0:
+        return out
+    roi = frame[y0:y1, x0:x1, :3]
+    height, width = roi.shape[:2]
+    xs = _cell_edges(width, cols)
+    ys = _cell_edges(height, rows)
+    for r in range(rows):
+        cy0 = int(ys[r])
+        cy1 = int(ys[r + 1])
+        ch = cy1 - cy0
+        if ch <= 0:
+            continue
+        pady = int(ch * inset_f)
+        iy0 = cy0 + pady
+        iy1 = cy1 - pady
+        if iy1 <= iy0:
+            iy0 = cy0 + (ch - 1) // 2
+            iy1 = iy0 + 1
+        for c in range(cols):
+            cx0 = int(xs[c])
+            cx1 = int(xs[c + 1])
+            cw = cx1 - cx0
+            if cw <= 0:
+                continue
+            padx = int(cw * inset_f)
+            ix0 = cx0 + padx
+            ix1 = cx1 - padx
+            if ix1 <= ix0:
+                ix0 = cx0 + (cw - 1) // 2
+                ix1 = ix0 + 1
+            patch = roi[iy0:iy1, ix0:ix1, :3]
+            if patch.size:
+                out[r, c] = np.median(patch.reshape(-1, 3), axis=0)
+    return out
 
 
 def sample_grid(frame, rect, cols, rows):

@@ -263,6 +263,15 @@ class WindowsBackend:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
             return
+        if e.kind == "mouse_relative":
+            # Raw relative motion (MOUSEEVENTF_MOVE without ABSOLUTE): pointer-lock
+            # games consume dx/dy directly and never warp the desktop cursor.
+            dx = int(round(float(e.dx or 0)))
+            dy = int(round(float(e.dy or 0)))
+            if dx == 0 and dy == 0:
+                return
+            self._dispatch([_mouse_input(MOUSEEVENTF_MOVE, dx, dy)])
+            return
         if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
             if e.kind == "mouse_down" and e.x is not None and e.y is not None:
                 if e.button not in BUTTON_DOWN:
