@@ -137,6 +137,220 @@ def _new_browser_session():
     return BrowserSession()
 
 
+_STATE_SNAPSHOT_MAX_CHARS = 3000
+_CHECKPOINTS_MAX_CHARS = 2000
+_CHECKPOINT_MAX_ITEMS = 32
+_CHECKPOINT_MAX_STR = 240
+
+
+def _snapshot_json_safe(value: Any, *, depth: int = 0) -> Any:
+    """Coerce a controller state snapshot into a bounded JSON-safe value."""
+    if depth > 8:
+        try:
+            return str(value)[:200]
+        except Exception:
+            return "<unserializable>"
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 128:
+                break
+            try:
+                key_text = str(key)[:128]
+            except Exception:
+                key_text = f"key{index}"
+            try:
+                out[key_text] = _snapshot_json_safe(item, depth=depth + 1)
+            except Exception:
+                out[key_text] = "<unserializable>"
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_json_safe(item, depth=depth + 1) for item in list(value)[:128]]
+    try:
+        return str(value)[:2000]
+    except Exception:
+        return "<unserializable>"
+
+
+def state_snapshot_view(
+    raw: Any, *, max_chars: int = _STATE_SNAPSHOT_MAX_CHARS
+) -> tuple[str, Any]:
+    """Return ``(display_text, details_value)`` for a controller state snapshot.
+
+    Missing/empty/invalid snapshots yield ``("", None)``. Valid snapshots are
+    rendered as compact JSON and truncated to roughly ``max_chars`` characters
+    so calibrated controller probe constants stay visible without bloating the
+    model context.
+    """
+    if raw is None:
+        return "", None
+    value = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return "", None
+        try:
+            value = json.loads(text)
+        except Exception:
+            value = text
+    try:
+        safe = _snapshot_json_safe(value)
+        rendered = json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return "", None
+    if len(rendered) <= max_chars:
+        return rendered, safe
+    suffix = "… [truncated]"
+    limit = max(1, int(max_chars))
+    if limit > len(suffix):
+        clipped = rendered[: limit - len(suffix)] + suffix
+    else:
+        clipped = rendered[:limit]
+    return clipped, clipped
+
+
+def _bounded_checkpoint(value: Any, *, depth: int = 0) -> Any:
+    """Bound one checkpoint value so details stay small and JSON-safe."""
+    if depth > 4:
+        return "<...>"
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        if len(text) <= _CHECKPOINT_MAX_STR:
+            return text
+        return text[: _CHECKPOINT_MAX_STR - 1] + "…"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 16:
+                break
+            try:
+                key_text = str(key)[:64]
+            except Exception:
+                key_text = f"key{index}"
+            out[key_text] = _bounded_checkpoint(item, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_bounded_checkpoint(item, depth=depth + 1) for item in list(value)[:16]]
+    try:
+        return _bounded_checkpoint(str(value), depth=depth + 1)
+    except Exception:
+        return "<unserializable>"
+
+
+def checkpoints_view(
+    raw: Any, *, max_chars: int = _CHECKPOINTS_MAX_CHARS
+) -> tuple[str, Any]:
+    """Return ``(display_text, details_value)`` for controller checkpoints.
+
+    Only a list of strings/dicts is accepted; missing or malformed values are
+    ignored so an older/invalid worker result never breaks the tool reply.
+    """
+    if not isinstance(raw, list) or not raw:
+        return "", None
+    items: list[Any] = []
+    for item in raw[:_CHECKPOINT_MAX_ITEMS]:
+        if isinstance(item, str):
+            text = " ".join(item.split())
+            if text:
+                items.append(_bounded_checkpoint(text))
+        elif isinstance(item, dict):
+            if item:
+                items.append(_bounded_checkpoint(item))
+    if not items:
+        return "", None
+    parts: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            parts.append(item)
+        else:
+            try:
+                parts.append(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+            except Exception:
+                parts.append("<unserializable>")
+    rendered = " | ".join(parts)
+    limit = max(1, int(max_chars))
+    if len(rendered) <= limit:
+        return rendered, items
+    suffix = "… [truncated]"
+    if limit > len(suffix):
+        clipped = rendered[: limit - len(suffix)] + suffix
+    else:
+        clipped = rendered[:limit]
+    return clipped, clipped
+
+
+def controller_focus_preflight_error(
+    foreground: Any,
+    *,
+    owner_pid: Any = None,
+    shared_browser_pids: Any = (),
+) -> str | None:
+    """Return an actionable error if AirDrive's own window owns focus.
+
+    Pure/testable: compares the foreground window PID/flags against the
+    AirDrive owner PID while allowing a shared game browser window. Returns
+    ``None`` when controller input may proceed.
+    """
+    if not isinstance(foreground, dict):
+        return None
+    try:
+        owner = int(owner_pid if owner_pid is not None else os.getpid())
+    except (TypeError, ValueError):
+        owner = os.getpid()
+    if owner <= 0:
+        return None
+    allowed: set[int] = set()
+    raw_pids = shared_browser_pids or ()
+    if isinstance(raw_pids, (int, float, str)):
+        raw_pids = (raw_pids,)
+    try:
+        for raw_pid in raw_pids:
+            try:
+                pid = int(raw_pid or 0)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0:
+                allowed.add(pid)
+    except TypeError:
+        pass
+    try:
+        fg_pid = int(foreground.get("pid") or 0)
+    except (TypeError, ValueError):
+        fg_pid = 0
+    if fg_pid > 0 and fg_pid in allowed:
+        return None
+    own_flag = bool(
+        foreground.get("own")
+        or foreground.get("is_own")
+        or foreground.get("own_window")
+        or foreground.get("self_window")
+    )
+    if not own_flag and not (fg_pid > 0 and fg_pid == owner):
+        return None
+    app = str(foreground.get("app") or foreground.get("process") or "").strip()
+    title = str(foreground.get("title") or "").strip()
+    detail = " — ".join(part for part in (app, title) if part)
+    where = f" ({_short(detail, 100)})" if detail else ""
+    return (
+        f"AirDrive's own window has focus{where}; the target app/game window must be focused "
+        "before desktop_controller runs. Bring the target app/game window to the foreground "
+        "first (AirDrive does not auto-focus it and controller keyboard input is blocked "
+        "while AirDrive has focus), then retry."
+    )
+
+
 @dataclass
 class ControlRef:
     id: str
@@ -493,7 +707,17 @@ def _resolve_step_refs(
 class PiToolHost:
     """Executes one desktop tool call from Pi and returns AgentToolResult fields."""
 
-    def __init__(self, engine, *, executor, killswitch, gate, mode: str, task_text: str):
+    def __init__(
+        self,
+        engine,
+        *,
+        executor,
+        killswitch,
+        gate,
+        mode: str,
+        task_text: str,
+        browser_session: Any = None,
+    ):
         self.engine = engine
         self.executor = executor
         self.killswitch = killswitch
@@ -520,7 +744,8 @@ class PiToolHost:
         self._secure_ctx_active = False
         self._uia_probe_done = False
         self._uia_known_slow = False
-        self._browser: Any = None
+        self._browser: Any = browser_session
+        self._browser_shared = browser_session is not None
         self._dispatch = {
             "desktop_observe": self.desktop_observe,
             "desktop_find_control": self.desktop_find_control,
@@ -2621,12 +2846,146 @@ class PiToolHost:
             settled=True,
         )
 
+    def _existing_browser_for_open(self, target: str) -> tuple[Any, str] | None:
+        """Return (session, validated_url) when desktop_open should reuse an open browser."""
+        lowered = target.strip().lower()
+        if not (lowered.startswith("http://") or lowered.startswith("https://")):
+            return None
+        if not self.live or self.guide:
+            return None
+        session = getattr(self, "_browser", None)
+        if session is None:
+            return None
+        alive = self._browser_alive(session)
+        if not alive:
+            # An idle CDP socket may have dropped while the browser process is
+            # still alive; session.open() reconnects before navigating.
+            proc = getattr(session, "_proc", None)
+            if proc is not None:
+                try:
+                    alive = proc.poll() is None
+                except Exception:
+                    alive = False
+        if not alive:
+            return None
+        from .core import browser as browser_core
+
+        try:
+            url = browser_core.validate_url(target)
+        except browser_core.BrowserError:
+            return None
+        return session, url
+
+    async def _desktop_open_in_browser(
+        self,
+        target: str,
+        url: str,
+        args: dict[str, Any],
+        session: Any,
+    ) -> dict[str, Any]:
+        """Navigate an already-open shared/owned browser instead of the OS browser."""
+        from .core import browser as browser_core
+
+        self._check_alive()
+        self._ensure_mutating()
+        frame = await self._fresh_frame()
+        cmd = self._parse(f"open {quote(target)}", frame)
+        await self._gate(cmd, frame, None)
+        await self._wait_if_paused()
+        self._check_alive()
+        if not self._browser_alive(session):
+            raise ToolError("The open browser session is no longer running.")
+        fresh = await self._fresh_frame()
+        pre = (
+            await self._capture_verify_state(fresh, with_ocr=False)
+            if self.live
+            else None
+        )
+        self.mutated = True
+        started = time.monotonic()
+        try:
+            snap = await asyncio.to_thread(session.open, url, include_image=False)
+        except asyncio.CancelledError:
+            raise
+        except browser_core.BrowserError as exc:
+            raise ToolError(str(exc)) from None
+        except Exception:
+            raise ToolError("Could not open the URL in the browser session.") from None
+        brought = await self._bring_browser_to_front(session)
+        shared = bool(getattr(self, "_browser_shared", False))
+        session_kind = "shared" if shared else "owned"
+        snap_dict = snap if isinstance(snap, dict) else {}
+        title = str(snap_dict.get("title") or "")
+        final_url = str(snap_dict.get("url") or url)
+        extra = ""
+        matched = False
+        live_details: dict[str, Any] = {}
+        if self.live:
+            pre_info = (pre or {}).get("info") if isinstance(pre, dict) else None
+            pre_app = str((pre_info or {}).get("app") or "").strip().casefold()
+            deadline = time.monotonic() + OPEN_FOREGROUND_WAIT_S
+            win: dict[str, Any] = {}
+            while True:
+                self._check_alive()
+                win = self._foreground_info_safe()
+                app_now = str(win.get("app") or "").strip()
+                matched = _open_target_matches(target, win)
+                app_changed = bool(pre_app and app_now and app_now.casefold() != pre_app)
+                if matched or app_changed or brought or time.monotonic() >= deadline:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(OPEN_FOREGROUND_POLL_S, remaining))
+            elapsed_s = time.monotonic() - started
+            app = str(win.get("app") or "unknown")
+            fg_title = str(win.get("title") or "no title")
+            live_details = {
+                "elapsed_ms": round(elapsed_s * 1000.0, 1),
+                "foreground": {"app": win.get("app"), "title": win.get("title")},
+                "matched_target": bool(matched),
+                "session": session_kind,
+                "url": final_url,
+                "title": title,
+                "brought_to_front": bool(brought),
+            }
+            where = "shared game browser" if shared else "open browser"
+            extra = (
+                f" Foreground now: {app} ({fg_title}); navigated the {where} session in "
+                f"{elapsed_s * 1000.0:.0f} ms."
+            )
+            settled = bool(matched or app_changed or brought)
+        else:
+            settled = False
+        summary = f"Opened {_short(target, 30)}"
+        self.last_summary = summary
+        where = "shared game browser" if shared else "open browser"
+        result = {
+            "text": f"{summary} in the {where}.{extra}",
+            "details": {
+                "target": target,
+                "url": final_url,
+                "title": title,
+                "live": self.live,
+                "session": session_kind,
+                **live_details,
+            },
+            "isError": False,
+        }
+        return await self._finish_mutation(
+            "desktop_open", args, result, pre, settled=settled
+        )
+
     async def desktop_open(self, args: dict[str, Any]) -> dict[str, Any]:
         target = str(args.get("target") or "").strip()
         if not target:
             raise ToolError("target is required.")
         if len(target) > 200:
             raise ToolError("target is too long (200 characters max).")
+        existing = self._existing_browser_for_open(target)
+        if existing is not None:
+            session, url = existing
+            return await self._desktop_open_in_browser(target, url, args, session)
         frame = await self._fresh_frame()
         cmd = self._parse(f"open {quote(target)}", frame)
         _, pre = await self._mutate(cmd, frame, None)
@@ -3062,6 +3421,13 @@ class PiToolHost:
         if not isinstance(include_image, bool):
             include_image = True
         description = str(args.get("description") or "").strip()[:120]
+        preflight_error = controller_focus_preflight_error(
+            self._foreground_info_safe(),
+            owner_pid=os.getpid(),
+            shared_browser_pids=self._shared_browser_pids(),
+        )
+        if preflight_error:
+            raise ToolError(preflight_error)
         frame = await self._fresh_frame()
         disp = getattr(self.engine, "display", None) or getattr(frame, "display", None)
         if disp is not None:
@@ -3271,6 +3637,12 @@ class PiToolHost:
                 f"backend={stats.get('backend', '?')}, "
                 f"screen_changes={stats.get('screen_changes', '?')}."
             )
+        snapshot_text, snapshot_detail = state_snapshot_view(outcome.get("state_snapshot"))
+        if snapshot_text:
+            lines.append("State snapshot: " + snapshot_text)
+        checkpoints_text, checkpoints_detail = checkpoints_view(outcome.get("checkpoints"))
+        if checkpoints_text:
+            lines.append("Checkpoints: " + checkpoints_text)
         result_text = str(outcome.get("result") or "").strip()
         if result_text:
             lines.append("Result: " + result_text[:2_000])
@@ -3334,6 +3706,8 @@ class PiToolHost:
                 "stats": stats,
                 "input_events": events if isinstance(events, list) else [],
                 "state_keys": list(outcome.get("state_keys") or []),
+                "state_snapshot": snapshot_detail,
+                "checkpoints": checkpoints_detail,
                 "exit_code": outcome.get("exit_code"),
                 "timed_out": bool(outcome.get("timed_out")),
                 "description": description,
@@ -3370,30 +3744,78 @@ class PiToolHost:
                 return False
         return bool(running)
 
-    def _close_browser_sync(self) -> None:
-        session = getattr(self, "_browser", None)
-        self._browser = None
+    def _close_owned_browser(self, session: Any) -> None:
         if session is not None:
             try:
                 session.close()
             except Exception:
                 pass
 
+    def _close_browser_sync(self) -> None:
+        session = getattr(self, "_browser", None)
+        shared = bool(getattr(self, "_browser_shared", False))
+        self._browser = None
+        self._browser_shared = False
+        if not shared:
+            self._close_owned_browser(session)
+
     def close_browser_sync(self) -> None:
         """Public synchronous cleanup hook (engine/app shutdown)."""
         self._close_browser_sync()
 
     async def close_browser(self) -> None:
-        """Close any browser session opened by this task host (idempotent)."""
+        """Detach a shared browser session, or close a task-owned one (idempotent)."""
         session = getattr(self, "_browser", None)
+        shared = bool(getattr(self, "_browser_shared", False))
         self._browser = None
-        if session is not None:
+        self._browser_shared = False
+        if session is not None and not shared:
             try:
                 await asyncio.to_thread(session.close)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 pass
+
+    def _shared_browser_pids(self) -> tuple[int, ...]:
+        """PIDs of any shared game browser this host may legitimately be focused on."""
+        pids: list[int] = []
+        candidates = [getattr(self, "_browser", None)]
+        try:
+            candidates.append(getattr(self.engine, "_shared_game_browser", None))
+        except Exception:
+            pass
+        for session in candidates:
+            if session is None:
+                continue
+            try:
+                raw = getattr(session, "pid", None)
+                if callable(raw):
+                    raw = raw()
+            except Exception:
+                raw = None
+            try:
+                pid = int(raw or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            if pid > 0 and pid not in pids:
+                pids.append(pid)
+        return tuple(pids)
+
+    @staticmethod
+    async def _bring_browser_to_front(session: Any) -> bool:
+        fn = getattr(session, "bring_to_front", None)
+        if not callable(fn):
+            return False
+        try:
+            result = await asyncio.to_thread(fn)
+            if hasattr(result, "__await__"):
+                result = await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        return bool(result) if result is not None else True
 
     @staticmethod
     def _browser_number(value: Any, name: str) -> float:
@@ -3675,11 +4097,27 @@ class PiToolHost:
 
         if action == "close":
             session = self._browser
+            shared = bool(getattr(self, "_browser_shared", False))
             self._browser = None
+            self._browser_shared = False
             if session is None:
                 return {
                     "text": "No browser was open; nothing to close.",
                     "details": {"ok": True, "action": "close", "running": False, "closed": False},
+                    "isError": False,
+                }
+            if shared:
+                running = self._browser_alive(session)
+                self.last_summary = "Detached from the shared game browser"
+                return {
+                    "text": "Detached from the shared game browser; the window was left running.",
+                    "details": {
+                        "ok": True,
+                        "action": "close",
+                        "running": running,
+                        "closed": False,
+                        "detached": True,
+                    },
                     "isError": False,
                 }
             try:
@@ -3700,9 +4138,11 @@ class PiToolHost:
                 if session is None:
                     session = _new_browser_session()
                     self._browser = session
+                    self._browser_shared = False
                 snap = await asyncio.to_thread(
                     session.open, plan.get("url"), include_image=include_image
                 )
+                await self._bring_browser_to_front(session)
             elif action == "navigate":
                 snap = await asyncio.to_thread(
                     session.navigate, plan.get("url"), include_image=include_image
@@ -3740,7 +4180,11 @@ class PiToolHost:
         except asyncio.CancelledError:
             raise
         except browser_core.BrowserError as exc:
-            if self._browser is session and not self._browser_alive(session):
+            if (
+                self._browser is session
+                and not getattr(self, "_browser_shared", False)
+                and not self._browser_alive(session)
+            ):
                 self._browser = None
             raise ToolError(str(exc)) from None
         except Exception:
@@ -3904,11 +4348,24 @@ class PiToolHost:
                 raise ToolError(f"step {i}: nested desktop_sequence is not allowed.")
             if tool not in self._dispatch:
                 raise ToolError(f"step {i}: Unknown tool: {tool}")
-            step_args = step.get("args")
-            if step_args is None:
-                step_args = {}
-            if not isinstance(step_args, dict):
+            raw_args = step.get("args")
+            if raw_args is not None and not isinstance(raw_args, dict):
                 raise ToolError(f"step {i} ({tool}): args must be an object.")
+            extras = {
+                key: value
+                for key, value in step.items()
+                if key not in ("tool", "args")
+            }
+            step_args: dict[str, Any] = (
+                copy.deepcopy(raw_args) if isinstance(raw_args, dict) else {}
+            )
+            for key, value in extras.items():
+                if key in step_args:
+                    raise ToolError(
+                        f"step {i} ({tool}): argument {key!r} is provided both in 'args' and "
+                        "as a flattened step field; keep it in only one place."
+                    )
+                step_args[key] = copy.deepcopy(value)
             try:
                 _validate_step_refs(step_args, step_index=i)
             except ToolError as exc:

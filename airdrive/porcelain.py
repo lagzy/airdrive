@@ -1741,6 +1741,7 @@ class SettingsDialog(QDialog):
         self.setModal(False)
         self.setFixedWidth(DIALOG_CARD_W + 2 * DIALOG_SHADOW)
         self._drag_offset: QPoint | None = None
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -2086,11 +2087,14 @@ class SettingsDialog(QDialog):
         self._capture_timer.stop()
         super().hideEvent(event)
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -2157,6 +2161,7 @@ class HistoryDialog(QDialog):
         self._history: list[dict[str, str]] = []
         self.row_widgets: list[QWidget] = []
         self.rerun_buttons: list[QPushButton] = []
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -2419,11 +2424,14 @@ class HistoryDialog(QDialog):
         self._capture_timer.stop()
         super().hideEvent(event)
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -2568,7 +2576,8 @@ def _input_device_choices() -> list[tuple[str, str]]:
 class _FadeGhost(QWidget):
     """Short-lived snapshot used to fade a hidden panel without blocking it."""
 
-    def __init__(self, pixmap: QPixmap, geometry: QRect, duration_ms: int = 120) -> None:
+    def __init__(self, pixmap: QPixmap, geometry: QRect, duration_ms: int = 120,
+                 *, capture_hidden: bool = False) -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -2585,12 +2594,17 @@ class _FadeGhost(QWidget):
         self._duration_ms = max(40, int(duration_ms))
         self._started = time.monotonic()
         self._opacity = 1.0
+        self._capture_hidden = bool(capture_hidden)
         self.setGeometry(geometry)
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
 
     def start(self) -> None:
+        try:
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
+        except Exception:
+            pass
         self.show()
         self._timer.start()
 
@@ -2682,6 +2696,7 @@ class AskPanel(QWidget):
         self._reveal_anim = False
         self._target_panel_pos: QPoint | None = None
         self._fade_ghost: _FadeGhost | None = None
+        self._capture_hidden = False
 
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
@@ -3053,11 +3068,14 @@ class AskPanel(QWidget):
         if self._orb_rect is not None:
             self.reposition_under(self._orb_rect)
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -3464,13 +3482,10 @@ class AskPanel(QWidget):
         if pixmap.isNull():
             return
         try:
-            ghost = _FadeGhost(pixmap, QRect(self.geometry()))
+            ghost = _FadeGhost(
+                pixmap, QRect(self.geometry()), capture_hidden=self._capture_hidden
+            )
             self._fade_ghost = ghost
-            if not theme.capture_visible():
-                try:
-                    theme.exclude_from_capture(int(ghost.winId()))
-                except Exception:
-                    pass
             ghost.start()
         except Exception:
             self._fade_ghost = None
@@ -3891,6 +3906,7 @@ class ControlCapsule(QWidget):
         self._anim = QTimer(self)
         self._anim.setInterval(33)
         self._anim.timeout.connect(self._tick)
+        self._capture_hidden = False
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(5000)
         self._capture_timer.timeout.connect(self._apply_capture_exclusion)
@@ -3995,11 +4011,14 @@ class ControlCapsule(QWidget):
         self._geo_anim_active = False
         super().hideEvent(event)
 
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Force capture exclusion on/off (bypasses the env gate when on)."""
+        self._capture_hidden = bool(hidden)
+        self._apply_capture_exclusion()
+
     def _apply_capture_exclusion(self) -> None:
-        if theme.capture_visible():
-            return
         try:
-            theme.exclude_from_capture(int(self.winId()))
+            theme.sync_widget_capture_exclusion(self, forced=self._capture_hidden)
         except Exception:
             pass
 
@@ -4535,6 +4554,8 @@ class AirDriveUi(QObject):
         self.capsule = self.subtitles
         self._dialog: SettingsDialog | None = None
         self._history_dialog: HistoryDialog | None = None
+        self._overlay: Any | None = None
+        self._capture_hidden = False
         self._history: list[dict[str, Any]] = []
         self._paused = False
         self._onboarding_shown = False
@@ -4611,6 +4632,46 @@ class AirDriveUi(QObject):
             ):
                 orb.setBottom(cg.bottom())
         return orb
+
+    # -- capture exclusion -------------------------------------------------
+    def set_overlay(self, overlay: Any | None) -> None:
+        """Register the full-screen overlay so capture hiding includes it."""
+        self._overlay = overlay
+        if overlay is not None and self._capture_hidden:
+            self._apply_overlay_capture_hidden(True)
+
+    def _apply_overlay_capture_hidden(self, hidden: bool) -> None:
+        overlay = getattr(self, "_overlay", None)
+        if overlay is None:
+            return
+        fn = getattr(overlay, "set_capture_excluded", None)
+        if callable(fn):
+            try:
+                fn(bool(hidden))
+            except Exception:
+                pass
+
+    def set_capture_hidden(self, hidden: bool) -> None:
+        """Hide all AirDrive UI from capture while controllers share frames.
+
+        Idempotent; queued from the engine thread via
+        ``Bridge.capture_hidden_changed``. Restores the normal launch policy
+        when ``hidden`` is False. Never hides windows from the local user.
+        """
+        hidden = bool(hidden)
+        self._capture_hidden = hidden
+        targets = [self.orb, self.panel, self.subtitles]
+        for dlg in (self._dialog, self._history_dialog):
+            if dlg is not None:
+                targets.append(dlg)
+        for target in targets:
+            fn = getattr(target, "set_capture_hidden", None)
+            if callable(fn):
+                try:
+                    fn(hidden)
+                except Exception:
+                    pass
+        self._apply_overlay_capture_hidden(hidden)
 
     # -- window management ------------------------------------------------
     def show(self) -> None:
@@ -4718,6 +4779,12 @@ class AirDriveUi(QObject):
             dlg.set_settings(self._settings)
             dlg._fit()
             self._place_dialog(dlg)
+        setter = getattr(dlg, "set_capture_hidden", None)
+        if callable(setter):
+            try:
+                setter(self._capture_hidden)
+            except Exception:
+                pass
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -4748,6 +4815,12 @@ class AirDriveUi(QObject):
         dlg._fit()
         if not dlg.isVisible():
             self._place_dialog(dlg)
+        setter = getattr(dlg, "set_capture_hidden", None)
+        if callable(setter):
+            try:
+                setter(self._capture_hidden)
+            except Exception:
+                pass
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
