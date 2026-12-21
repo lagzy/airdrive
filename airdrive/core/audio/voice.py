@@ -49,6 +49,10 @@ INTENT_COMPLETE = dq.Question(
 )
 
 _JUDGE_GRACE_S = 1.2  # wait for an in-flight partial verdict before finalizing
+# Spend guard for partial verdicts: the same transcript is judged once per
+# utterance, and changed transcripts wait at least this long between calls.
+# The normal partial cadence (1 s) is far above it, so responsiveness is kept.
+_PARTIAL_DECIDE_MIN_INTERVAL_S = 0.25
 
 # Monotonic across pipelines too: the long-lived loopback server orders
 # stale partials per utterance_id by partial_seq, and a reopened microphone
@@ -247,6 +251,19 @@ class VoicePipeline:
     # stopped the task). Final handling matters for slow cloud STT (MiMo),
     # where a short "stop" often has only a late partial or final transcript.
     fast_stop: Callable[[str], bool] | None = None
+    _partial_verdict_cache: dict[str, tuple[float | None, float | None, float]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _last_partial_verdict: tuple[float | None, float | None, float] | None = field(
+        default=None, init=False, repr=False
+    )
+    _partial_verdict_at: float = field(default=0.0, init=False, repr=False)
+
+    def _reset_partial_verdict_cache(self) -> None:
+        self._partial_verdict_cache.clear()
+        self._last_partial_verdict = None
+        self._partial_verdict_at = 0.0
+
     def _next_partial_seq(self) -> int:
         return next(_PARTIAL_SEQ)
 
@@ -359,6 +376,15 @@ class VoicePipeline:
         """P(addressed) and P(intent_complete) for a partial transcript."""
         if self.decider is None:
             return 1.0, 1.0, 0.0
+        cached = self._partial_verdict_cache.get(text)
+        if cached is not None:
+            return cached[0], cached[1], 0.0
+        now = time.monotonic()
+        if (
+            self._last_partial_verdict is not None
+            and now - self._partial_verdict_at < _PARTIAL_DECIDE_MIN_INTERVAL_S
+        ):
+            return self._last_partial_verdict[0], self._last_partial_verdict[1], 0.0
         t0 = time.perf_counter()
         try:
             async with asyncio.timeout(5.0):
@@ -366,11 +392,15 @@ class VoicePipeline:
                     [dq.addressed_to_agent(), INTENT_COMPLETE], text=text
                 )
             by_name = {a.name: a.probability for a in answers if a.probability is not None}
-            return (
+            verdict = (
                 by_name.get("addressed_to_agent"),
                 by_name.get("intent_complete"),
                 (time.perf_counter() - t0) * 1000,
             )
+            self._partial_verdict_cache[text] = verdict
+            self._last_partial_verdict = verdict
+            self._partial_verdict_at = time.monotonic()
+            return verdict
         except Exception:
             return None, None, (time.perf_counter() - t0) * 1000
 
@@ -862,6 +892,7 @@ class VoicePipeline:
                         accept_partials = True
                         last_partial = time.monotonic()
                         partial_seen = 0
+                        self._reset_partial_verdict_cache()
                     elif ev.kind == "speech":
                         if early is not None and not fed:
                             early.feed(pcm, ev.pcm)

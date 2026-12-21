@@ -877,6 +877,7 @@ class PiHarness:
         self._run_future: asyncio.Future | None = None
         self._watch_task: asyncio.Task | None = None
         self._stop_wait_task: asyncio.Task | None = None
+        self._prewarm_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self._steer_records: dict[asyncio.Task, dict[str, Any]] = {}
         self._late_utterances: list[str] = []
@@ -1171,49 +1172,48 @@ class PiHarness:
                     f"{label} rules:",
                     "- Start with the clearest safe, reversible step.",
                     "- The newest user correction is authoritative; adjust immediately.",
-                    "- Batch known-safe actions with desktop_sequence when the sequence is clear; it returns a final "
-                    "screenshot, so inspect that instead of making an extra desktop_observe turn.",
-                    "- Verify the result after navigation, sending, deleting, payments, or dismissing dialogs; mutating "
-                    "action results include a fresh post-action screenshot you can inspect directly.",
-                    "- Prefer desktop_find_control/control_id for named controls; use x/y from the current screenshot only when the target is unambiguous.",
+                    "- Batch known-safe dependent actions with desktop_sequence (e.g. click + desktop_wait + click/type); inspect its final screenshot instead of another desktop_observe turn. Mutating results already include a post-action screenshot; never add desktop_observe just to see it, and never spend a standalone desktop_wait turn when the next step is known — fold waits into desktop_sequence or desktop_controller.",
+                    "- Verify the result after navigation, sending, deleting, payments, or dismissing dialogs; if unverified or unclear, call desktop_verify or desktop_observe before retrying.",
+                    "- Prefer desktop_find_control/control_id for named controls; click x/y from the fresh screenshot directly only when the target is unambiguous.",
                 ]
             )
+            if mode == "drive":
+                lines.append(
+                    "- Minimize turns: desktop_open returns a fresh screenshot — act from it (or one desktop_controller "
+                    "run for games/interactive apps) instead of open→observe→find_control→click→wait turns."
+                )
             if mode == "drive":
                 lines.append(
                     "- For fast, real-time or repetitive control (games, drawing, sliders, drag/drop, scrolling, "
                     "multi-step keys) use desktop_controller: a Python def run(api): ... loop in a persistent warm "
                     "headless worker with shared live screen frames (~15-30 fps), no file/OS/network access. Prefer ONE "
                     "compact closed-loop script (~60 lines) calibrating from live pixels; never hardcode stale screen "
-                    "coordinates. Focus the target first (keyboard is skipped while AirDrive has focus). Handle any "
-                    "start/play/continue/game-over/menu prompt inside the script — for time-sensitive games do NOT click "
-                    "Play in a separate model turn; start/restart inside the controller and track immediately. Verify the "
+                    "coordinates. Focus the target first (keyboard is skipped while AirDrive has focus). Include the "
+                    "start/Play click and any wait inside ONE controller run. Handle any "
+                    "start/play/continue/game-over/menu prompt inside the script — do NOT click Play in a separate model "
+                    "turn; start/restart inside the controller and track immediately. Verify the "
                     "first action changed the screen; call api.finish(...) at goal/win, missing state, unstable tracking, "
                     "or no progress. A run that sent input with no screen change for ~6s is auto-stopped as stalled. "
                     "Validate new logic with a 10-15s run (inspect Telemetry/Logs/Inputs/final screenshot), then up to "
-                    "90s; reuse your controller shape on retries. Do not drag the target window unless a control is "
-                    "unreachable. All listed api methods exist (no hasattr/getattr probing). Never target AirDrive's own "
-                    "orb/menu/Stop. Controller API: next_frame, wait_change, grab/grab_roi, find_color, color_mask, "
+                    "90s; reuse your controller shape on retries. Never target AirDrive's own orb/menu/Stop. "
+                    "Controller API: next_frame, wait_change, grab/grab_roi, find_color, color_mask, "
                     "components, top_colors, diff, motion_components, sample_grid, cell_fractions, detect_grid, bfs, "
                     "match_template, key_down/key_up/release_keys, mouse_down/mouse_up, move(duration_ms), press, click, "
                     "drag, scroll, type_text, api.state persists across controller calls, stats, log, finish."
                 )
                 lines.append(
                     "- Closed-loop input: after acting wait for fresh state with api.next_frame(timeout_ms=...) or "
-                    "frame, changed = api.wait_change(prev_frame, region=..., timeout_ms=...); loop with those rather "
-                    "than repeated grab(), and never spam inputs on stale frames. Hold continuous movement with "
-                    "api.key_down(key)/api.key_up(key), call api.release_keys() before returning (held input "
-                    "auto-releases on exit); use api.press only for discrete state changes with a short debounce — never "
-                    "flip directions every frame. For drawing/drags hold api.mouse_down(x, y), move with "
-                    "api.move(..., duration_ms=...), then api.mouse_up(); buttons auto-release on exit. Track moving "
-                    "targets with api.motion_components(prev, cur, region=...) or api.diff; keep the previous input "
-                    "briefly when tracking is ambiguous. Shared frames are fresh (~15-30 fps): jumps are real motion or "
-                    "a reset, not stale capture."
+                    "frame, changed = api.wait_change(prev_frame, region=..., timeout_ms=...); never spam inputs on "
+                    "stale frames. Hold continuous movement with api.key_down(key)/api.key_up(key), call "
+                    "api.release_keys() before returning (held input auto-releases on exit); use api.press only for "
+                    "discrete state changes with a short debounce — never flip directions every frame. For "
+                    "drawing/drags hold api.mouse_down(x, y), move with api.move(..., duration_ms=...), then "
+                    "api.mouse_up(); buttons auto-release on exit. Track moving targets with "
+                    "api.motion_components(prev, cur, region=...) or api.diff."
                 )
                 lines.append(
                     "- If the first action does not change the screen or state stops changing, log it and exit early. "
-                    "Optional grid/board helpers: api.detect_grid, api.cell_fractions, api.bfs (blocked is [y][x], "
-                    "row-first); derive regions/colors from live pixels and pass region= to vision helpers. Never "
-                    "target AirDrive's own orb, menu or Stop."
+                    "Grid/board helpers: api.detect_grid, api.cell_fractions, api.bfs (blocked is [y][x], row-first)."
                 )
                 lines.append(
                     "- Fast web work: desktop_browser in an isolated ephemeral Chrome/Edge; observe/click/type/key/"
@@ -1343,6 +1343,74 @@ class PiHarness:
             if parts:
                 out.append(f"  rgb=({int(rgb[0])},{int(rgb[1])},{int(rgb[2])}) {frac:.1f}% " + "; ".join(parts))
         return out if len(out) > 1 else []
+
+    async def _prewarm_runtime(self, frame: Any = None) -> None:
+        """Warm OCR/UIA/controller services while the first model turn runs."""
+        engine = self.engine
+        tasks: list[asyncio.Task] = []
+
+        def _spawn(outcome: Any, label: str) -> None:
+            if hasattr(outcome, "__await__"):
+                try:
+                    tasks.append(asyncio.create_task(outcome, name=label))
+                except Exception:
+                    try:
+                        outcome.close()
+                    except Exception:
+                        pass
+
+        for name in ("_ensure_ocr_service_async", "_ensure_uia_service_async"):
+            fn = getattr(engine, name, None)
+            if not callable(fn):
+                continue
+            try:
+                _spawn(fn(), f"airdrive-prewarm-{name.strip('_')}")
+            except Exception:
+                pass
+        read_ocr = getattr(engine, "_read_ocr", None)
+        if frame is not None and callable(read_ocr):
+            try:
+                _spawn(read_ocr(frame), "airdrive-prewarm-ocr-read")
+            except Exception:
+                pass
+        host = self.host
+        probe = getattr(host, "_prewarm_uia_probe", None)
+        if callable(probe):
+            try:
+                _spawn(probe(frame), "airdrive-prewarm-uia-probe")
+            except Exception:
+                pass
+        prewarm = getattr(host, "_prewarm_controller_worker", None)
+        if (
+            callable(prewarm)
+            and str(self.mode or "").strip().lower() == "drive"
+            and getattr(engine, "capturer", None) is not None
+        ):
+            try:
+                _spawn(prewarm(), "airdrive-prewarm-controller")
+            except Exception:
+                pass
+        if not tasks:
+            return
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            raise
+        except Exception:
+            pass
+
+    def _schedule_prewarm(self, frame: Any = None) -> None:
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        try:
+            self._prewarm_task = asyncio.create_task(
+                self._prewarm_runtime(frame), name="airdrive-pi-prewarm"
+            )
+        except Exception:
+            self._prewarm_task = None
 
     async def _frame_image(self) -> tuple[Any, list[dict[str, str]]]:
         try:
@@ -1491,6 +1559,7 @@ class PiHarness:
         self._repeat_count = 0
         _debug(f"task start mode={self.mode} model={self.model} effort={self.effort}")
         frame, images = await self._frame_image()
+        self._schedule_prewarm(frame)
         scene_lines: list[str] = []
         if frame is not None and str(self.mode or "drive").strip().lower() == "drive":
             try:
@@ -1681,6 +1750,15 @@ class PiHarness:
             if self._watch_task is not None and not self._watch_task.done():
                 self._watch_task.cancel()
             self._watch_task = None
+            prewarm_task = self._prewarm_task
+            self._prewarm_task = None
+            if prewarm_task is not None:
+                if not prewarm_task.done():
+                    prewarm_task.cancel()
+                try:
+                    await asyncio.gather(prewarm_task, return_exceptions=True)
+                except Exception:
+                    pass
             if self._stop_wait_task is not None and not self._stop_wait_task.done():
                 self._stop_wait_task.cancel()
             self._stop_wait_task = None

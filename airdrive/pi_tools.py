@@ -40,6 +40,26 @@ VERIFY_SETTLE_S = 0.12
 VERIFY_RETRY_SETTLE_S = 0.18
 OPEN_FOREGROUND_WAIT_S = 2.0
 OPEN_FOREGROUND_POLL_S = 0.05
+# A full UIA snapshot walk can take 2s+ on a large desktop/browser tree. Cap
+# how long tool calls wait for it; OCR is ~15ms warm and covers most targets.
+UIA_CANDIDATE_TIMEOUT_S = 1.0
+UIA_SECURE_TIMEOUT_S = 3.0
+UIA_PROBE_TIMEOUT_S = 0.25
+UIA_SLOW_THRESHOLD_S = 0.45
+UIA_OCR_GRACE_S = 0.12
+# Wait briefly for the capture loop to publish the post-action frame before
+# paying an extra verify/retry settle cycle.
+POST_ACTION_FRAME_WAIT_S = 0.18
+POST_ACTION_FRAME_POLL_S = 0.02
+POST_CONTROLLER_FRAME_WAIT_S = 0.25
+_CONTROLLER_WARM_CODE = 'def run(api):\n    return "warm"\n'
+# Screenshot secure-field redaction scans UIA only when credential context is
+# plausible; typing/coordinate safety checks always scan UIA separately.
+_SECURE_CONTEXT_RE = re.compile(
+    r"(?i)(?:password|passwd|passcode|passphrase|secret|credential|"
+    r"sign[\s_-]?in|log[\s_-]?in|login|security|"
+    r"парол|секрет|авториз|вход|логин|безопасн|учетн|учётн)"
+)
 _SPECULATIVE_ALLOWED = frozenset(
     {
         "desktop_observe",
@@ -495,6 +515,11 @@ class PiToolHost:
         self.mutated = False
         self.limit_check: Any = None
         self._controller_runs = 0
+        self._controller_worker_warmed = False
+        self._secure_ctx_sig: tuple[str, str] | None = None
+        self._secure_ctx_active = False
+        self._uia_probe_done = False
+        self._uia_known_slow = False
         self._browser: Any = None
         self._dispatch = {
             "desktop_observe": self.desktop_observe,
@@ -683,6 +708,232 @@ class PiToolHost:
                 pass
         return out
 
+    @staticmethod
+    def _frame_seq(frame: Any) -> int | None:
+        if frame is None:
+            return None
+        seq = getattr(frame, "seq", None)
+        if seq is None:
+            meta = getattr(frame, "meta", None) or {}
+            seq = meta.get("frame_seq")
+        if seq is None:
+            return None
+        try:
+            return int(seq)
+        except (TypeError, ValueError):
+            return None
+
+    async def _wait_newer_frame(self, before_seq: int, timeout: float):
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        latest = None
+        while True:
+            frame = await self._safe_fresh_frame()
+            if frame is not None:
+                latest = frame
+                seq = self._frame_seq(frame)
+                if seq is not None and seq != before_seq:
+                    return frame
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return latest
+            await asyncio.sleep(min(POST_ACTION_FRAME_POLL_S, remaining))
+
+    async def _wait_frame_after(self, prev_seq: int, timeout: float):
+        """Wait for a ring frame newer than ``prev_seq`` (screenshot guarantee)."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        latest = await self._fresh_frame()
+        if self._frame_seq(latest) != prev_seq:
+            return latest
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return latest
+            await asyncio.sleep(min(POST_ACTION_FRAME_POLL_S, remaining))
+            try:
+                candidate = await self.engine._fresh_frame(min(0.05, POST_ACTION_FRAME_POLL_S))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return latest
+            if candidate is not None:
+                latest = candidate
+                self._last_frame = candidate
+                if self._frame_seq(candidate) != prev_seq:
+                    return candidate
+
+    def _controller_worker_key(self) -> str:
+        return f"airdrive-{os.getpid()}-{id(self.engine)}"
+
+    async def _prewarm_controller_worker(self, timeout_s: float = 12.0) -> bool:
+        """Start the persistent controller worker ahead of the first run."""
+        if self._controller_worker_warmed:
+            return True
+        if getattr(self.engine, "capturer", None) is None:
+            return False
+        config = {
+            "worker_key": self._controller_worker_key(),
+            "seconds": 1,
+            "owner_pid": os.getpid(),
+            "reset_state": False,
+        }
+        try:
+            outcome = await script_runner.run_controller_subprocess(
+                _CONTROLLER_WARM_CODE,
+                config,
+                timeout_s=timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        # A failed warm run (worker unavailable) must not be cached as warm;
+        # the real controller call will retry and surface its own error.
+        if isinstance(outcome, dict) and outcome.get("ok"):
+            self._controller_worker_warmed = True
+            return True
+        return False
+
+    def _secure_scan_context(self, win: dict[str, Any] | None) -> bool:
+        info = win if isinstance(win, dict) else self._foreground_info_safe()
+        sig = (
+            str(info.get("app") or "").strip().casefold(),
+            " ".join(str(info.get("title") or "").split()).casefold(),
+        )
+        if sig != self._secure_ctx_sig:
+            self._secure_ctx_sig = sig
+            self._secure_ctx_active = False
+        if self._secure_ctx_active:
+            return True
+        if _SECURE_CONTEXT_RE.search(self.task_text or ""):
+            self._secure_ctx_active = True
+            return True
+        if _SECURE_CONTEXT_RE.search(f"{sig[0]} {sig[1]}"):
+            self._secure_ctx_active = True
+            return True
+        return False
+
+    def _secure_has_text_rows(self, ocr_res: Any) -> bool:
+        if ocr_res is None or getattr(ocr_res, "empty", True):
+            return False
+        for line in getattr(ocr_res, "lines", ()) or ():
+            try:
+                text = " ".join(str(getattr(line, "text", "") or "").split())
+            except Exception:
+                continue
+            if text and is_secure_control({"text": text, "control_type": "Text"}):
+                return True
+        return False
+
+    async def _secure_rows_for_screenshot(
+        self,
+        frame: Any,
+        *,
+        ocr_res: Any = None,
+        win: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Secure rows for screenshot redaction without a UIA walk on normal screens."""
+        if ocr_res is None:
+            try:
+                ocr_res = await self.engine._read_ocr(frame)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ocr_res = None
+        rows = self._secure_rows_from_lines(
+            getattr(ocr_res, "lines", ()) if ocr_res is not None else ()
+        )
+        info = win if isinstance(win, dict) else self._foreground_info_safe()
+        if self._secure_has_text_rows(ocr_res):
+            self._secure_ctx_sig = (
+                str(info.get("app") or "").strip().casefold(),
+                " ".join(str(info.get("title") or "").split()).casefold(),
+            )
+            self._secure_ctx_active = True
+        secure_ctx = self._secure_scan_context(info)
+        if not secure_ctx and self._uia_known_slow:
+            return rows
+        if win is not None:
+            disp = self._display_tuple(frame)
+            try:
+                fw, fh = int(frame.width), int(frame.height)
+            except Exception:
+                fw = fh = 0
+            all_cands: list[Any] = []
+            query_timeout = (
+                UIA_SECURE_TIMEOUT_S if secure_ctx else UIA_PROBE_TIMEOUT_S
+            )
+            for query in _SECURE_QUERY_TOKENS:
+                started = time.monotonic()
+                try:
+                    cands = await self._uia_candidates(
+                        query,
+                        display=disp,
+                        frame_w=fw,
+                        frame_h=fh,
+                        timeout=query_timeout,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    cands = []
+                all_cands.extend(cands or ())
+                elapsed = time.monotonic() - started
+                # The first query walks the UIA tree and fills the snapshot
+                # cache; if it is slow, don't queue four more slow walks and
+                # remember that ordinary screenshot scans should skip UIA.
+                if elapsed >= query_timeout * 0.9:
+                    if not secure_ctx:
+                        self._uia_known_slow = True
+                    self._uia_probe_done = True
+                    break
+                if elapsed >= UIA_SLOW_THRESHOLD_S and not secure_ctx:
+                    self._uia_known_slow = True
+                    self._uia_probe_done = True
+                    break
+                self._uia_probe_done = True
+            rows.extend(self._secure_rows_from_uia(all_cands))
+        else:
+            if self._uia_known_slow and not secure_ctx:
+                return rows
+            rows.extend(
+                await self._secure_rows_for_frame(frame, ocr_res=ocr_res, include_uia=True)
+            )
+        return rows
+
+    @staticmethod
+    def _secure_rows_from_uia(cands: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for target in cands or ():
+            if not is_secure_control(target):
+                continue
+            try:
+                x = float(getattr(target, "x"))
+                y = float(getattr(target, "y"))
+                w = float(getattr(target, "w"))
+                h = float(getattr(target, "h"))
+            except Exception:
+                continue
+            text = str(getattr(target, "text", "") or "")
+            key = (round(x, 1), round(y, 1), round(w, 1), round(h, 1), text)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "name": text,
+                    "text": text,
+                    "automation_id": str(getattr(target, "automation_id", "") or ""),
+                    "control_type": str(getattr(target, "control_type", "") or ""),
+                    "x": x,
+                    "y": y,
+                    "w": w,
+                    "h": h,
+                    "password": bool(getattr(target, "password", False)),
+                    "source": "uia",
+                }
+            )
+        return out
     def _display_tuple(
         self, frame: Any = None
     ) -> tuple[float, float, float, float]:
@@ -807,7 +1058,39 @@ class PiToolHost:
             svc = fn() if callable(fn) else None
         if svc is None:
             return []
-        return await svc.candidates(query, **kwargs)
+        kwargs.setdefault("timeout", UIA_CANDIDATE_TIMEOUT_S)
+        started = time.monotonic()
+        result = await svc.candidates(query, **kwargs)
+        if time.monotonic() - started >= UIA_SLOW_THRESHOLD_S:
+            self._uia_known_slow = True
+        return result
+
+    async def _prewarm_uia_probe(self, frame: Any = None) -> None:
+        """Probe UIA speed during the first model turn; slow walks are skipped."""
+        if self._uia_probe_done or self._uia_known_slow or frame is None:
+            return
+        self._uia_probe_done = True
+        try:
+            disp = self._display_tuple(frame)
+            fw, fh = int(frame.width), int(frame.height)
+        except Exception:
+            return
+        started = time.monotonic()
+        try:
+            await self._uia_candidates(
+                "password",
+                display=disp,
+                frame_w=fw,
+                frame_h=fh,
+                timeout=UIA_PROBE_TIMEOUT_S,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._uia_probe_done = False
+            return
+        if time.monotonic() - started >= UIA_PROBE_TIMEOUT_S * 0.9:
+            self._uia_known_slow = True
 
     async def _native_ocr(self, frame) -> ocr.OcrResult | None:
         fn = getattr(self.engine, "_read_ocr_native", None)
@@ -1391,17 +1674,35 @@ class PiToolHost:
             if self.dry_run or not self.live:
                 verification = self._run_verify(tool_name, args, None, None, dry_run=True)
             else:
+                waited_new = False
                 if after is None:
                     if not settled:
                         await asyncio.sleep(VERIFY_SETTLE_S)
-                    after = await self._capture_verify_state(
-                        await self._safe_fresh_frame(), with_ocr=ocr
-                    )
+                    post = await self._safe_fresh_frame()
+                    if (
+                        not settled
+                        and post is not None
+                        and getattr(self.engine, "ring", None) is not None
+                        and isinstance(before, dict)
+                    ):
+                        before_seq = self._frame_seq(before.get("frame"))
+                        if before_seq is not None and self._frame_seq(post) == before_seq:
+                            # The capture loop may not have published the
+                            # post-action frame yet; wait briefly for it
+                            # instead of immediately spending the retry settle.
+                            waited_new = True
+                            newer = await self._wait_newer_frame(
+                                before_seq, POST_ACTION_FRAME_WAIT_S
+                            )
+                            if newer is not None:
+                                post = newer
+                    after = await self._capture_verify_state(post, with_ocr=ocr)
                 if isinstance(after, dict):
                     post_frame = after.get("frame")
                 verification = self._run_verify(tool_name, args, before, after, extra=extra)
                 if (
                     not settled
+                    and not waited_new
                     and verification.get("status") != "verified"
                     and not verification.get("changed")
                 ):
@@ -1467,8 +1768,8 @@ class PiToolHost:
         if not isinstance(include_image, bool):
             include_image = True
         res = await self.engine._read_ocr(frame)
-        secure_rows = await self._secure_rows_for_frame(frame, ocr_res=res, include_uia=True)
         win = foreground_window_info()
+        secure_rows = await self._secure_rows_for_screenshot(frame, ocr_res=res, win=win)
         ptr = self.engine._pointer_frame(frame)
         lines: list[str] = []
         seen: set[str] = set()
@@ -1599,18 +1900,56 @@ class PiToolHost:
         limit = max(1, min(12, limit))
         frame = await self._fresh_frame()
         role_norm = role.lower().replace("control", "")
-        uia_cands = await self._uia_candidates(
-            query,
-            display=self._display_tuple(frame),
-            frame_w=int(frame.width),
-            frame_h=int(frame.height),
+        ocr_allowed = not role_norm or role_norm in ("text", "ocr", "label", "any")
+        # Run the slow UIA walk and fast OCR concurrently; when OCR already
+        # found candidates, give UIA only a short grace period instead of
+        # blocking every find on a 2s+ full accessibility tree walk.
+        uia_task = asyncio.create_task(
+            self._uia_candidates(
+                query,
+                display=self._display_tuple(frame),
+                frame_w=int(frame.width),
+                frame_h=int(frame.height),
+                timeout=UIA_CANDIDATE_TIMEOUT_S,
+            )
         )
+        ocr_cands: list[tuple[float, ocr.OcrTarget]] = []
+        try:
+            if ocr_allowed:
+                res = await self.engine._read_ocr(frame)
+                ocr_cands = ocr_candidates(res, query, limit=limit * 2)
+        except BaseException:
+            if not uia_task.done():
+                uia_task.cancel()
+            raise
+        uia_cands: list[Any] = []
+        if ocr_allowed and ocr_cands:
+            done, _ = await asyncio.wait({uia_task}, timeout=UIA_OCR_GRACE_S)
+            if done:
+                try:
+                    uia_cands = list(uia_task.result() or [])
+                except Exception:
+                    uia_cands = []
+            else:
+                uia_task.cancel()
+
+                def _consume(task: asyncio.Task) -> None:
+                    if not task.cancelled():
+                        try:
+                            task.exception()
+                        except Exception:
+                            pass
+
+                uia_task.add_done_callback(_consume)
+        else:
+            try:
+                uia_cands = list(await uia_task or [])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                uia_cands = []
         if role_norm:
             uia_cands = [t for t in uia_cands if role_norm in (t.control_type or "").lower()]
-        ocr_cands: list[tuple[float, ocr.OcrTarget]] = []
-        if not role_norm or role_norm in ("text", "ocr", "label", "any"):
-            res = await self.engine._read_ocr(frame)
-            ocr_cands = ocr_candidates(res, query, limit=limit * 2)
 
         refs: list[ControlRef] = []
         for target in uia_cands:
@@ -2292,6 +2631,7 @@ class PiToolHost:
         cmd = self._parse(f"open {quote(target)}", frame)
         _, pre = await self._mutate(cmd, frame, None)
         extra = ""
+        matched = False
         live_details: dict[str, Any] = {}
         if self.live:
             pre_info = (pre or {}).get("info") if isinstance(pre, dict) else None
@@ -2335,7 +2675,9 @@ class PiToolHost:
             "details": {"target": target, "live": self.live, **live_details},
             "isError": False,
         }
-        return await self._finish_mutation("desktop_open", args, result, pre)
+        return await self._finish_mutation(
+            "desktop_open", args, result, pre, settled=bool(matched)
+        )
 
     async def desktop_draw(self, args: dict[str, Any]) -> dict[str, Any]:
         frame = await self._fresh_frame()
@@ -2749,7 +3091,7 @@ class PiToolHost:
             "display": display_cfg,
             "seconds": seconds,
             "owner_pid": os.getpid(),
-            "worker_key": f"airdrive-{os.getpid()}-{id(self.engine)}",
+            "worker_key": self._controller_worker_key(),
             "reset_state": self._controller_runs == 0,
         }
 
@@ -2757,6 +3099,14 @@ class PiToolHost:
         # engine supports it. This avoids a second DXGI/dxcam consumer and
         # its MSS fallback, keeping controller screen reads at capture speed.
         self._check_alive()
+        prewarm_task: asyncio.Task | None = None
+        if (
+            not self._controller_worker_warmed
+            and getattr(self.engine, "capturer", None) is not None
+        ):
+            prewarm_task = asyncio.create_task(
+                self._prewarm_controller_worker(), name="airdrive-controller-prewarm"
+            )
         shared_token = None
         begin_shared = getattr(self.engine, "begin_controller_capture", None)
         if callable(begin_shared):
@@ -2768,12 +3118,16 @@ class PiToolHost:
                     config["shared_frame_name"] = str(shared["name"])
                     shared_token = shared
             except asyncio.CancelledError:
+                if prewarm_task is not None and not prewarm_task.done():
+                    prewarm_task.cancel()
                 raise
             except Exception:
                 shared_token = None
         try:
             self._check_alive()
         except BaseException:
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
             end_now = getattr(self.engine, "end_controller_capture", None)
             if callable(end_now) and shared_token is not None:
                 try:
@@ -2783,6 +3137,21 @@ class PiToolHost:
                 except Exception:
                     pass
             raise
+        if prewarm_task is not None:
+            try:
+                await prewarm_task
+            except asyncio.CancelledError:
+                end_now = getattr(self.engine, "end_controller_capture", None)
+                if callable(end_now) and shared_token is not None:
+                    try:
+                        ended = end_now(shared_token)
+                        if hasattr(ended, "__await__"):
+                            await ended
+                    except Exception:
+                        pass
+                raise
+            except Exception:
+                pass
         step_label = f"Controller: {_short(description, 30)}" if description else "Running local controller"
         step_started = False
         t0 = time.monotonic()
@@ -2844,6 +3213,8 @@ class PiToolHost:
                 cancel_event=steer_signal,
             )
             ok = bool(outcome.get("ok"))
+            if isinstance(outcome, dict):
+                self._controller_worker_warmed = True
         except asyncio.CancelledError:
             if salvaged:
                 try:
@@ -2971,7 +3342,13 @@ class PiToolHost:
         }
         if include_image:
             try:
-                fresh = await self._fresh_frame()
+                prev_seq = self._frame_seq(frame)
+                if prev_seq is not None:
+                    fresh = await self._wait_frame_after(
+                        prev_seq, POST_CONTROLLER_FRAME_WAIT_S
+                    )
+                else:
+                    fresh = await self._fresh_frame()
                 data = base64.b64encode(bytes(fresh.jpeg)).decode("ascii")
                 result["images"] = [{"data": data, "mimeType": "image/jpeg"}]
                 result["text"] += "\nFinal screenshot attached."
@@ -3771,8 +4148,9 @@ class PiToolHost:
                 if fresh is not None:
                     secure_rows: list[dict[str, Any]] = []
                     try:
-                        secure_rows = await self._secure_rows_for_frame(
-                            fresh, include_uia=True
+                        win = self._foreground_info_safe()
+                        secure_rows = await self._secure_rows_for_screenshot(
+                            fresh, win=win
                         )
                     except asyncio.CancelledError:
                         raise
