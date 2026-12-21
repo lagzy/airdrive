@@ -97,6 +97,45 @@ def test_mimo_static_vocabulary_removed_and_dynamic_context_sanitized():
     assert "hunter2" not in attack and "4821" not in attack
 
 
+def test_mimo_engine_uses_local_gigaam_for_russian_and_mimo_for_latin():
+    server = _load_server()
+    engine = object.__new__(server.STTEngine)
+    engine.lock = threading.Lock()
+    engine.engine = "mimo"
+    engine.model_name = "mimo-v2.6-pro"
+    engine.giga_assist_ok = True
+    events = []
+    giga_text = "Открой в браузере игру Змейка."
+
+    def fake_giga(wav):
+        events.append("giga")
+        return giga_text, 0.05
+
+    def fake_mimo(wav, lang="", on_delta=None, *, context=""):
+        events.append("mimo")
+        return "Open Chrome.", 0.2
+
+    engine._transcribe_gigaam = fake_giga
+    engine._transcribe_mimo = fake_mimo
+    assert engine.transcribe(b"wav", "", context="ctx") == (giga_text, 0.05)
+    assert events == ["giga"]
+
+    # Latin-only local result falls through to MiMo cloud.
+    events.clear()
+    giga_text = "Open Chrome."
+    assert engine.transcribe(b"wav", "", context="ctx") == ("Open Chrome.", 0.2)
+    assert events == ["giga", "mimo"]
+
+    # Streaming emits GigaAM text as one delta and skips the cloud.
+    events.clear()
+    giga_text = "Открой игру змейку в браузере."
+    deltas = []
+    out = engine.transcribe_stream(b"wav", on_delta=deltas.append)
+    assert out == (giga_text, 0.05)
+    assert deltas == [giga_text]
+    assert events == ["giga"]
+
+
 def test_stt_engine_forwards_context_to_mimo_only():
     server = _load_server()
     engine = object.__new__(server.STTEngine)

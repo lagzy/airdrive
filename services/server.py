@@ -7,7 +7,9 @@
    Cohere Transcribe 2.0 full int8 (AIRDRIVE_STT_ENGINE=cohere);
    GigaAM-v4 RNN-T e2e int8, ru+en (AIRDRIVE_STT_ENGINE=gigaam, onnxruntime);
    MiMo v2.6 Pro audio-native chat model via OpenCode Go cloud
-   (AIRDRIVE_STT_ENGINE=mimo; uses request language hint or auto, no local weights).
+   (AIRDRIVE_STT_ENGINE=mimo; uses auto language, no local weights; when the
+   GigaAM model is installed, Russian/Cyrillic speech is transcribed locally
+   by GigaAM-v4 for accuracy and speed, and other audio falls through to MiMo).
 2. OpenCode Go proxy 127.0.0.1:8179 — forwards /v1/chat/completions to
    https://opencode.ai/inference/go/openai/v1 injecting the Authorization
    header, a stable x-opencode-session id and our own User-Agent, which the
@@ -305,6 +307,12 @@ class STTEngine:
             self._load_gigaam()
         elif self.engine == "mimo":
             self._load_mimo()
+            self.giga_assist_ok = False
+            try:
+                self._load_gigaam(assist=True)
+                self.giga_assist_ok = True
+            except Exception as exc:
+                log(f"STT local Russian assist unavailable: {type(exc).__name__}: {exc}")
         else:
             raise RuntimeError(f"unknown AIRDRIVE_STT_ENGINE={self.engine!r} (want parakeet|cohere|gigaam|mimo)")
 
@@ -347,7 +355,7 @@ class STTEngine:
         log(f"STT loaded {self.model_name} via sherpa-onnx threads={threads} "
             f"in {time.perf_counter()-t0:.1f}s")
 
-    def _load_gigaam(self):
+    def _load_gigaam(self, assist: bool = False):
         """ai-sage/GigaAM-v4 RNN-T e2e (int8 ONNX, ru+en) via onnxruntime.
 
         Package: ai-babai/gigaam-v4-onnx `rnnt/` (v4_rnnt_encoder.int8.onnx +
@@ -389,9 +397,13 @@ class STTEngine:
         self.giga_encoder_inputs = [n.name for n in self.giga_encoder.get_inputs()]
         if len(self.giga_encoder_inputs) != 2:
             raise RuntimeError("GigaAM encoder: expected 2 inputs (features, lengths)")
-        self.device, self.compute = "cpu", "int8"
-        log(f"STT loaded {self.model_name} via onnxruntime (GigaAM-v4 RNN-T int8) "
-            f"threads={threads} in {time.perf_counter()-t0:.1f}s")
+        if assist:
+            log(f"STT local Russian assist loaded (GigaAM-v4 RNN-T int8) "
+                f"threads={threads} in {time.perf_counter()-t0:.1f}s")
+        else:
+            self.device, self.compute = "cpu", "int8"
+            log(f"STT loaded {self.model_name} via onnxruntime (GigaAM-v4 RNN-T int8) "
+                f"threads={threads} in {time.perf_counter()-t0:.1f}s")
 
     def _load_mimo(self):
         """MiMo v2.6 Pro (audio-native chat model) via OpenCode Go cloud.
@@ -635,10 +647,34 @@ class STTEngine:
         text = self.giga_tok.decode(row[row >= 0].tolist())
         return text.strip(), time.perf_counter() - t0
 
+    def _gigaam_russian(self, wav_bytes: bytes) -> tuple[str, float] | None:
+        """Transcribe Russian locally with GigaAM when MiMo is selected.
+
+        MiMo's audio chat model often mangles Russian words (for example
+        «змейка»). The bundled GigaAM-v4 RNN-T int8 model is bilingual
+        RU/EN, ~15x faster locally, and accurate on Russian; if its output
+        is Cyrillic, return it instead of the cloud call. English/Latin
+        utterances and unavailable models still fall through to MiMo.
+        """
+        if self.engine != "mimo" or not getattr(self, "giga_assist_ok", False):
+            return None
+        try:
+            with self.lock:
+                text, secs = self._transcribe_gigaam(wav_bytes)
+        except Exception as exc:
+            log(f"STT local Russian assist failed: {type(exc).__name__}")
+            return None
+        if text and any("\u0400" <= ch <= "\u04ff" for ch in text):
+            return text, secs
+        return None
+
     def transcribe(self, wav_bytes: bytes, language: str,
                    context: str = "") -> tuple[str, float]:
         raw = (language or "").strip()
         if self.engine == "mimo":
+            ru = self._gigaam_russian(wav_bytes)
+            if ru is not None:
+                return ru
             # MiMo is a network-bound cloud call (~2-3 s): run it outside the
             # decode lock so a cancelled partial request cannot block the
             # utterance's final request (that doubled latency to ~4.6 s).
@@ -668,6 +704,12 @@ class STTEngine:
                 accumulated.append(delta)
                 return on_partial("".join(accumulated))
         if self.engine == "mimo":
+            ru = self._gigaam_russian(wav_bytes)
+            if ru is not None:
+                text, secs = ru
+                if on_delta is not None and text:
+                    on_delta(text)
+                return text, secs
             if context:
                 return self._transcribe_mimo(
                     wav_bytes, raw, on_delta=on_delta, context=context
