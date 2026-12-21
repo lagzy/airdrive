@@ -833,6 +833,8 @@ class AirDriveEngine:
         self._pi_warm_task: asyncio.Task | None = None
         self._services_task: asyncio.Task | None = None
         self._input_warm_task: asyncio.Task | None = None
+        self._game_prewarm_task: asyncio.Task | None = None
+        self._eager_game_prewarm = False
         self._ticker: asyncio.Task | None = None
         self._controller_capture_depth = 0
         self._controller_capture_token: dict[str, Any] | None = None
@@ -842,6 +844,9 @@ class AirDriveEngine:
 
     # ---------------- lifecycle ----------------
     def start(self) -> None:
+        # Real app runs pay the controller-worker cold start during boot so the
+        # first game request (even immediately after launch) starts in <2 s.
+        self._eager_game_prewarm = True
         self._thread.start()
         self._ready.wait(timeout=5.0)
 
@@ -2250,14 +2255,18 @@ class AirDriveEngine:
             if self._shutdown_requested or not self._bootstrap_ok:
                 return
             game_prewarm: asyncio.Task | None = None
-            try:
-                # Start the warm game controller in parallel with OCR/UIA so
-                # the first game request does not pay Python/numpy cold start.
-                game_prewarm = asyncio.create_task(
-                    self._prewarm_game_controller(timeout_s=10.0)
-                )
-            except Exception:
-                game_prewarm = None
+            existing = getattr(self, "_game_prewarm_task", None)
+            if existing is not None:
+                game_prewarm = existing
+            else:
+                try:
+                    # Start the warm game controller in parallel with OCR/UIA
+                    # so the first game request does not pay cold start.
+                    game_prewarm = asyncio.create_task(
+                        self._prewarm_game_controller(timeout_s=10.0)
+                    )
+                except Exception:
+                    game_prewarm = None
             for name, ensure in ensures:
                 if self._shutdown_requested:
                     return
@@ -2316,6 +2325,21 @@ class AirDriveEngine:
             )
         except Exception as exc:
             _debug(f"services task not scheduled: {exc}")
+        # Start the persistent controller worker as early as possible (before
+        # the Pi/OCR cold starts) so a game request right after launch does not
+        # sit behind boot contention. Only enabled for real engine runs; unit
+        # tests call _bootstrap directly and must not spawn subprocesses.
+        if self._eager_game_prewarm and (
+            self._game_prewarm_task is None or self._game_prewarm_task.done()
+        ):
+            try:
+                self._game_prewarm_task = asyncio.create_task(
+                    self._prewarm_game_controller(
+                        timeout_s=10.0, require_capture=False
+                    )
+                )
+            except Exception as exc:
+                _debug(f"early game prewarm task not scheduled: {exc}")
         # Schedule the Pi sidecar warm-up before the synchronous capture setup
         # too. Yield once so both background tasks enter their subprocess /
         # worker threads before provider+capture setup blocks the event loop.
@@ -2687,7 +2711,13 @@ class AirDriveEngine:
             await self._stop_task_async(force_after=3.0)
         except Exception:
             pass
-        for attr in ("_pi_warm_task", "_services_task", "_input_warm_task", "_ticker"):
+        for attr in (
+            "_pi_warm_task",
+            "_services_task",
+            "_input_warm_task",
+            "_game_prewarm_task",
+            "_ticker",
+        ):
             task = getattr(self, attr, None)
             setattr(self, attr, None)
             if task is not None and not task.done():
@@ -5685,11 +5715,13 @@ class AirDriveEngine:
     def _game_worker_key(self) -> str:
         return f"airdrive-{os.getpid()}-{id(self)}"
 
-    async def _prewarm_game_controller(self, timeout_s: float = 8.0) -> bool:
+    async def _prewarm_game_controller(
+        self, timeout_s: float = 8.0, require_capture: bool = True
+    ) -> bool:
         """Start the persistent controller worker ahead of a game run."""
         from . import script_runner
 
-        if getattr(self, "capturer", None) is None:
+        if require_capture and getattr(self, "capturer", None) is None:
             return False
         config = {
             "worker_key": self._game_worker_key(),

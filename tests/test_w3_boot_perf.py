@@ -187,6 +187,44 @@ def test_capture_and_pi_warm_start_before_slow_services(monkeypatch):
     assert engine.capturer.started is True
 
 
+def test_start_enables_eager_game_prewarm_during_bootstrap(monkeypatch):
+    engine = _engine()
+    events: list[str] = []
+    _patch_capture(monkeypatch, engine, events)
+    called: dict = {}
+
+    def fake_services(*a, **k):
+        return "PROC"
+
+    async def fake_prewarm(timeout_s: float = 8.0, require_capture: bool = True):
+        called["timeout_s"] = timeout_s
+        called["require_capture"] = require_capture
+        return True
+
+    async def fake_warm():
+        return None
+
+    monkeypatch.setattr(engine_mod.services, "ensure_services", fake_services)
+    engine._prewarm_game_controller = fake_prewarm
+    engine._warm_pi_sidecar = fake_warm
+    engine._start_voice = lambda *a, **k: None
+    engine._idle_state = lambda: None
+    engine._tick_elapsed = lambda: asyncio.sleep(60)
+    assert engine._eager_game_prewarm is False
+
+    async def go():
+        engine._eager_game_prewarm = True  # what start() sets for real runs
+        try:
+            await engine._bootstrap()
+            await asyncio.sleep(0)
+            assert called.get("require_capture") is False
+            assert called.get("timeout_s") == 10.0
+        finally:
+            await engine._teardown()
+
+    asyncio.run(go())
+
+
 def test_services_failure_is_nonfatal_and_logs_error(monkeypatch):
     engine = _engine()
     events: list[str] = []

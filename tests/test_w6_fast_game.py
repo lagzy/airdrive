@@ -559,6 +559,22 @@ def test_engine_stopped_game_controller_reports_stopped(tmp_path, monkeypatch):
     assert engine._task_final_status == "stopped"
 
 
+def test_prewarm_game_controller_can_start_before_capture_exists(tmp_path, monkeypatch):
+    engine = _engine(tmp_path)
+    engine.capturer = None
+    captured: dict = {}
+
+    async def fake_run(code, config, **kwargs):
+        captured["code"] = code
+        return {"ok": True, "status": "done"}
+
+    monkeypatch.setattr(script_runner, "run_controller_subprocess", fake_run)
+    assert asyncio.run(engine._prewarm_game_controller()) is False
+    assert captured == {}
+    assert asyncio.run(engine._prewarm_game_controller(require_capture=False)) is True
+    assert 'return "warm"' in captured["code"]
+
+
 def test_prewarm_game_controller_runs_warm_code_with_worker_key(tmp_path, monkeypatch):
     engine = _engine(tmp_path)
     engine.capturer = object()
