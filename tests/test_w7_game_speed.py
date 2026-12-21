@@ -28,12 +28,17 @@ GAME_2048_URL = game_launcher.GAME_CATALOG["2048"]
 # ---------------------------------------------------------------- fast game route
 def test_game_route_constants_catalog_and_thinking_level():
     assert routing.GAME_MODEL == "muse-ember-1.1"
-    assert routing.GAME_EFFORT == "high"
+    assert routing.GAME_EFFORT == "low"
     assert routing.GAME_FALLBACK_MODEL == "hy4-flash"
     assert routing.GAME_FALLBACK_EFFORT == "none"
     assert routing.GAME_MODEL in PLANNER_MODELS
-    assert "high" in PLANNER_MODELS[routing.GAME_MODEL]["efforts"]
-    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, routing.GAME_EFFORT) == "high"
+    assert "low" in PLANNER_MODELS[routing.GAME_MODEL]["efforts"]
+    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, routing.GAME_EFFORT) == "low"
+    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "high") == "high"
+    assert (
+        pi_harness.models_config()["providers"]["airdrive-proxy"]["models"][0]["maxTokens"]
+        >= 16384
+    )
     assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "low") == "low"
     assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "") == "low"
     assert (
@@ -115,7 +120,7 @@ def test_game_route_fallback_is_optional_and_never_overrides_explicit_choice(mon
     primary = routing.route_for_task(
         "play snake", base_model="muse-ember-1.1", base_effort="high", game=True
     )
-    assert (primary.model, primary.effort) == ("muse-ember-1.1", "high")
+    assert (primary.model, primary.effort) == ("muse-ember-1.1", "low")
 
     fallback = routing.route_for_task(
         "play snake",
@@ -303,7 +308,7 @@ def _make_harness_class(retryable_first: bool = False):
 @pytest.mark.parametrize(
     ("game_cfg", "expected", "retryable_first"),
     [
-        ({}, [("muse-ember-1.1", "high"), ("hy4-flash", "none")], False),
+        ({}, [("muse-ember-1.1", "low"), ("hy4-flash", "none")], False),
         (
             {"game_model": "gpt-6-luna", "game_effort": "high"},
             [("gpt-6-luna", "high"), ("gpt-6-luna", "high")],
@@ -311,7 +316,7 @@ def _make_harness_class(retryable_first: bool = False):
         ),
         # A watchdog stall before any tool turn retries the same game route
         # (the provider hiccup, not a model incompatibility).
-        ({}, [("muse-ember-1.1", "high"), ("muse-ember-1.1", "high")], True),
+        ({}, [("muse-ember-1.1", "low"), ("muse-ember-1.1", "low")], True),
     ],
 )
 def test_engine_game_route_logs_and_retries_fast_model_without_mutating_settings(
@@ -793,7 +798,7 @@ def test_pi_service_start_prompt_records_game_flag_and_model():
         assert sent[-1]["type"] == "prompt"
         assert sent[-1]["game"] is True
         assert sent[-1]["model"] == routing.GAME_MODEL
-        assert sent[-1]["thinkingLevel"] == "high"
+        assert sent[-1]["thinkingLevel"] == "low"
         fut.cancel()
         service._run_futures.clear()
 

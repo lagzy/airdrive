@@ -345,7 +345,9 @@ def models_config(base_url: str = PROXY_BASE_URL) -> dict[str, Any]:
                 "input": ["text", "image"],
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
                 "contextWindow": 128000,
-                "maxTokens": 8192,
+                # Game controllers are long single tool calls; 8192 was hit
+                # mid-reasoning/script (stopReason=length) by muse-ember.
+                "maxTokens": 32768,
                 "thinkingLevelMap": tmap,
                 "compat": compat,
             }

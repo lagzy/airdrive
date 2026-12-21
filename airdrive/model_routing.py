@@ -18,8 +18,11 @@ FAST_MODEL = "deepseek-v4.1-flash-fast"
 KIMI_FAST_MODEL = "glm-5.3-flash"
 # Fast model/effort for game play tasks (browser page already opened, no
 # reasoning vision + tool calls). User Settings are never mutated.
+# Low effort produces the complete one-shot controller script in ~15s;
+# high effort spends >30s in hidden reasoning (and can hit the output cap
+# before the tool call completes), which trips the first-tool watchdog.
 GAME_MODEL = "muse-ember-1.1"
-GAME_EFFORT = "high"
+GAME_EFFORT = "low"
 # Optional fallback if the primary game route fails at the API layer (never
 # the default, and never overrides an explicit env/config choice).
 GAME_FALLBACK_MODEL = "hy4-flash"
