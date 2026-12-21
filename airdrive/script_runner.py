@@ -729,6 +729,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "mouse_up",
         "move",
         "next_frame",
+        "play_game",
         "press",
         "press_edge",
         "progress",
@@ -2056,7 +2057,9 @@ class ControllerAPI:
 
         return vision_kit.find_color(frame, rgb, tol=tol, min_area=min_area, region=region)
 
-    def top_colors(self, frame, count: int = 8, quantize: int = 16, region=None):
+    def top_colors(self, frame, count: int = 8, quantize: int = 16, region=None, n: int | None = None):
+        if n is not None:
+            count = n
         from . import vision_kit
 
         return vision_kit.top_colors(frame, count=count, quantize=quantize, region=region)
@@ -2136,6 +2139,32 @@ class ControllerAPI:
         from . import vision_kit
 
         return vision_kit.match_template(frame, template, threshold=threshold, region=region)
+
+    # ------------------------------------------------------------- game autopilot
+    def play_game(
+        self,
+        game: str = "",
+        target_score: int | None = None,
+        seconds: float | None = None,
+        start_only: bool = False,
+    ) -> str:
+        """Play the local screen game using AirDrive's built-in visual autopilot.
+
+        Handles Google Snake / generic grid snake and Pong/Breakout from live
+        frames; ``game=''`` auto-detects the game from the screen.  ``seconds``
+        defaults to this controller's time budget.  With ``start_only=True`` it
+        only finds and clicks the Play/Start button and returns promptly.
+        """
+        from .gameplay import autoplay
+
+        secs = float(self.seconds) if seconds is None else float(seconds)
+        return autoplay(
+            self,
+            game=game,
+            target_score=target_score,
+            seconds=secs,
+            start_only=bool(start_only),
+        )
 
     # --------------------------------------------------------------- reporting
     def log(self, *args: Any) -> None:

@@ -52,7 +52,7 @@ from airdrive.core.safety import KillSwitch, SafetyGate
 from airdrive.core.tasks import TaskStore
 from airdrive.core.telemetry import Telemetry
 
-from . import fastpath, ocr, open_targets, services, uia, verification, workflows
+from . import fastpath, game_launcher, ocr, open_targets, services, uia, verification, workflows
 from .checkpoints import CheckpointStore, RESUMABLE_STATUSES, UndoEntry, UndoJournal
 from .history import TaskHistory
 from .llm import (
@@ -337,7 +337,7 @@ def _normalize_key_token(key: Any) -> str:
 
 
 _DEFERRED_PARTIAL_KINDS = frozenset(
-    {"clicklabel", "system", "workflow", "numbers", "screenshot", "label"}
+    {"clicklabel", "system", "workflow", "numbers", "screenshot", "label", "game"}
 )
 
 _SYSTEM_LABELS = {
@@ -777,6 +777,7 @@ class AirDriveEngine:
         self._recent_tasks: deque[tuple[str, str]] = deque(maxlen=6)
         self._partial_started: tuple[str, float] | None = None
         self._local_acted = False
+        self._last_game: str | None = None
         self._fast_intent_state: tuple[str, tuple, int] | None = None
         self._coalesced_steer: tuple[str, float] | None = None
         self._coalesced_steer_task: asyncio.Task | None = None
@@ -2248,6 +2249,15 @@ class AirDriveEngine:
                 await ready.wait()
             if self._shutdown_requested or not self._bootstrap_ok:
                 return
+            game_prewarm: asyncio.Task | None = None
+            try:
+                # Start the warm game controller in parallel with OCR/UIA so
+                # the first game request does not pay Python/numpy cold start.
+                game_prewarm = asyncio.create_task(
+                    self._prewarm_game_controller(timeout_s=10.0)
+                )
+            except Exception:
+                game_prewarm = None
             for name, ensure in ensures:
                 if self._shutdown_requested:
                     return
@@ -2258,6 +2268,14 @@ class AirDriveEngine:
                     raise
                 except Exception as exc:
                     _debug(f"{name} prewarm failed: {type(exc).__name__}: {exc}")
+            if game_prewarm is not None:
+                try:
+                    ok = await game_prewarm
+                    _debug(f"game controller worker prewarm ok={bool(ok)}")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _debug(f"game prewarm failed: {type(exc).__name__}: {exc}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2686,6 +2704,10 @@ class AirDriveEngine:
             from . import script_runner as _script_runner
 
             await _script_runner.close_controller_sessions()
+        except Exception:
+            pass
+        try:
+            await asyncio.to_thread(game_launcher.close_game_session)
         except Exception:
             pass
         # Release any shared controller frame buffer before stopping capture.
@@ -3204,6 +3226,7 @@ class AirDriveEngine:
                 last_scroll=getattr(self, "_last_scroll", None),
                 now=time.monotonic(),
                 numbers_active=numbers_active,
+                last_game=getattr(self, "_last_game", None),
             )
         except Exception:
             self._reset_fast_intent_state()
@@ -3330,6 +3353,7 @@ class AirDriveEngine:
                 last_scroll=getattr(self, "_last_scroll", None),
                 now=time.monotonic(),
                 numbers_active=self._numbers_active(),
+                last_game=getattr(self, "_last_game", None),
             )
         except Exception:
             prelim = None
@@ -5527,6 +5551,343 @@ class AirDriveEngine:
         self._remember_task(parsed.raw, msg)
         return LocalOutcome.HANDLED
 
+    async def _handle_game(self, parsed: fastpath.ParsedLocal, mode: str) -> LocalOutcome:
+        """Zero-AI web-game routing: open a game page or start local autopilot.
+
+        Open launches the visible page (and clicks Play via the DOM when
+        possible, with a controller start_only fallback). Play reuses or opens
+        the page and immediately starts ControllerAPI.play_game. Never calls Pi.
+        """
+        if mode != "drive" or self._shutdown_requested:
+            return LocalOutcome.MISS
+        action = str(getattr(parsed, "action", "open") or "open").strip().lower()
+        if action not in ("open", "play"):
+            return LocalOutcome.MISS
+        game = str(getattr(parsed, "text", "") or "").strip()
+        if not game:
+            game = str(getattr(self, "_last_game", "") or "").strip()
+        target_score = getattr(parsed, "target_score", None)
+        if target_score is not None:
+            try:
+                target_score = int(target_score)
+            except (TypeError, ValueError):
+                target_score = None
+            if target_score is not None and target_score <= 0:
+                target_score = None
+        # "play it" needs remembered context, but a score-only play request
+        # ("играй пока счёт не 20") can let play_game auto-detect the game.
+        if not game and not (action == "play" and target_score is not None):
+            return LocalOutcome.MISS
+        game = game_launcher.canonical_game(game) or game
+        display_game = game or "game"
+        raw = str(getattr(parsed, "raw", "") or display_game)
+        started = time.monotonic()
+        self._step_start(
+            ("Play " if action == "play" else "Open ") + f"{short(display_game, 24)} game"
+        )
+        self._log(
+            f"game fastpath: {action} {display_game}"
+            + (f" to {target_score}" if target_score is not None else "")
+        )
+        ok = False
+        # Start the warm controller worker while Chrome/Edge is opening so its
+        # cold start overlaps with browser launch/foreground activation.
+        prewarm_task: asyncio.Task | None = None
+        if game and game_launcher.is_known_game(game):
+            try:
+                prewarm_task = asyncio.create_task(self._prewarm_game_controller())
+            except Exception:
+                prewarm_task = None
+        try:
+            if action == "open":
+                try:
+                    launch = await asyncio.to_thread(
+                        game_launcher.open_game,
+                        game,
+                        click_play=True,
+                        prefer_session=False,
+                    )
+                except game_launcher.GameLaunchError as exc:
+                    raise _LocalTerminalFailure(str(exc)) from None
+                self._local_acted = True
+                self._last_game = game
+                play_clicked = bool(launch.get("play_clicked"))
+                self._log(
+                    f"game page: {launch.get('backend')} in "
+                    f"{int((time.monotonic() - started) * 1000)}ms "
+                    f"play_clicked={play_clicked}"
+                )
+                if not play_clicked and game_launcher.is_known_game(game):
+                    # Plain browser launch (or no Play button in the DOM
+                    # snapshot): the local controller polls the page and
+                    # clicks Play/Играть as soon as it renders.
+                    await self._await_game_prewarm(prewarm_task)
+                    prewarm_task = None
+                    self._log(
+                        f"game autopilot: starting +{int((time.monotonic() - started) * 1000)}ms"
+                    )
+                    outcome = await self._run_game_controller(
+                        game, target_score=None, start_only=True
+                    )
+                    if self._shutdown_requested or self._game_stopped(outcome):
+                        raise _LocalStopped()
+                    if not outcome.get("ok"):
+                        raise _LocalFailure(self._game_controller_error(outcome, "start"))
+                summary = f"Opened {short(game, 24)} game"
+            else:
+                try:
+                    launch = await asyncio.to_thread(
+                        game_launcher.open_game,
+                        game,
+                        click_play=False,
+                        reuse=True,
+                        prefer_session=False,
+                    )
+                except game_launcher.GameLaunchError as exc:
+                    raise _LocalTerminalFailure(str(exc)) from None
+                self._local_acted = True
+                if game:
+                    self._last_game = game
+                self._log(
+                    f"game page: {launch.get('backend')} in "
+                    f"{int((time.monotonic() - started) * 1000)}ms"
+                )
+                await self._await_game_prewarm(prewarm_task)
+                prewarm_task = None
+                self._log(
+                    f"game autopilot: starting +{int((time.monotonic() - started) * 1000)}ms"
+                )
+                outcome = await self._run_game_controller(
+                    game,
+                    target_score=target_score,
+                    start_only=False,
+                )
+                if self._shutdown_requested or self._game_stopped(outcome):
+                    raise _LocalStopped()
+                if not outcome.get("ok"):
+                    raise _LocalFailure(self._game_controller_error(outcome, "play"))
+                summary = f"Playing {short(display_game, 24)}"
+                if target_score is not None:
+                    summary += f" to {target_score}"
+            self._set_state("done", summary)
+            self._remember_task(raw, summary)
+            ok = True
+            return LocalOutcome.HANDLED
+        finally:
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
+                try:
+                    await asyncio.gather(prewarm_task, return_exceptions=True)
+                except Exception:
+                    pass
+            self._step_end(ok, time.monotonic() - started)
+
+    def _game_worker_key(self) -> str:
+        return f"airdrive-{os.getpid()}-{id(self)}"
+
+    async def _prewarm_game_controller(self, timeout_s: float = 8.0) -> bool:
+        """Start the persistent controller worker ahead of a game run."""
+        from . import script_runner
+
+        if getattr(self, "capturer", None) is None:
+            return False
+        config = {
+            "worker_key": self._game_worker_key(),
+            "seconds": 1,
+            "owner_pid": os.getpid(),
+            "reset_state": False,
+        }
+        try:
+            outcome = await script_runner.run_controller_subprocess(
+                'def run(api):\n    return "warm"\n',
+                config,
+                timeout_s=timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        return bool(isinstance(outcome, dict) and outcome.get("ok"))
+
+    @staticmethod
+    async def _await_game_prewarm(task: asyncio.Task | None) -> None:
+        if task is None:
+            return
+        try:
+            await task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    @staticmethod
+    def _game_stopped(outcome: dict[str, Any]) -> bool:
+        status = str((outcome or {}).get("status") or "").strip().lower()
+        return status in ("stopped", "cancelled", "canceled", "steered")
+
+    @staticmethod
+    def _game_controller_error(outcome: dict[str, Any], verb: str) -> str:
+        err = str((outcome or {}).get("error") or "").strip()
+        if err:
+            return f"Could not {verb} the game: {err}"
+        status = str((outcome or {}).get("status") or "controller failed").strip()
+        return f"Could not {verb} the game ({status})."
+
+    async def _run_game_controller(
+        self,
+        game: str,
+        *,
+        target_score: int | None = None,
+        start_only: bool = False,
+    ) -> dict[str, Any]:
+        """Run ControllerAPI.play_game locally with shared capture frames.
+
+        Mirrors PiToolHost.desktop_controller's setup (frame/display config,
+        persistent warm worker, shared frame channel, progress + cancellation)
+        without involving Pi or any LLM turn.
+        """
+        from . import script_runner
+
+        code = game_launcher.controller_code(
+            game,
+            target_score=None if start_only else target_score,
+            start_only=start_only,
+        )
+        frame = await self._fresh_frame(0.6)
+        if frame is None:
+            ring = getattr(self, "ring", None)
+            try:
+                frame = ring.newest() if ring is not None else None
+            except Exception:
+                frame = None
+        disp = getattr(self, "display", None) or getattr(frame, "display", None)
+        if disp is not None:
+            display_cfg = {
+                "display_id": int(getattr(disp, "display_id", 1) or 1),
+                "x": float(getattr(disp, "x", 0.0) or 0.0),
+                "y": float(getattr(disp, "y", 0.0) or 0.0),
+                "width_pt": float(getattr(disp, "width_pt", 0.0) or 0.0),
+                "height_pt": float(getattr(disp, "height_pt", 0.0) or 0.0),
+                "scale": float(getattr(disp, "scale", 1.0) or 1.0),
+                "is_main": bool(getattr(disp, "is_main", True)),
+            }
+        else:
+            display_cfg = {
+                "display_id": 1,
+                "x": 0.0,
+                "y": 0.0,
+                "width_pt": 1280.0,
+                "height_pt": 720.0,
+                "scale": 1.0,
+                "is_main": True,
+            }
+        if frame is not None:
+            width = int(getattr(frame, "width", 0) or 0) or int(display_cfg["width_pt"] or 1280)
+            height = int(getattr(frame, "height", 0) or 0) or int(display_cfg["height_pt"] or 720)
+        else:
+            width = int(display_cfg["width_pt"] or 1280)
+            height = int(display_cfg["height_pt"] or 720)
+        if not display_cfg["width_pt"]:
+            display_cfg["width_pt"] = float(width)
+        if not display_cfg["height_pt"]:
+            display_cfg["height_pt"] = float(height)
+        if start_only:
+            seconds = game_launcher.START_SECONDS
+        elif target_score is not None:
+            seconds = game_launcher.PLAY_SECONDS_TARGET
+        else:
+            seconds = game_launcher.PLAY_SECONDS
+        config: dict[str, Any] = {
+            "frame_width": width,
+            "frame_height": height,
+            "display": display_cfg,
+            "seconds": seconds,
+            "owner_pid": os.getpid(),
+            "worker_key": f"airdrive-{os.getpid()}-{id(self)}",
+            "reset_state": False,
+        }
+        shared_token = None
+        begin_shared = getattr(self, "begin_controller_capture", None)
+        if callable(begin_shared):
+            try:
+                shared = begin_shared()
+                if hasattr(shared, "__await__"):
+                    shared = await shared
+                if isinstance(shared, dict) and shared.get("name"):
+                    config["shared_frame_name"] = str(shared["name"])
+                    shared_token = shared
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                shared_token = None
+
+        ks = KillSwitch()
+        prev_ks = getattr(self, "_active_killswitch", None)
+        self._active_killswitch = ks
+        engine = self
+
+        class _CancelEvent:
+            def is_set(self) -> bool:
+                return bool(ks.stopped or engine._shutdown_requested)
+
+        cancel_event = _CancelEvent()
+        label = ("Starting " if start_only else "Playing ") + f"{short(game or 'game', 24)}"
+        self._log(
+            f"game controller: {label} (target={target_score}, seconds={seconds:g})"
+        )
+        last_ui = 0.0
+
+        def progress_cb(event: dict[str, Any]) -> None:
+            nonlocal last_ui
+            if not isinstance(event, dict) or event.get("type") != "progress":
+                return
+            now = time.monotonic()
+            if now - last_ui < 0.5:
+                return
+            last_ui = now
+            try:
+                elapsed_v = float(event.get("elapsed_s") or 0.0)
+                fps_v = float(event.get("fps") or 0.0)
+                self._set_state("working", f"{label} · {elapsed_v:.1f}s · {fps_v:.0f} fps")
+            except Exception:
+                pass
+
+        try:
+            outcome = await script_runner.run_controller_subprocess(
+                code,
+                config,
+                timeout_s=seconds + 10.0,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if isinstance(outcome, dict):
+                brief = (
+                    f"game result: ok={bool(outcome.get('ok'))} "
+                    f"status={outcome.get('status')} "
+                    f"result={str(outcome.get('result') or '')[:160]!r}"
+                )
+                if outcome.get("error"):
+                    brief += f" error={str(outcome.get('error'))[:200]!r}"
+                self._log(brief)
+                tail = [
+                    str(line)
+                    for line in (outcome.get("logs") or [])
+                    if str(line).strip()
+                ][-6:]
+                if tail:
+                    self._log("game logs: " + " | ".join(tail)[:500])
+        finally:
+            self._active_killswitch = prev_ks
+            end_shared = getattr(self, "end_controller_capture", None)
+            if callable(end_shared):
+                try:
+                    ended = end_shared(shared_token)
+                    if hasattr(ended, "__await__"):
+                        await ended
+                except Exception:
+                    pass
+        return outcome if isinstance(outcome, dict) else {}
+
     async def _try_local_task(self, task_text: str, *, from_voice: bool) -> LocalOutcome:
         """Run a zero-AI local command/workflow if the text matches exactly.
 
@@ -5546,6 +5907,7 @@ class AirDriveEngine:
             last_scroll=self._last_scroll,
             now=time.monotonic(),
             numbers_active=self._numbers_active(),
+            last_game=getattr(self, "_last_game", None),
         )
         if parsed is None:
             if self._numbers_active():
@@ -5576,6 +5938,10 @@ class AirDriveEngine:
                 return coerce_local_outcome(
                     await self._handle_workflow(parsed, from_voice=from_voice, mode=mode)
                 )
+            if kind == "game":
+                if mode == "guide":
+                    return LocalOutcome.MISS  # Guide teaches; never launches games
+                return coerce_local_outcome(await self._handle_game(parsed, mode))
             if kind == "instant":
                 if mode == "guide":
                     return LocalOutcome.MISS  # Guide answers/teaches with the planner

@@ -28,7 +28,7 @@ from airdrive.core import instant
 from airdrive.core.act.keys import parse_combo
 from airdrive.core.instant import Intent
 
-from . import workflows
+from . import game_launcher, workflows
 
 __all__ = [
     "ParsedLocal",
@@ -237,6 +237,7 @@ class ParsedLocal:
     text: str = ""
     workflow_req: workflows.WorkflowRequest | None = None
     meta: dict[str, Any] | None = None
+    target_score: int | None = None
 
 
 def strip_prefixes(text: str) -> str:
@@ -487,6 +488,203 @@ def _phrase_norm(text: str) -> str:
     return re.sub(r"[。.!！?？؟۔।ᢂ]+$", "", s).strip()
 
 
+
+
+# ------------------------------------------------------------------ web game commands
+_RU_NUM_ONES = {
+    "ноль": 0, "один": 1, "одна": 1, "два": 2, "две": 2, "три": 3,
+    "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9,
+}
+_RU_NUM_TEENS = {
+    "десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13,
+    "четырнадцать": 14, "пятнадцать": 15, "шестнадцать": 16,
+    "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19,
+}
+_RU_NUM_TENS = {
+    "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
+    "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90,
+}
+_RU_NUM_HUNDREDS = {
+    "сто": 100, "двести": 200, "триста": 300, "четыреста": 400,
+    "пятьсот": 500, "шестьсот": 600, "семьсот": 700, "восемьсот": 800,
+    "девятьсот": 900,
+}
+
+
+def _ru_word_number(text: str) -> int | None:
+    words = [w for w in re.split(r"[\s-]+", text.strip().lower()) if w]
+    if not words or len(words) > 4:
+        return None
+    total = 0
+    for w in words:
+        if w in _RU_NUM_ONES:
+            total += _RU_NUM_ONES[w]
+        elif w in _RU_NUM_TEENS:
+            total += _RU_NUM_TEENS[w]
+        elif w in _RU_NUM_TENS:
+            total += _RU_NUM_TENS[w]
+        elif w in _RU_NUM_HUNDREDS:
+            total += _RU_NUM_HUNDREDS[w]
+        else:
+            return None
+    return total
+
+
+def _parse_game_number(raw: str) -> int | None:
+    s = str(raw or "").strip().lower().replace("ё", "е")
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,4}", s):
+        return int(s)
+    v = _word_number(s)
+    if v is None:
+        v = _ru_word_number(s)
+    return v
+
+
+_GAME_POLITE_RE = re.compile(
+    r"^(?:(?:эй|окей|ок|аирдрайв|airdrive|пожалуйста|давай|можешь|можно|"
+    r"please|hey|ok|okay|can\s+you|could\s+you|would\s+you)[\s,]+)+",
+    re.I,
+)
+_GAME_PLAY_EN_RE = re.compile(
+    r"^(?:let'?s\s+|lets\s+)?(?:play|start\s+playing|i\s+want\s+to\s+play|i\s+wanna\s+play)\b\s*(.*)$",
+    re.I,
+)
+_GAME_PLAY_RU_RE = re.compile(
+    r"^(?:давай\s+)?(?:поиграй|играй|сыграй|играть|поиграем|сыграем)\b\s*(.*)$",
+    re.I,
+)
+_GAME_OPEN_EN_RE = re.compile(
+    r"^(?:open|launch|start|load|bring\s+up|go\s+to)\s+(.+)$",
+    re.I,
+)
+_GAME_OPEN_RU_RE = re.compile(
+    r"^(?:открой|открыть|открывай|запусти|запустить|запускай|включи|включай|давай\s+откроем)\b\s*(.+)$",
+    re.I,
+)
+_GAME_SCORE_EN_RE = re.compile(
+    r"(?:\s|^)(?:until|till|up\s+to|to|reach(?:ing)?|get\s+to|get|for|scoring?)\s+"
+    r"(?:(?:a|the)\s+)?(?:(?:score|points?|pts?)\s+)?"
+    r"(?:(?:of|is|to|reaches?|reach|will\s+be|at)\s+)?"
+    r"(?P<num>\d{1,4}|[a-z]+(?:[\s-][a-z]+){0,2}?)"
+    r"(?:\s+(?:points?|pts?))?"
+    r"\s*$",
+    re.I,
+)
+_GAME_SCORE_RU_RE = re.compile(
+    r"(?:\s|^)(?:пока|до|наберешь|набери|набрать|достигни|достичь|играй\s+до|пока\s+не)\s+"
+    r"(?:(?:счет|счета|счету|очки|очков|очка|очко)\s+)?"
+    r"(?:(?:не\s+)?(?:будет|станет|достигнет|наберет|наберешь|наберу|наберем|"
+    r"набери|набрать|набрал|равен|равно|составит)\s+)?(?:не\s+)?"
+    r"(?P<num>\d{1,4}|[а-я]+(?:[\s-][а-я]+){0,2}?)"
+    r"(?:\s+(?:очки|очков|очка|очко|счет))?"
+    r"\s*$",
+    re.I,
+)
+_GAME_IT_RE = re.compile(
+    r"^(?:it|this|that|the\s+game|this\s+game|that\s+game|game|"
+    r"it\s+again|again|once\s+more|"
+    r"(?:в\s+)?(?:нее|ее|это|эту)(?:\s+игру)?|игру|"
+    r"снова|еще\s+раз|еще|заново|давай\s+еще)(?:\s+(?:again|now|снова|еще\s+раз))?$",
+    re.I,
+)
+_GAME_MARKER_RE = re.compile(
+    r"\b(?:game|games|browser|web|online)\b|\b(?:игр[а-я]*|браузер[а-я]*|онлайн)\b",
+    re.I,
+)
+_GAME_MEDIA_WORDS = frozenset(
+    {
+        "music", "song", "songs", "video", "videos", "movie", "movies",
+        "film", "films", "playlist", "album", "spotify", "youtube",
+        "netflix", "radio", "podcast", "audio", "sound", "pause",
+        "resume", "next", "previous", "track", "media",
+        "музыку", "музыка", "песню", "песня", "видео", "фильм", "фильмы",
+        "плейлист", "радио", "подкаст", "трек", "альбом", "пауза",
+    }
+)
+
+
+def _game_norm(text: str) -> str:
+    s = unicodedata.normalize("NFKC", str(text or "")).lower().replace("ё", "е")
+    s = s.replace("\u2019", "'")
+    s = re.sub(r"[^0-9a-zа-я'+\s]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(3):
+        new = _GAME_POLITE_RE.sub("", s, count=1).strip()
+        if new == s:
+            break
+        s = new
+    s = re.sub(r"\s+(?:пожалуйста|please)$", "", s).strip()
+    return s
+
+
+def _strip_game_score(text: str) -> tuple[str, int | None]:
+    for rx in (_GAME_SCORE_EN_RE, _GAME_SCORE_RU_RE):
+        m = rx.search(text)
+        if m is None:
+            continue
+        value = _parse_game_number(m.group("num"))
+        if value is None or not 0 <= value <= 100000:
+            continue
+        return text[: m.start()].strip(), value
+    return text, None
+
+
+def _parse_game_command(cleaned: str, *, last_game: str | None = None) -> ParsedLocal | None:
+    """Parse a web-game open/play request (English or Russian)."""
+    s = _game_norm(cleaned)
+    if not s:
+        return None
+    action = ""
+    rest = ""
+    m = _GAME_PLAY_EN_RE.match(s) or _GAME_PLAY_RU_RE.match(s)
+    if m is not None:
+        action = "play"
+        rest = m.group(1).strip()
+    else:
+        m = _GAME_OPEN_EN_RE.match(s) or _GAME_OPEN_RU_RE.match(s)
+        if m is not None:
+            action = "open"
+            rest = m.group(1).strip()
+    if not action:
+        rest = s
+        # A bare game name ("snake", "змейка") is not acted on; only clear
+        # commands. (Falls through to the regular parser/planner.)
+        return None
+
+    rest, target_score = _strip_game_score(rest)
+
+    remembered = game_launcher.canonical_game(last_game) if last_game else ""
+
+    if action == "play":
+        if not rest:
+            if target_score is not None or last_game:
+                return ParsedLocal(
+                    "game", raw=cleaned, action="play", text=remembered,
+                    target_score=target_score,
+                )
+            return None
+        if _GAME_IT_RE.fullmatch(rest):
+            return ParsedLocal(
+                "game", raw=cleaned, action="play", text=remembered,
+                target_score=target_score,
+            )
+
+    name = game_launcher.canonical_game(rest)
+    if not name:
+        return None
+    known = game_launcher.is_known_game(name)
+    marked = bool(_GAME_MARKER_RE.search(rest))
+    if not (known or marked):
+        return None
+    if not known and set(name.split()) & _GAME_MEDIA_WORDS:
+        return None
+    return ParsedLocal(
+        "game", raw=cleaned, action=action, text=name, target_score=target_score
+    )
+
+
 def parse_local(
     text: str,
     *,
@@ -497,6 +695,7 @@ def parse_local(
     last_scroll: tuple[float, int, int] | None = None,
     now: float | None = None,
     numbers_active: bool = False,
+    last_game: str | None = None,
 ) -> ParsedLocal | None:
     cleaned = strip_prefixes(text)
     if not cleaned or len(cleaned) > 4000:
@@ -511,6 +710,14 @@ def parse_local(
         return ParsedLocal("workflow", raw=cleaned, workflow_req=req)
 
     spoken = clean_spoken(cleaned)
+
+    # 1b. Local web-game commands ("play snake", "открой игру змейку в браузере",
+    # "play it until score 20") run before the generic open/instant parser so
+    # "open browser snake game" is never mistaken for an app named "browser
+    # snake game".
+    game = _parse_game_command(cleaned, last_game=last_game)
+    if game is not None:
+        return game
 
     # 2. Numbers overlay commands.
     if re.fullmatch(r"show (?:the )?numbers", spoken):
