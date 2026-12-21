@@ -1051,6 +1051,43 @@ def test_detect_grid_real_snake_screenshot():
     assert result["confidence"] >= 0.5
 
 
+def test_detect_grid_native_resolution_snake_board_44px_cells():
+    """Native 1920x1080 board: 44px cells with center splash overlay.
+
+    Regression: a sub-period at cell/5 (8.8px) implied 75 columns, beyond
+    max_cols=64, but still vetoed the real 17x15 grid as a "harmonic" when
+    detection ran at full native resolution instead of the 1280px preview.
+    """
+    from PIL import Image
+
+    path = Path(__file__).resolve().parent / "assets" / "snake_board_native_17x15.png"
+    frame = np.asarray(Image.open(path).convert("RGB"))
+    assert frame.shape[:2] == (660, 749)
+    result = detect_grid(frame, (0, 0, 749, 660))
+    assert result is not None
+    assert (result["cols"], result["rows"]) == (17, 15)
+    assert result["cell_w"] == pytest.approx(749 / 17, abs=0.01)
+    assert result["cell_h"] == pytest.approx(660 / 15, abs=0.01)
+    assert result["confidence"] >= 0.5
+
+
+def test_detect_grid_survives_bilinear_downscale_not_nearest():
+    """Controller shared frames downscale 1920->1280; bilinear keeps the grid."""
+    from PIL import Image
+
+    from airdrive.core.capture.gate import downscale
+
+    path = Path(__file__).resolve().parent / "assets" / "snake_board_native_17x15.png"
+    image = Image.open(path).convert("RGB")
+    nearest = np.asarray(image.resize((499, 440), Image.Resampling.NEAREST))
+    assert detect_grid(nearest, (0, 0, 499, 440)) is None
+    bilinear = np.asarray(downscale(image, 499))
+    result = detect_grid(bilinear, (0, 0, 499, 440))
+    assert result is not None
+    assert (result["cols"], result["rows"]) == (17, 15)
+    assert result["confidence"] >= 0.5
+
+
 def test_detect_grid_real_grid_game_screenshot():
     frame = _optional_temp_image("grid_game_screen.jpg")
     if frame.shape[:2] != (720, 1280):

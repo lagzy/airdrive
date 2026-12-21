@@ -1101,6 +1101,133 @@ def test_find_buttons_locates_menu_buttons_and_rejects_large_card():
     json.dumps(buttons, allow_nan=False)
 
 
+def test_find_buttons_ranks_labeled_wide_buttons_ahead_of_uniform_preview_strip():
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), (41, 55, 20), dtype=np.uint8)
+    # Bright uniform preview strip above the menu buttons (no label/icon).
+    frame[392:456, 516:765] = (167, 217, 72)
+    # Real buttons: colored bars with bright label pixels (fill ~0.94).
+    frame[465:504, 516:716] = (17, 85, 204)
+    frame[478:492, 590:642] = (245, 245, 245)
+    frame[514:553, 516:765] = (17, 85, 204)
+    frame[527:541, 600:690] = (245, 245, 245)
+    api = _make_api(_config(seconds=10.0))
+    try:
+        buttons = api.find_buttons(frame=frame)
+    finally:
+        api.close()
+    assert buttons[0]["bbox"] == (516, 465, 716, 504)
+    assert buttons[1]["bbox"] == (516, 514, 765, 553)
+    assert all(b["bbox"] != (516, 392, 765, 456) for b in buttons)
+    # Solid synthetic buttons (no label/icon) remain as a fallback.
+    solid = np.full((720, 1280, 3), (240, 240, 244), dtype=np.uint8)
+    solid[450:480, 420:700] = (17, 85, 204)
+    solid[500:530, 420:720] = (17, 85, 204)
+    api = _make_api(_config(seconds=10.0))
+    try:
+        plain = api.find_buttons(frame=solid)
+    finally:
+        api.close()
+    assert [b["bbox"] for b in plain[:2]] == [(420, 450, 700, 480), (420, 500, 720, 530)]
+
+
+def test_find_board_grid_caches_rect_and_fails_fast_on_menu():
+    import numpy as np
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "assets" / "snake_board_native_17x15.png"
+    active = np.asarray(Image.open(path).convert("RGB"))
+    api = _make_api(_config(seconds=10.0))
+    try:
+        first = api.find_board_grid(frame=active)
+        assert first is not None
+        assert (first["cols"], first["rows"]) == (17, 15)
+        again = api.find_board_grid(frame=active)
+        assert again is not None
+        assert again["source"] == "cached"
+        time.sleep(0.31)  # pass the 300ms cached-grid validation throttle
+        menu = (active * 0.30).astype(np.uint8)
+        # A blue menu card + buttons covering the center breaks the grid.
+        menu[120:430, 210:535] = (78, 194, 251)
+        menu[450:490, 210:500] = (17, 85, 204)
+        menu[505:545, 210:500] = (17, 85, 204)
+        assert api.find_board_grid(frame=menu) is None
+        time.sleep(0.31)
+        restored = api.find_board_grid(frame=active)
+        assert restored is not None
+        assert restored["source"] == "cached"
+    finally:
+        api.close()
+
+
+def test_auto_game_menu_clicks_primary_button_after_active_board_is_lost():
+    import numpy as np
+
+    active = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Active checkerboard: 17x15 over a 510x450 rect.
+    for r in range(15):
+        for c in range(17):
+            color = (163, 209, 74) if (r + c) % 2 == 0 else (146, 195, 70)
+            active[180 + r * 30:180 + (r + 1) * 30, 385 + c * 30:385 + (c + 1) * 30] = color
+    menu = np.full((720, 1280, 3), (41, 55, 20), dtype=np.uint8)
+    menu[392:456, 516:765] = (167, 217, 72)  # uniform preview strip
+    menu[465:504, 516:716] = (17, 85, 204)  # Play
+    menu[478:492, 590:642] = (245, 245, 245)
+    menu[514:553, 516:765] = (17, 85, 204)  # Settings
+    menu[527:541, 600:690] = (245, 245, 245)
+
+    frames = iter([menu, active])
+
+    class SeqCapture(_Capture):
+        def grab_fresh(self, display, max_edge=0):
+            try:
+                arr = next(frames)
+            except StopIteration:
+                arr = active
+            return Image.fromarray(arr, "RGB")
+
+    backend = _Backend()
+    api = _make_api(
+        _config(seconds=10.0, auto_game_menu=True),
+        backend=backend,
+        capture=SeqCapture(),
+        sleep_fn=lambda seconds: None,
+    )
+    try:
+        first = api.find_board_grid(frame=active)
+        assert first is not None
+        frame = api.grab()
+        assert frame.shape == (720, 1280, 3)
+    finally:
+        api.close()
+    assert any("auto_menu_restart" in line for line in api.logs)
+    assert any("(616,484)" in line for line in api.logs)
+    assert backend.events, "auto menu recovery should click the primary button"
+
+
+def test_start_game_clicks_topmost_labeled_primary_button():
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), (41, 55, 20), dtype=np.uint8)
+    frame[392:456, 516:765] = (167, 217, 72)
+    frame[465:504, 516:716] = (17, 85, 204)
+    frame[478:492, 590:642] = (245, 245, 245)
+    frame[514:553, 516:765] = (17, 85, 204)
+    frame[527:541, 600:690] = (245, 245, 245)
+    api = _make_api(_config(seconds=10.0))
+    try:
+        assert "start_game" in script_runner._PUBLIC_API_ATTRS
+        result = api.start_game(frame=frame, region=(370, 106, 911, 648))
+    finally:
+        api.close()
+    assert result["clicked"] is True
+    assert result["method"] == "button"
+    assert result["cx"] == pytest.approx(616.0)
+    assert result["cy"] == pytest.approx(484.5)
+    json.dumps(result, allow_nan=False)
+
+
 def test_blob_returns_include_xywh_aliases_only_in_controller_api():
     import numpy as np
 

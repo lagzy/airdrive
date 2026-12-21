@@ -852,6 +852,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "read_screen",
         "release_keys",
         "sample_cells",
+        "start_game",
         "sample_grid",
         "scroll",
         "sleep",
@@ -1546,6 +1547,15 @@ class ControllerAPI:
         self._ocr_available = False
         self._ocr_cache: "OrderedDict[Any, Any]" = OrderedDict()
         self._ocr_lock = threading.RLock()
+        # Persistent plain-data workspace shared by controller runs in the
+        # same AirDrive task (e.g. learned board geometry/thresholds).
+        self.state: dict[str, Any] = state if isinstance(state, dict) else {}
+        cached_state = self.state.get("_airdrive_grid_cache")
+        self._last_board_grid = dict(cached_state) if isinstance(cached_state, dict) else None
+        self._grid_checked_at: float | None = None
+        self._grid_checked_ok = False
+        self._auto_game_menu = bool(config.get("auto_game_menu"))
+        self._auto_menu_busy = False
         self._safety_gate = None
         self._stop_lock = threading.RLock()
         self._stop_flag = False
@@ -1650,9 +1660,6 @@ class ControllerAPI:
         self._repeat_click_window_s = click_window
         self._click_history: list[tuple[float, tuple[str, int, int]]] = []
         self._event_cb = event_cb
-        # Persistent plain-data workspace shared by controller runs in the
-        # same AirDrive task (e.g. learned board geometry/thresholds).
-        self.state: dict[str, Any] = state if isinstance(state, dict) else {}
         self._checkpoints: list[dict[str, Any]] = []
         self._shared_name = str(config.get("shared_frame_name") or "")
         self._shared_reader = None
@@ -2881,9 +2888,133 @@ class ControllerAPI:
                 img = Image.fromarray(frame[:, :, :3], mode="RGB")
                 img = img.resize((self.frame_width, self.frame_height), Image.Resampling.BILINEAR)
                 frame = np.array(img, dtype=np.uint8, copy=True)
+        if self._auto_game_menu and not self._auto_menu_busy:
+            try:
+                frame = self._auto_game_menu_recover(frame)
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                pass
         grab_ms = (_time.perf_counter() - t0) * 1000.0
         self._record_frame(frame, grab_ms=grab_ms, seq=seq)
         return frame
+
+    def _auto_game_menu_recover(self, frame):
+        """Click the primary menu button after an active board disappears.
+
+        Only active for game tasks and only after a board grid was already
+        found, so initial menus remain under the generated controller's
+        ``api.start_game()`` control.  On a game-over/restart menu the board
+        grid validation fails quickly; a wide labeled button (Play/New Game)
+        is clicked once and a fresh frame is returned.
+        """
+        cache = getattr(self, "_last_board_grid", None)
+        if not isinstance(cache, dict):
+            # One-time initial start: if the controller starts on a menu with
+            # a visible Play/Start button, click it immediately instead of
+            # letting generated scripts stall on grid polling.  Restricted to
+            # a detected playfield panel so browser chrome/taskbar are never
+            # considered.
+            if getattr(self, "_auto_menu_initial_checked", False):
+                return frame
+            self._auto_menu_initial_checked = True
+            try:
+                pf = self.find_playfield(frame=frame)
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                pf = None
+            if not isinstance(pf, dict) or not pf.get("bbox"):
+                return frame
+            try:
+                buttons = self.find_buttons(frame=frame, region=tuple(pf["bbox"]))
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                buttons = []
+            wide = [
+                b
+                for b in buttons or ()
+                if isinstance(b, dict)
+                and int(b.get("width", 0) or 0) >= 120
+                and float(b.get("detail", 0.0) or 0.0) >= 0.01
+            ]
+            if not wide:
+                return frame
+            pick = wide[0]
+            self._auto_menu_busy = True
+            try:
+                try:
+                    cx, cy = pick.get("center", (0.0, 0.0))
+                    self.click(float(cx), float(cy))
+                    self._grid_checked_at = None
+                    self.log(f"auto_menu_start: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
+                except (ControllerStopped, ControllerFinished):
+                    raise
+                except Exception:
+                    return frame
+                self.sleep(220)
+                return self._capture_rgb(copy=True)
+            finally:
+                self._auto_menu_busy = False
+        import time as _time
+
+        now = _time.monotonic()
+        last_check = float(getattr(self, "_auto_menu_last_check", 0.0) or 0.0)
+        if now - last_check < 0.30:
+            return frame
+        self._auto_menu_last_check = now
+        import numpy as np
+
+        from . import vision_kit
+
+        self._grid_checked_ok = self._validate_cached_grid(frame, cache, now)
+        self._grid_checked_at = now
+        if self._grid_checked_ok:
+            return frame
+        # Use the detected playfield panel rather than the cached board bbox:
+        # clipping the menu to the board rect can turn a tall preview card into
+        # a wide button-like component that outranks Play, while full-frame
+        # scanning could include AirDrive's own top-center UI.
+        try:
+            pf = self.find_playfield(frame=frame)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            pf = None
+        region = tuple(pf["bbox"]) if isinstance(pf, dict) and pf.get("bbox") else None
+        try:
+            buttons = self.find_buttons(frame=frame, region=region)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            buttons = []
+        wide = [
+            b
+            for b in buttons or ()
+            if isinstance(b, dict)
+            and int(b.get("width", 0) or 0) >= 120
+            and float(b.get("detail", 0.0) or 0.0) >= 0.01
+        ]
+        if not wide:
+            return frame
+        pick = wide[0]
+        self._auto_menu_busy = True
+        try:
+            try:
+                cx, cy = pick.get("center", (0.0, 0.0))
+                self.click(float(cx), float(cy))
+                self._grid_checked_at = None
+                self.log(f"auto_menu_restart: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                return frame
+            self.sleep(220)
+            fresh = self._capture_rgb(copy=True)
+            return fresh
+        finally:
+            self._auto_menu_busy = False
 
     @staticmethod
     def _wait_seconds(wait_ms: Any) -> float:
@@ -4001,6 +4132,46 @@ class ControllerAPI:
         frame_area = float(width * height)
         min_area_px = max(64.0, frame_area * min_area_frac)
 
+        # Fast path: once a board was found, validate that same rect instead
+        # of rescanning the whole screen every frame.  On an active board this
+        # is ~10-20ms; on a menu/overlay (dimmed board) it fails fast and
+        # returns None so game loops can detect game-over/restart cheaply.
+        cached = getattr(self, "_last_board_grid", None)
+        if isinstance(cached, dict) and region is None:
+            cached_shape = cached.get("shape")
+            if cached_shape is not None and tuple(cached_shape) != (height, width):
+                self._last_board_grid = None
+                self._grid_checked_at = None
+                self._grid_checked_ok = False
+                self.state.pop("_airdrive_grid_cache", None)
+                cached = None
+            if isinstance(cached, dict):
+                import time as _time
+
+                now = _time.monotonic()
+                checked = getattr(self, "_grid_checked_at", None)
+                if checked is not None and (now - float(checked)) < 0.30:
+                    if getattr(self, "_grid_checked_ok", False):
+                        out = dict(cached)
+                        out["source"] = "cached"
+                        return out
+                    return None
+                valid = self._validate_cached_grid(
+                    arr,
+                    cached,
+                    now,
+                    min_cell=min_cell,
+                    max_cols=max_cols,
+                    max_rows=max_rows,
+                )
+                self._grid_checked_at = now
+                self._grid_checked_ok = valid
+                if valid:
+                    out = dict(cached)
+                    out["source"] = "cached"
+                    return out
+                return None
+
         def _grid_result(rect, source, rgb=None):
             gx0, gy0, gx1, gy1 = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
             if gx1 <= gx0 or gy1 <= gy0:
@@ -4070,6 +4241,15 @@ class ControllerAPI:
                 float(best.get("confidence", 0.0)), int(best.get("width", 0)) * int(best.get("height", 0))
             ):
                 best = out
+                remembered = dict(out)
+                remembered["shape"] = (height, width)
+                self._last_board_grid = remembered
+                self._grid_checked_at = time.monotonic()
+                self._grid_checked_ok = True
+                try:
+                    self.state["_airdrive_grid_cache"] = remembered
+                except Exception:
+                    pass
             return out
 
         # 1) Largest uniform playfield in the search region. On an active
@@ -4149,6 +4329,66 @@ class ControllerAPI:
                 if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
                     return out
         return best
+
+    def _validate_cached_grid(
+        self,
+        frame,
+        cache: dict[str, Any],
+        now: float,
+        *,
+        min_cell: float = 8.0,
+        max_cols: int = 64,
+        max_rows: int = 64,
+    ) -> bool:
+        """Fast validation of the cached board rect (~5-10ms).
+
+        Validates at half resolution when possible: exact grid columns/rows
+        must still match.  Menus/overlays dim or cover the grid and fail fast.
+        """
+        try:
+            import numpy as np
+            from PIL import Image
+
+            from . import vision_kit
+
+            arr = np.asarray(frame)[:, :, :3]
+            x0, y0, x1, y1 = (int(v) for v in cache["bbox"])
+            h, w = arr.shape[:2]
+            x0, x1 = max(0, min(w, x0)), max(0, min(w, x1))
+            y0, y1 = max(0, min(h, y0)), max(0, min(h, y1))
+            if x1 - x0 < 24 or y1 - y0 < 24:
+                return False
+            roi = arr[y0:y1, x0:x1]
+            target_w = max(16, int(roi.shape[1] * 0.5))
+            target_h = max(16, int(roi.shape[0] * 0.5))
+            if roi.shape[1] >= 80 and roi.shape[0] >= 80:
+                scaled = np.asarray(
+                    Image.fromarray(roi, "RGB").resize(
+                        (target_w, target_h), Image.Resampling.BILINEAR
+                    )
+                )
+                g = vision_kit.detect_grid(
+                    scaled,
+                    (0, 0, target_w, target_h),
+                    min_cell=max(4.0, float(min_cell) * 0.5),
+                    max_cols=max_cols,
+                    max_rows=max_rows,
+                )
+            else:
+                g = vision_kit.detect_grid(
+                    roi,
+                    (0, 0, roi.shape[1], roi.shape[0]),
+                    min_cell=min_cell,
+                    max_cols=max_cols,
+                    max_rows=max_rows,
+                )
+            return bool(
+                isinstance(g, dict)
+                and int(g.get("cols") or 0) == int(cache.get("cols") or 0)
+                and int(g.get("rows") or 0) == int(cache.get("rows") or 0)
+            )
+        except Exception:
+            return False
 
     def find_buttons(
         self,
@@ -4259,6 +4499,11 @@ class ControllerAPI:
                 if key in seen:
                     continue
                 seen.add(key)
+                # Buttons normally carry a label/icon, so 1-fill is a cheap
+                # "has content" proxy.  A uniform rectangle above the real
+                # menu (e.g. a game preview strip) can otherwise outrank the
+                # Play button under top-to-bottom ordering.
+                detail = max(0.0, 1.0 - float(fill))
                 found.append(
                     {
                         "bbox": key,
@@ -4278,13 +4523,159 @@ class ControllerAPI:
                         "cy": (gy0 + gy1) / 2.0,
                         "area": int(round(area)),
                         "fill": float(fill),
+                        "detail": float(detail),
                         "rgb": rgb,
                     }
                 )
-        # Topmost wide button first (e.g. a menu's primary Play button),
-        # then larger buttons below it.
-        found.sort(key=lambda item: (int(item["y0"]), -int(item["area"]), int(item["x0"])))
+        # Wide labeled buttons (content >=1% of bbox) rank ahead of small
+        # icons and uniform rectangles (e.g. preview strips); when labeled
+        # wide buttons exist, drop uniform rectangles entirely so callers
+        # cannot click a large decorative preview strip instead of Play.
+        labeled_wide = [
+            item
+            for item in found
+            if float(item.get("detail", 0.0)) >= 0.01 and int(item["width"]) >= 120
+        ]
+        if labeled_wide:
+            found = [item for item in found if float(item.get("detail", 0.0)) >= 0.01]
+        found.sort(
+            key=lambda item: (
+                0
+                if float(item.get("detail", 0.0)) >= 0.01
+                and int(item["width"]) >= 120
+                else (1 if float(item.get("detail", 0.0)) >= 0.01 else 2),
+                int(item["y0"]),
+                -int(item["area"]),
+                int(item["x0"]),
+            )
+        )
         return found[:limit]
+
+    def start_game(
+        self,
+        frame=None,
+        region=None,
+        labels: tuple[str, ...] | list[str] | None = None,
+    ):
+        """Click the primary Play/Start control on a menu (generic).
+
+        Tries localized OCR labels first (Play/Start/Играть/Начать/Continue
+        etc.), then the topmost wide labeled visual button from
+        :meth:`find_buttons`.  Uses the largest uniform playfield as a region
+        when ``region`` is omitted so browser chrome/taskbar are excluded.
+        Returns ``{"clicked": bool, "method": "ocr"|"button"|None, ...}``.
+        Never calls ``finish``; the caller verifies the active board after a
+        short wait and may press one movement/Enter/Space key if still on a
+        splash screen.
+        """
+        if frame is None:
+            frame = self.grab()
+        import numpy as np
+
+        try:
+            arr = np.asarray(frame)
+        except Exception:
+            return {"clicked": False, "method": None}
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return {"clicked": False, "method": None}
+        arr = arr[:, :, :3]
+        height, width = int(arr.shape[0]), int(arr.shape[1])
+        if region is None:
+            try:
+                pf = self.find_playfield(frame=arr)
+            except Exception:
+                pf = None
+            if isinstance(pf, dict) and pf.get("bbox"):
+                region = tuple(pf["bbox"])
+        if labels is None:
+            labels = (
+                "Play",
+                "Play Again",
+                "Start",
+                "Start Game",
+                "Continue",
+                "Resume",
+                "Играть",
+                "Играть снова",
+                "Начать",
+                "Начать игру",
+                "Продолжить",
+            )
+        try:
+            g0 = self.find_board_grid(arr)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            g0 = None
+        if isinstance(g0, dict):
+            return {
+                "clicked": False,
+                "method": "active",
+                "active": True,
+                "bbox": g0.get("bbox"),
+            }
+        # Fast visual path first (~0.1-0.2s): labeled wide buttons are
+        # already ranked topmost-primary and uniform preview strips are
+        # filtered out.  OCR is a fallback because a controller-worker OCR
+        # call can take seconds/be unavailable.
+        try:
+            buttons = self.find_buttons(frame=arr, region=region)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            buttons = []
+        wide = [
+            b
+            for b in buttons or ()
+            if isinstance(b, dict)
+            and int(b.get("width", 0) or 0) >= 120
+            and float(b.get("detail", 0.0) or 0.0) >= 0.01
+        ]
+        pick = wide[0] if wide else (buttons[0] if buttons else None)
+        if isinstance(pick, dict):
+            try:
+                cx, cy = pick.get("center", (0.0, 0.0))
+                cx, cy = float(cx), float(cy)
+            except Exception:
+                pick = None
+            if isinstance(pick, dict):
+                self.click(cx, cy)
+                self._grid_checked_at = None
+                return {
+                    "clicked": True,
+                    "method": "button",
+                    "text": "",
+                    "cx": cx,
+                    "cy": cy,
+                    "bbox": pick.get("bbox"),
+                }
+        clean_labels = []
+        for label in labels or ():
+            text = str(label or "").strip()
+            if text and text not in clean_labels:
+                clean_labels.append(text)
+        for label in clean_labels:
+            try:
+                match = self.find_text(
+                    label, frame=arr, region=region, scale=1.25
+                )
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                match = None
+            if isinstance(match, dict):
+                cx = float(match.get("cx", 0.0))
+                cy = float(match.get("cy", 0.0))
+                self.click(cx, cy)
+                self._grid_checked_at = None
+                return {
+                    "clicked": True,
+                    "method": "ocr",
+                    "text": str(match.get("text") or label),
+                    "cx": cx,
+                    "cy": cy,
+                }
+        return {"clicked": False, "method": None}
 
     def find_text(self, text, frame=None, region=None, near=None, scale: float = 1.0):
         """Find one unambiguous OCR label; return a match dict or ``None``.

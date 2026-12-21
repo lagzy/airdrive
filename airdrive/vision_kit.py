@@ -1531,9 +1531,23 @@ def _detect_axis(profile, length, min_cell, max_cells):
         divisor = 2
         sub_floor = min(min_cell, 8.0)
         while cell / divisor >= sub_floor:
-            sub = max(0.0, _ac_at(ac, cell / divisor))
-            if sub > max_sub:
-                max_sub = sub
+            sub_period = cell / divisor
+            # Only periods that could themselves be a grid under the same
+            # max_cells bound are candidate harmonics.  At native resolutions
+            # (e.g. 1920x1080, 44px cells), a 5x sub-period (8.8px) would need
+            # 75 columns, beyond max_cols, yet its residual autocorrelation
+            # otherwise falsely vetoes the real 17x15 grid.
+            sub = max(0.0, _ac_at(ac, sub_period))
+            # A sub-period beyond max_cells normally cannot be the detected
+            # grid, so weak residual correlation there must not veto a real
+            # coarse grid (native 44px cells -> 8.8px noise, 75 > max_cols).
+            # Keep rejecting it when correlation is strong, though: that is
+            # a real finer checkerboard aliased by a coarse candidate (e.g.
+            # 6-cell board capped to max_cols=4 must return None, not 3).
+            sub_cols = length / sub_period
+            if sub_cols <= max_cells + 0.5 or sub >= 0.75 * period_ac:
+                if sub > max_sub:
+                    max_sub = sub
             divisor += 1
         fundamental = 1.0
         if period_ac > 0.2 and max_sub > 0.5 * period_ac:

@@ -12,7 +12,7 @@ from PIL import Image
 
 from ..clock import SessionClock
 from ..types import DisplayGeometry, Frame
-from .gate import ChangeGate, encode_jpeg, fit_size
+from .gate import ChangeGate, downscale, encode_jpeg, fit_size
 from .ring import FrameRing
 
 _MISSING = object()
@@ -350,7 +350,11 @@ class Capturer:
                             if self.max_edge and int(self.max_edge) > 0:
                                 target_size = fit_size(img.width, img.height, int(self.max_edge))
                                 if img.size != target_size:
-                                    img = img.resize(target_size, Image.Resampling.NEAREST)
+                                    # Bilinear preserves the periodic cell
+                                    # profile that find_board_grid relies on;
+                                    # nearest-neighbour aliases 44px cells at
+                                    # 1920->1280 and breaks grid detection.
+                                    img = downscale(img, int(self.max_edge))
                             if img.width > writer.max_width or img.height > writer.max_height:
                                 raise ValueError(
                                     f"controller frame {img.width}x{img.height} exceeds "
