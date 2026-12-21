@@ -819,6 +819,8 @@ _PUBLIC_API_ATTRS = frozenset(
         "elapsed_s",
         "estimate_motion",
         "find_all_color",
+        "find_board_grid",
+        "find_buttons",
         "find_color",
         "find_playfield",
         "find_text",
@@ -3931,6 +3933,358 @@ class ControllerAPI:
                         "rgb": report_rgb,
                     }
         return best
+
+    def find_board_grid(
+        self,
+        frame=None,
+        region=None,
+        min_cell: float = 8.0,
+        max_cols: int = 64,
+        max_rows: int = 64,
+        min_area_frac: float = 0.02,
+    ):
+        """Locate a regular board grid inside the active playfield.
+
+        Generic board/grid calibration primitive (no game rules or fixed
+        geometry).  It first asks :meth:`find_playfield` for the largest
+        uniform playfield then detects its cell grid; if that fails (for
+        example the outer game panel includes a header/margin around the
+        actual checkerboard/tile board), it scans the dominant color
+        components inside the search region for a rectangular candidate and
+        detects the grid on it.
+
+        Call this on the ACTIVE play frame after dismissing menus/overlays:
+        menus dim or cover the board, so calibrating on a menu produces the
+        wrong rect.  Returns a JSON-safe dict with ``bbox``/``rect``,
+        ``cols``, ``rows``, ``cell_w``, ``cell_h``, ``confidence`` and
+        ``source`` (``playfield`` or ``component``), or ``None`` when no
+        reliable grid is visible.
+        """
+        if frame is None:
+            frame = self.grab()
+        import numpy as np
+
+        from . import vision_kit
+
+        try:
+            arr = np.asarray(frame)
+        except Exception:
+            return None
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return None
+        arr = arr[:, :, :3]
+        height, width = int(arr.shape[0]), int(arr.shape[1])
+        if width <= 0 or height <= 0:
+            return None
+        try:
+            min_cell = float(min_cell)
+            max_cols = int(max_cols)
+            max_rows = int(max_rows)
+            min_area_frac = float(min_area_frac)
+        except (TypeError, ValueError):
+            return None
+        if (
+            not math.isfinite(min_cell)
+            or min_cell < 1.0
+            or max_cols < 2
+            or max_rows < 2
+            or not math.isfinite(min_area_frac)
+        ):
+            return None
+        min_area_frac = max(0.002, min(0.5, min_area_frac))
+        if region is None:
+            rx0, ry0, rx1, ry1 = 0, 0, width, height
+        else:
+            rx0, ry0, rx1, ry1 = vision_kit._clip_region((height, width), region)
+        if rx1 - rx0 < 2 * min_cell or ry1 - ry0 < 2 * min_cell:
+            return None
+        frame_area = float(width * height)
+        min_area_px = max(64.0, frame_area * min_area_frac)
+
+        def _grid_result(rect, source, rgb=None):
+            gx0, gy0, gx1, gy1 = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+            if gx1 <= gx0 or gy1 <= gy0:
+                return None
+            if (gx1 - gx0) * (gy1 - gy0) < min_area_px:
+                return None
+            try:
+                g = vision_kit.detect_grid(
+                    arr,
+                    (gx0, gy0, gx1, gy1),
+                    min_cell=min_cell,
+                    max_cols=max_cols,
+                    max_rows=max_rows,
+                )
+            except Exception:
+                return None
+            if not isinstance(g, dict):
+                return None
+            cols = int(g.get("cols") or 0)
+            rows = int(g.get("rows") or 0)
+            if cols < 2 or rows < 2:
+                return None
+            bx0 = int(g.get("x0", gx0))
+            by0 = int(g.get("y0", gy0))
+            bx1 = int(g.get("x1", gx1))
+            by1 = int(g.get("y1", gy1))
+            out = {
+                "bbox": (bx0, by0, bx1, by1),
+                "rect": (bx0, by0, bx1, by1),
+                "x0": bx0,
+                "y0": by0,
+                "x1": bx1,
+                "y1": by1,
+                "width": int(bx1 - bx0),
+                "height": int(by1 - by0),
+                "cols": cols,
+                "rows": rows,
+                "cell_w": float(g.get("cell_w") or (bx1 - bx0) / max(1, cols)),
+                "cell_h": float(g.get("cell_h") or (by1 - by0) / max(1, rows)),
+                "confidence": float(g.get("confidence") or 0.0),
+                "source": str(source),
+            }
+            if rgb is not None:
+                try:
+                    out["rgb"] = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+                except Exception:
+                    pass
+            return out
+
+        sub = arr[ry0:ry1, rx0:rx1]
+        tried: set[tuple[int, int, int, int]] = set()
+        best: dict[str, Any] | None = None
+
+        def _consider(rect, source, rgb=None):
+            nonlocal best
+            gx0, gy0, gx1, gy1 = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+            key = (gx0, gy0, gx1, gy1)
+            if key in tried:
+                return None
+            tried.add(key)
+            out = _grid_result(key, source, rgb=rgb)
+            if out is None:
+                return None
+            if best is None or (
+                float(out.get("confidence", 0.0)), int(out.get("width", 0)) * int(out.get("height", 0))
+            ) > (
+                float(best.get("confidence", 0.0)), int(best.get("width", 0)) * int(best.get("height", 0))
+            ):
+                best = out
+            return out
+
+        # 1) Largest uniform playfield in the search region. On an active
+        # board this is usually the board itself; one detect_grid call is fast.
+        try:
+            pf = self.find_playfield(
+                frame=sub,
+                min_area_frac=min(0.03, max(0.002, min_area_frac)),
+                max_edge_margin=0.03,
+                min_fill=0.55,
+                tol=35,
+            )
+        except Exception:
+            pf = None
+        if isinstance(pf, dict) and pf.get("bbox"):
+            b = pf["bbox"]
+            out = _consider(
+                (int(b[0]) + rx0, int(b[1]) + ry0, int(b[2]) + rx0, int(b[3]) + ry0),
+                "playfield",
+                rgb=pf.get("rgb"),
+            )
+            if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
+                return out
+
+        # 2) Direct grid detection on the requested region.
+        out = _consider((rx0, ry0, rx1, ry1), "region")
+        if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
+            return out
+
+        # 3) Dominant rectangular color components inside the region (catches
+        # an inner checkerboard/tile board surrounded by a header/margin).
+        try:
+            top = vision_kit.top_colors(sub, count=8, quantize=16)
+        except Exception:
+            top = []
+        colors: list[tuple[int, int, int]] = []
+        for entry in top or ():
+            try:
+                rgb_raw = entry[0] if isinstance(entry, (list, tuple)) else entry.get("rgb")
+                rgb = (int(rgb_raw[0]), int(rgb_raw[1]), int(rgb_raw[2]))
+                frac = float(entry[1]) if isinstance(entry, (list, tuple)) else float(entry.get("fraction") or 0.0)
+            except Exception:
+                continue
+            if frac <= 0.001:
+                continue
+            if any(max(abs(rgb[i] - c[i]) for i in range(3)) <= 28 for c in colors):
+                continue
+            colors.append(rgb)
+            if len(colors) >= 6:
+                break
+        region_area = max(1, (rx1 - rx0) * (ry1 - ry0))
+        comp_min = max(200, int(min(min_area_px * 0.5, region_area * 0.02)))
+        for rgb in colors:
+            try:
+                mask = vision_kit.rgb_mask(sub, rgb, tol=35)
+                comps = vision_kit.connected_components(
+                    mask, min_area=comp_min, max_components=4
+                )
+            except Exception:
+                continue
+            for comp in comps or ():
+                try:
+                    bx0, by0, bx1, by1 = (int(v) for v in comp["bbox"])
+                    area = float(comp.get("area", 0) or 0)
+                except Exception:
+                    continue
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
+                bw, bh = bx1 - bx0, by1 - by0
+                bbox_area = float(bw * bh)
+                if bbox_area <= 0.0 or area < min_area_px:
+                    continue
+                fill = area / bbox_area
+                if fill < 0.55 or bw < 2 * min_cell or bh < 2 * min_cell:
+                    continue
+                out = _consider((bx0 + rx0, by0 + ry0, bx1 + rx0, by1 + ry0), "component", rgb=rgb)
+                if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
+                    return out
+        return best
+
+    def find_buttons(
+        self,
+        frame=None,
+        region=None,
+        min_width: int = 24,
+        min_height: int = 14,
+        min_fill: float = 0.6,
+        tol: int = 35,
+        limit: int = 12,
+    ):
+        """Find rectangular button/card-like colored components in a region.
+
+        Generic visual fallback for menus when OCR is unavailable or the UI is
+        non-Latin/stylized.  Uses ``top_colors`` + ``rgb_mask`` +
+        ``connected_components``; keeps filled, wide rectangle candidates and
+        rejects full-page panels/boards.  Returns plain JSON-safe dicts
+        (largest first) with ``bbox``/``rect``/``center``/``width``/``height``
+        and ``x``/``y``/``w``/``h``/``area``/``fill``/``rgb``; never game rules.
+        """
+        if frame is None:
+            frame = self.grab()
+        import numpy as np
+
+        from . import vision_kit
+
+        try:
+            arr = np.asarray(frame)
+        except Exception:
+            return []
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return []
+        arr = arr[:, :, :3]
+        height, width = int(arr.shape[0]), int(arr.shape[1])
+        if width <= 0 or height <= 0:
+            return []
+        try:
+            min_width = max(4, int(min_width))
+            min_height = max(4, int(min_height))
+            limit = max(1, min(64, int(limit)))
+            min_fill = max(0.0, min(1.0, float(min_fill)))
+            tol = max(0, min(255, int(tol)))
+        except (TypeError, ValueError):
+            return []
+        if region is None:
+            rx0, ry0, rx1, ry1 = 0, 0, width, height
+        else:
+            rx0, ry0, rx1, ry1 = vision_kit._clip_region((height, width), region)
+        if rx1 - rx0 < min_width or ry1 - ry0 < min_height:
+            return []
+        sub = arr[ry0:ry1, rx0:rx1]
+        frame_area = float(width * height)
+        max_area = frame_area * 0.08
+        try:
+            top = vision_kit.top_colors(sub, count=32, quantize=16)
+        except Exception:
+            top = []
+        colors: list[tuple[int, int, int]] = []
+        for entry in top or ():
+            try:
+                rgb_raw = entry[0] if isinstance(entry, (list, tuple)) else entry.get("rgb")
+                rgb = (int(rgb_raw[0]), int(rgb_raw[1]), int(rgb_raw[2]))
+                frac = float(entry[1]) if isinstance(entry, (list, tuple)) else float(entry.get("fraction") or 0.0)
+            except Exception:
+                continue
+            if frac <= 0.0005:
+                continue
+            # Ignore near-black/near-gray page backgrounds; keep saturated
+            # buttons/cards and bright white UI pills.
+            if max(rgb) - min(rgb) < 22 and max(rgb) < 200:
+                continue
+            if any(max(abs(rgb[i] - c[i]) for i in range(3)) <= 28 for c in colors):
+                continue
+            colors.append(rgb)
+            if len(colors) >= 10:
+                break
+        found: list[dict[str, Any]] = []
+        seen: set[tuple[int, int, int, int]] = set()
+        min_area = max(160, int(min_width * min_height))
+        for rgb in colors:
+            try:
+                mask = vision_kit.rgb_mask(sub, rgb, tol=tol)
+                comps = vision_kit.connected_components(
+                    mask, min_area=min_area, max_components=16
+                )
+            except Exception:
+                continue
+            for comp in comps or ():
+                try:
+                    bx0, by0, bx1, by1 = (int(v) for v in comp["bbox"])
+                    area = float(comp.get("area", 0) or 0)
+                except Exception:
+                    continue
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
+                w, h = bx1 - bx0, by1 - by0
+                if w < min_width or h < min_height:
+                    continue
+                aspect = float(w) / float(max(1, h))
+                if aspect < 1.05 or aspect > 12.0:
+                    continue
+                bbox_area = float(w * h)
+                fill = area / bbox_area if bbox_area > 0 else 0.0
+                if fill < min_fill or area > max_area:
+                    continue
+                gx0, gy0, gx1, gy1 = bx0 + rx0, by0 + ry0, bx1 + rx0, by1 + ry0
+                key = (gx0, gy0, gx1, gy1)
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(
+                    {
+                        "bbox": key,
+                        "rect": key,
+                        "x0": gx0,
+                        "y0": gy0,
+                        "x1": gx1,
+                        "y1": gy1,
+                        "x": gx0,
+                        "y": gy0,
+                        "w": w,
+                        "h": h,
+                        "width": w,
+                        "height": h,
+                        "center": ((gx0 + gx1) / 2.0, (gy0 + gy1) / 2.0),
+                        "cx": (gx0 + gx1) / 2.0,
+                        "cy": (gy0 + gy1) / 2.0,
+                        "area": int(round(area)),
+                        "fill": float(fill),
+                        "rgb": rgb,
+                    }
+                )
+        # Topmost wide button first (e.g. a menu's primary Play button),
+        # then larger buttons below it.
+        found.sort(key=lambda item: (int(item["y0"]), -int(item["area"]), int(item["x0"])))
+        return found[:limit]
 
     def find_text(self, text, frame=None, region=None, near=None, scale: float = 1.0):
         """Find one unambiguous OCR label; return a match dict or ``None``.

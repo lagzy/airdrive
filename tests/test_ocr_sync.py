@@ -1,6 +1,8 @@
 """Synchronous OCR bridge tests for WinOcr/LinuxOcr read_sync."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import asyncio
 import threading
 import time
@@ -61,6 +63,23 @@ def test_linux_read_sync_runs_coroutine_and_never_raises():
     res = ocr.read_sync(b"jpeg", 30, 40, timeout=0.05)
     assert res.empty
     assert time.monotonic() - started < 0.45
+
+
+def test_merge_language_results_keeps_english_and_local_script_lines():
+    from airdrive import ocr as ocr_mod
+
+    def _line(text, x=10.0, y=20.0):
+        rect = SimpleNamespace(x=x, y=y, width=60.0, height=18.0)
+        word = SimpleNamespace(text=text, bounding_rect=rect)
+        return SimpleNamespace(words=[word])
+
+    raw_en = SimpleNamespace(lines=[_line("Play", 10.0, 20.0), _line("Settings", 10.0, 50.0)])
+    raw_ru = SimpleNamespace(lines=[_line("Играть", 10.0, 20.0), _line("Play", 10.0, 20.0)])
+    merged = ocr_mod._merge_language_results([raw_en, raw_ru], 1280, 720)
+    texts = [line.text for line in merged.lines]
+    assert "Play" in texts and "Settings" in texts and "Играть" in texts
+    assert texts.count("Play") == 1
+    assert merged.width == 1280 and merged.height == 720
 
 
 def test_winocr_read_sync_uses_own_loop_and_times_out():

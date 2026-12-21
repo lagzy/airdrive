@@ -999,6 +999,108 @@ def test_find_playfield_rejects_low_fill_split_dark_region():
         api.close()
 
 
+def _synthetic_checkerboard_frame(board=(357,167,912,658), cols=17, rows=15, outer=None):
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), (232, 232, 236), dtype=np.uint8)
+    frame[0:70, :] = (78, 82, 90)
+    frame[680:720, :] = (24, 24, 28)
+    if outer is not None:
+        ox0, oy0, ox1, oy1 = outer
+        frame[oy0:oy1, ox0:ox1] = (47, 62, 23)
+    x0, y0, x1, y1 = board
+    cw = (x1 - x0) / float(cols)
+    ch = (y1 - y0) / float(rows)
+    for r in range(rows):
+        for c in range(cols):
+            color = (163, 209, 74) if (r + c) % 2 == 0 else (169, 215, 81)
+            frame[
+                int(y0 + r * ch):int(y0 + (r + 1) * ch),
+                int(x0 + c * cw):int(x0 + (c + 1) * cw),
+            ] = color
+    return frame
+
+
+def test_find_board_grid_locates_active_checkerboard_and_reports_grid():
+    frame = _synthetic_checkerboard_frame()
+    api = _make_api(_config(seconds=10.0))
+    try:
+        assert "find_board_grid" in script_runner._PUBLIC_API_ATTRS
+        result = api.find_board_grid(frame=frame)
+    finally:
+        api.close()
+    assert result is not None
+    assert result["cols"] == 17 and result["rows"] == 15
+    assert result["bbox"] == (357, 167, 912, 658)
+    assert result["rect"] == result["bbox"]
+    assert (result["x0"], result["y0"], result["x1"], result["y1"]) == (357, 167, 912, 658)
+    assert result["width"] == 555 and result["height"] == 491
+    assert result["cell_w"] == pytest.approx(555 / 17.0, abs=0.5)
+    assert result["cell_h"] == pytest.approx(491 / 15.0, abs=0.5)
+    assert result["confidence"] > 0.5
+    assert result["source"] in ("playfield", "component")
+    json.dumps(result, allow_nan=False)
+
+
+def test_find_board_grid_finds_inner_board_inside_outer_panel():
+    # Outer game panel exists; the bright checkerboard board is inset inside it.
+    frame = _synthetic_checkerboard_frame(
+        board=(410, 210, 880, 620), cols=12, rows=10, outer=(320, 90, 960, 660)
+    )
+    api = _make_api(_config(seconds=10.0))
+    try:
+        result = api.find_board_grid(frame=frame)
+    finally:
+        api.close()
+    assert result is not None
+    assert result["cols"] == 12 and result["rows"] == 10
+    assert result["bbox"] == (410, 210, 880, 620)
+
+
+def test_find_board_grid_rejects_menu_card_without_grid():
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), (47, 62, 23), dtype=np.uint8)
+    frame[0:70, :] = (78, 82, 90)
+    frame[680:720, :] = (24, 24, 28)
+    # Solid blue menu card (no periodic grid) covers the center.
+    frame[150:430, 500:780] = (78, 194, 251)
+    frame[440:500, 500:780] = (17, 85, 204)
+    api = _make_api(_config(seconds=10.0))
+    try:
+        assert api.find_board_grid(frame=frame) is None
+    finally:
+        api.close()
+
+
+def test_find_buttons_locates_menu_buttons_and_rejects_large_card():
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), (240, 240, 244), dtype=np.uint8)
+    frame[0:70, :] = (78, 82, 90)
+    frame[680:720, :] = (24, 24, 28)
+    # Large blue menu card/panel must not be returned as a button.
+    frame[120:400, 400:880] = (78, 194, 251)
+    # Two wide blue buttons below it.
+    frame[450:480, 420:700] = (17, 85, 204)
+    frame[500:530, 420:720] = (17, 85, 204)
+    api = _make_api(_config(seconds=10.0))
+    try:
+        assert "find_buttons" in script_runner._PUBLIC_API_ATTRS
+        buttons = api.find_buttons(frame=frame)
+    finally:
+        api.close()
+    assert len(buttons) >= 2
+    play, settings = buttons[0], buttons[1]
+    assert play["bbox"] == (420, 450, 700, 480)
+    assert play["center"] == pytest.approx((560.0, 465.0))
+    assert settings["bbox"] == (420, 500, 720, 530)
+    assert all(b["bbox"] != (400, 120, 880, 400) for b in buttons)
+    assert (play["x"], play["y"], play["w"], play["h"]) == (420, 450, 280, 30)
+    assert play["width"] == 280 and play["height"] == 30
+    json.dumps(buttons, allow_nan=False)
+
+
 def test_blob_returns_include_xywh_aliases_only_in_controller_api():
     import numpy as np
 

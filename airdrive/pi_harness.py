@@ -1544,14 +1544,19 @@ class PiHarness:
                 "gone; never assume guessed coordinates.",
                 "- Menus: desktop_browser observe read-only. Real-time NEVER click Start/Play/ONE PLAYER/Play Solo/EASY/"
                 "difficulty apart (clock runs); click INSIDE SAME controller (calibrates/plays/verifies/returns). "
-                "Turn-based DOM OK. Probe/calibrate pre-start only; once started play — never return/log/finish. "
+                "Turn-based DOM OK. Start FIRST; calibrate on the ACTIVE play frame (menus dim/cover boards; never on a "
+                "menu); once started play — never return/log/finish. "
                 "Canvas/no DOM same controller 4 rounds: grab->OCR lines+state (region= clipped to canvas, never "
                 "taskbar/chrome) -> api.click_text(label, exact=False, region=game_rect) (whole-word/split-label; "
                 "exact=True falls back) (start/play/1P/difficulty/Easy..Hard/Continue/OK) or arrow keys+return; "
-                "easiest/default; log; wait 1s, VERIFY (menu gone, HUD/board/ball visible) in cropped game/menu "
-                "region (not page-wide WELCOME); before play loop; 2-3 OCR fail -> log OCR, DO NOT blind-loop/burn "
-                "budget: within ~5-10s api.finish('blocker: menu/start button not found — <OCR text>', success=False); "
-                "play not started ~2s -> abort early with visible state; no idle at menus.",
+                "easiest/default; OCR is multilingual (local script + English): try the exact label visible in "
+                "OCR/screenshot in click_text; log; wait 1s, VERIFY (menu gone, HUD/board/ball visible) in cropped game/menu "
+                "region (not page-wide WELCOME); OCR miss/garbled (non-Latin): MUST call api.find_buttons(frame, "
+                "region=playfield), click lower-half candidates top-to-bottom; after each click poll find_board_grid "
+                "every ~200ms up to 3s until a board appears; never random-key loop; "
+                "before play loop; 2-3 OCR fail -> log OCR, DO NOT blind-loop/burn budget: within ~8s "
+                "api.finish('blocker: menu/start button not found — <OCR text>', success=False); "
+                "play not started ~8s -> abort early with visible state; no idle at menus.",
                 "- Starting without playing = losing real time; next call MUST be ONE complete "
                 "menu→start→calibrate→play→verify script, no menu-only calls.",
                 "- Reads: use api.grab() (immediate) for reads; timeouts (~50-250ms); Slice ONE frame in numpy; "
@@ -1562,6 +1567,10 @@ class PiHarness:
                 "- API: grab()/grab_roi(x0,y0,x1,y1)/next_frame(timeout_ms=...) -> numpy uint8 RGB (H,W,3) "
                 "(not PIL); api.find_playfield(frame=None,min_area_frac=0.03,max_edge_margin=0.03,min_fill=0.55,"
                 "tol=35)->{bbox:(x0,y0,x1,y1),x0,y0,x1,y1,width,height,center:(cx,cy),area,fill,rgb}|None; "
+                "api.find_board_grid(frame=None,region=None)->{bbox:(x0,y0,x1,y1),cols,rows,cell_w,cell_h,"
+                "confidence,source}|None; "
+                "api.find_buttons(frame=None,region=None)->list of {bbox,center,width,height,area,fill,rgb} "
+                "(visual menu buttons; click center); "
                 "api.sample_cells(frame,rect,cols,rows,inset=0.3); api.cell_fractions(frame,rect,cols,rows,rgb,tol=40); "
                 "api.find_color(frame,rgb,tol=40,min_area=6,region=None)->blob dict/None; "
                 "api.components(mask,min_area=4,max_components=64)->list of {area,center:(x,y),bbox:(x0,y0,x1,y1 "
@@ -1575,6 +1584,20 @@ class PiHarness:
                 "api.press('space',100)/press('e',120); api.click(x,y,...); api.elapsed_s property(not call); "
                 "api.finish(msg,success=True); seconds 1-240(up to 240s).",
                 "GAME CLASS CRIB (generic):",
+                "- Grid calibration: after start call api.find_board_grid(frame) on the ACTIVE frame; use returned "
+                "bbox/cols/rows exactly — never guess insets/fixed rows/cols. None => menu/overlay/transition: NEVER "
+                "write your own fallback grid search; click Play via OCR/find_buttons or Enter/Space then "
+                "poll find_board_grid every ~200ms up to ~8s; re-calibrate after restart/death. "
+                "Palette=api.top_colors(region=rect); occupancy=api.cell_fractions(...).",
+                "- Entity front/head: identify by face/eyes/front pixels or motion (new leading cell after a move); NEVER "
+                "min/max bbox corner. Vectorize per-frame cell masks (cell_fractions/mask_grid), no Python per-cell loops/"
+                "OCR in tight loop; target >=10fps; handle death/menu restart inside.",
+                "- Grid play state: ordered body head→tail; block body minus tail; take a BFS step only if post-move flood "
+                "space >= len+3 or tail reachable, else follow tail/maximize space; never reverse into neck. Sudden "
+                "occupancy jump (>2 cells/frame or >board/3) or missing HUD = menu/death/overlay, NOT growth: growth "
+                "must be +1 per move, never count jumps as eaten; reset baseline, restart via OCR/find_buttons, poll "
+                "find_board_grid and verify active board; finish success only with HUD/score OCR or stable growth on "
+                "active board.",
                 "- 2D arcade/maze: COARSE grid ~20-60 cells (never 200-400); dot/pellet/wall lattice pitch; cache "
                 "static wall grid/flood once. Per cell api.maze_step(player_cell,dot_cells,ghost_cells,wall_grid,"
                 "power=pellet_cells); press key for res['step']; direction key on EVERY cell entry; turn only at "

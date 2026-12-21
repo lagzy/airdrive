@@ -351,6 +351,7 @@ class WinOcr:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready = threading.Event()
         self._engine = None
+        self._engines: list[Any] = []
         self._error: str | None = None
         self._lock = threading.Lock()
         self._closed = False
@@ -381,21 +382,39 @@ class WinOcr:
             from winrt.windows.globalization import Language
             from winrt.windows.media.ocr import OcrEngine
 
-            engine = None
+            engines: list[Any] = []
+            seen_tags: set[str] = set()
+
+            def _add_engine(eng) -> None:
+                if eng is None:
+                    return
+                try:
+                    tag = str(getattr(eng, "recognizer_language", None).language_tag or "")
+                except Exception:
+                    tag = ""
+                key = tag.strip().lower() or f"engine-{len(engines)}"
+                if key in seen_tags:
+                    return
+                seen_tags.add(key)
+                engines.append(eng)
+
             if self.language:
                 try:
-                    engine = OcrEngine.try_create_from_language(Language(self.language))
+                    _add_engine(OcrEngine.try_create_from_language(Language(self.language)))
                 except Exception:
-                    engine = None
-            if engine is None:
-                try:
-                    engine = OcrEngine.try_create_from_user_profile_languages()
-                except Exception:
-                    engine = None
-            if engine is None:
+                    pass
+            # Also load the user's system/profile language so non-English UI
+            # labels (for example Cyrillic menus) are readable alongside
+            # English.  Typical systems have en-US + a local language pack.
+            try:
+                _add_engine(OcrEngine.try_create_from_user_profile_languages())
+            except Exception:
+                pass
+            if not engines:
                 self._error = "Windows OCR has no installed language pack."
                 return
-            self._engine = engine
+            self._engines = engines
+            self._engine = engines[0]
         except Exception as exc:
             self._error = f"{type(exc).__name__}: {exc}"
             return
@@ -439,7 +458,13 @@ class WinOcr:
         stream.seek(0)
         decoder = await BitmapDecoder.create_async(stream)
         bitmap = await decoder.get_software_bitmap_async()
-        return await self._engine.recognize_async(bitmap)
+        results = []
+        for engine in self._engines or ([self._engine] if self._engine is not None else []):
+            try:
+                results.append(await engine.recognize_async(bitmap))
+            except Exception:
+                continue
+        return results
 
     async def _recognize_raw(self, data: bytes):
         if not data:
@@ -458,10 +483,10 @@ class WinOcr:
         """Recognize a JPEG frame into lines/words (pixel coordinates)."""
         if not jpeg:
             return OcrResult(width=width, height=height)
-        raw = await self._recognize_raw(jpeg)
-        if raw is None:
+        raws = await self._recognize_raw(jpeg)
+        if not raws:
             return OcrResult(width=width, height=height)
-        return _extract(raw, width, height)
+        return _merge_language_results(raws, width, height)
 
     def read_sync(
         self,
@@ -534,11 +559,49 @@ class WinOcr:
         empty = OcrResult(width=width, height=height)
         if not png or png_w <= 0 or png_h <= 0 or width <= 0 or height <= 0:
             return empty
-        raw = await self._recognize_raw(png)
-        if raw is None:
+        raws = await self._recognize_raw(png)
+        if not raws:
             return empty
-        native = _extract(raw, png_w, png_h)
+        native = _merge_language_results(raws, png_w, png_h)
         return _scale_result(native, png_w, png_h, width, height)
+
+
+def _merge_language_results(raws, width: int, height: int) -> OcrResult:
+    """Merge OCR lines from multiple language engines without duplicates."""
+    if raws is None:
+        raw_list = []
+    elif isinstance(raws, (list, tuple)):
+        raw_list = list(raws)
+    else:
+        raw_list = [raws]
+    results = [_extract(raw, width, height) for raw in raw_list]
+    lines: list[OcrLine] = []
+    seen: list[tuple[str, float, float, float, float]] = []
+    for result in results:
+        for line in result.lines:
+            text = norm_label(line.text)
+            if not text:
+                continue
+            x, y, w, h = line.rect
+            duplicate = False
+            for prev_text, px, py, pw, ph in seen:
+                if prev_text != text:
+                    continue
+                ix0, iy0 = max(x, px), max(y, py)
+                ix1, iy1 = min(x + w, px + pw), min(y + h, py + ph)
+                if ix1 > ix0 and iy1 > iy0:
+                    inter = (ix1 - ix0) * (iy1 - iy0)
+                    union = max(1.0, w * h + pw * ph - inter)
+                    if inter / union >= 0.4:
+                        duplicate = True
+                        break
+            if duplicate:
+                continue
+            seen.append((text, x, y, w, h))
+            lines.append(line)
+    if len(results) > 1:
+        lines.sort(key=lambda ln: (round(ln.rect[1], 1), round(ln.rect[0], 1)))
+    return OcrResult(lines=tuple(lines), width=int(width), height=int(height))
 
 
 def _scale_result(

@@ -27,8 +27,10 @@ model turns.
    `desktop_play`; go straight to code. Skip `desktop_browser` unless the DOM
    exposes exact state.
 2. **One script does everything.** In the same controller call: handle
-   loading/popups/modals, start or restart the game, calibrate (~8s PROBE:
-   frame size, play rect, palette, HUD), validate one action (~15s TRIAL),
+   loading/popups/modals, **start or restart the game first**, then calibrate
+   on the **ACTIVE play frame** (~8s PROBE: frame size, play rect/grid,
+   palette, HUD; menus dim or cover boards, so never calibrate on a menu
+   overlay), validate one action (~15s TRIAL),
    play (<=90s per FULL cycle, repeating cycles inside the call's budget up to
    240s where enabled), and verify the goal. Never return after a read-only
    PROBE or just to print logs/constants — log them once as JSON inside the
@@ -59,6 +61,14 @@ model turns.
    timeout. Use short timeouts (50-250ms) in loops, only when waiting for an
    expected change. Never use long timeouts like 3000ms on static screens or
    menus — read with `grab()` and act.
+7. **OCR misses are common on non-Latin or stylized menus.** If `click_text`
+   cannot find the expected Play/Start label, do not fall through to random
+   keys. Call `api.find_buttons(frame, region=playfield)` and try the
+   lower-half candidates top-to-bottom (or equivalent `top_colors` +
+   `components`), clicking each center and checking whether
+   `api.find_board_grid` returns an active board (HUD/player visible). Only
+   then calibrate. If no visible start after ~8s, finish with a blocker and
+   the observed OCR/scene; never loop idly.
 
 ## Generic perception calibration
 - **Detect frame-size changes.** Compare `api.frame_info()` width/height with
@@ -83,10 +93,34 @@ model turns.
   defensively and keep the last known good value on OCR misses.
 
 ## 2D board/grid games
-- Localize the board rect, call `api.detect_grid(frame, rect, cols=None,
-  rows=None)` (hints are a fallback), then read every cell with
+- Start the game first, then calibrate on an **active** frame: call
+  `api.find_board_grid(frame)` (returns the exact board `bbox` plus
+  `cols`/`rows`/`cell_w`/`cell_h`/`confidence`). If it returns `None`, a menu,
+  popup or transition is still covering/dimming the board — click Play via
+  OCR/`api.find_buttons` or Enter/Space, then poll `api.find_board_grid` every
+  ~200ms up to ~8s. **Never write your own fallback grid/checkerboard search**
+  or guess insets/fixed dimensions when it returns `None`; a wrong grid makes
+  every later observation wrong. If it returns a grid, reuse that exact rect
+  and `cols`/`rows`; call `api.detect_grid` only when `find_board_grid` is
+  unavailable.
+- Read every cell with `api.cell_fractions`/`api.mask_grid` (vectorized) or
   `api.sample_cells` medians plus `api.ocr`/`api.find_text` glyphs into a
-  state matrix (empty, wall, piece, goal, score).
+  state matrix (empty, wall, piece, goal, score). Never loop over every cell
+  in Python on each frame when a fraction grid can compute occupancy in one
+  pass; target ≥10 fps and keep OCR out of the tight loop.
+- Identify the moving entity's **front/head** from face/eyes/front pixels or
+  from motion between frames (the new leading cell after a known move); never
+  take an arbitrary bounding-box corner/rightmost cell as the head. Confirm
+  direction on the first move, and re-calibrate after restart/death.
+- For grid movement: keep the ordered body head→tail; block body cells
+  except the tail; take a BFS step only if the post-move flood space is at
+  least body length + 3 (or the tail remains reachable), otherwise follow the
+  tail/maximize space and never reverse into the neck. A sudden occupancy jump
+  (>2 cells in one frame or >board/3) or missing HUD means a menu/death/
+  overlay, **not growth** (growth is +1 per move; never count jumps as
+  eaten): reset the baseline, restart via OCR/find_buttons, poll
+  `find_board_grid`, verify the active board, and finish success only with
+  HUD/score OCR or stable growth on an active board.
 - Plan in controller code before sending input: simulate moves, run
   search/lookahead/heuristics (`api.bfs` or plain Python), and track visited
   states/hashes to avoid repeating dead positions. Choose the best move, not
@@ -104,6 +138,11 @@ Generic algorithm for grid-based real-time movement, chasing, and pellets:
   mask by color, downsample to a corridor grid (cell = tile size), then cache
   `free_cells`, wall mask, corridor graph/intersections, and distance fields.
   Recompute only on frame-size/map/level change.
+- **Detect menu/death and restart inside the loop.** A sudden jump in occupied
+  cells (a large menu card/overlay) or disappearance of the moving entity
+  means death/menu, not a new game state. Restart via the same OCR/visual
+  button helper, verify the active board, re-run `api.find_board_grid(frame)`,
+  and resume; never keep steering stale cells.
 - **Update only dynamic entities per frame.** Crop the play ROI; detect player,
   dots/pellets, power-ups and enemies with calibrated masks (`api.color_mask`,
   `api.find_all_color`, `api.components`). Match blobs to tracks by nearest

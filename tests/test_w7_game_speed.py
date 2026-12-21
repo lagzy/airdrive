@@ -28,12 +28,12 @@ GAME_2048_URL = game_launcher.GAME_CATALOG["2048"]
 # ---------------------------------------------------------------- fast game route
 def test_game_route_constants_catalog_and_thinking_level():
     assert routing.GAME_MODEL == "muse-ember-1.1"
-    assert routing.GAME_EFFORT == "low"
+    assert routing.GAME_EFFORT == "medium"
     assert routing.GAME_FALLBACK_MODEL == "hy4-flash"
     assert routing.GAME_FALLBACK_EFFORT == "none"
     assert routing.GAME_MODEL in PLANNER_MODELS
     assert "low" in PLANNER_MODELS[routing.GAME_MODEL]["efforts"]
-    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, routing.GAME_EFFORT) == "low"
+    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, routing.GAME_EFFORT) == "medium"
     assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "high") == "high"
     assert (
         pi_harness.models_config()["providers"]["airdrive-proxy"]["models"][0]["maxTokens"]
@@ -120,7 +120,7 @@ def test_game_route_fallback_is_optional_and_never_overrides_explicit_choice(mon
     primary = routing.route_for_task(
         "play snake", base_model="muse-ember-1.1", base_effort="high", game=True
     )
-    assert (primary.model, primary.effort) == ("muse-ember-1.1", "low")
+    assert (primary.model, primary.effort) == ("muse-ember-1.1", "medium")
 
     fallback = routing.route_for_task(
         "play snake",
@@ -308,7 +308,7 @@ def _make_harness_class(retryable_first: bool = False):
 @pytest.mark.parametrize(
     ("game_cfg", "expected", "retryable_first"),
     [
-        ({}, [("muse-ember-1.1", "low"), ("hy4-flash", "none")], False),
+        ({}, [("muse-ember-1.1", "medium"), ("hy4-flash", "none")], False),
         (
             {"game_model": "gpt-6-luna", "game_effort": "high"},
             [("gpt-6-luna", "high"), ("gpt-6-luna", "high")],
@@ -316,7 +316,7 @@ def _make_harness_class(retryable_first: bool = False):
         ),
         # A watchdog stall before any tool turn retries the same game route
         # (the provider hiccup, not a model incompatibility).
-        ({}, [("muse-ember-1.1", "low"), ("muse-ember-1.1", "low")], True),
+        ({}, [("muse-ember-1.1", "medium"), ("muse-ember-1.1", "medium")], True),
     ],
 )
 def test_engine_game_route_logs_and_retries_fast_model_without_mutating_settings(
@@ -712,7 +712,7 @@ def test_game_task_prompt_inlines_playbook_without_loading_skill_first():
     )
     prompt = harness._compose_prompt("Play the puzzle to 12", None)
     assert "GAME TASK" in prompt
-    assert len(prompt) <= 6800, len(prompt)
+    assert len(prompt) <= 8800, len(prompt)
     assert "MANDATORY EXECUTION RULES" in prompt
     assert "ONE desktop_controller call = the WHOLE attempt" in prompt
     assert "Never return after a read-only probe" in prompt
@@ -798,7 +798,7 @@ def test_pi_service_start_prompt_records_game_flag_and_model():
         assert sent[-1]["type"] == "prompt"
         assert sent[-1]["game"] is True
         assert sent[-1]["model"] == routing.GAME_MODEL
-        assert sent[-1]["thinkingLevel"] == "low"
+        assert sent[-1]["thinkingLevel"] == "medium"
         fut.cancel()
         service._run_futures.clear()
 
@@ -874,7 +874,7 @@ def test_bridge_has_compact_game_session_prompt_subset_and_schema():
     game_end = source.index("`;\n\nconst GAME_TOOL_NAMES", game_start)
     full_prompt = source[full_start:full_end]
     game_prompt = source[game_start:game_end]
-    assert len(game_prompt.split()) < len(full_prompt.split()) * 0.6
+    assert len(game_prompt.split()) < len(full_prompt.split()) * 0.75
     for token in (
         "MANDATORY EXECUTION RULES",
         "ONE desktop_controller call = the WHOLE attempt",
