@@ -390,7 +390,7 @@ def test_gameplay_skill_is_indexed_and_contains_generic_guidance_only():
 # ---------------------------------------------------------------- budget / watchdog
 def test_game_turn_budget_defaults_and_caps_lower_limits():
     ctx = _game_context()
-    assert pi_harness.GAME_FIRST_TOOL_TIMEOUT_S == 30.0
+    assert pi_harness.GAME_FIRST_TOOL_TIMEOUT_S == 45.0
     assert _harness()._turn_budget() == 0
     assert _harness(engine=_Engine(7))._turn_budget() == 7
 

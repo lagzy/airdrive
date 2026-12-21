@@ -41,10 +41,10 @@ VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 GAME_MAX_TURNS = 48
 try:
     GAME_FIRST_TOOL_TIMEOUT_S = max(
-        1.0, float(os.environ.get("AIRDRIVE_GAME_FIRST_TOOL_TIMEOUT_S", "30") or 30)
+        1.0, float(os.environ.get("AIRDRIVE_GAME_FIRST_TOOL_TIMEOUT_S", "45") or 45)
     )
 except (TypeError, ValueError):
-    GAME_FIRST_TOOL_TIMEOUT_S = 30.0
+    GAME_FIRST_TOOL_TIMEOUT_S = 45.0
 try:
     GAME_FIRST_TOOL_MAX_S = max(
         GAME_FIRST_TOOL_TIMEOUT_S,

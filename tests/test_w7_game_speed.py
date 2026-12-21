@@ -1090,4 +1090,4 @@ def test_controller_directives_only_for_game_desktop_controller_results():
 
 
 def test_game_first_tool_timeout_is_twenty_seconds():
-    assert pi_harness.GAME_FIRST_TOOL_TIMEOUT_S == 30.0
+    assert pi_harness.GAME_FIRST_TOOL_TIMEOUT_S == 45.0
