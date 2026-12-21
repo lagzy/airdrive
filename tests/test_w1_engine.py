@@ -274,6 +274,18 @@ def test_v4_apply_mute_and_ptt_up_call_set_ptt_held():
 
 
 # ------------------------------------------------------------------ V6 language
+def test_mimo_stt_language_is_auto_detected():
+    engine = _engine()
+    engine.cfg = SimpleNamespace(stt="fake:x", stt_language="en")
+    engine.stt_model = "mimo"
+    assert engine._stt_language() == ""
+    assert engine._stt_language("mimo") == ""
+    assert engine._stt_language("parakeet") == "en"
+    engine.stt_model = "parakeet"
+    assert engine._stt_language() == "en"
+    assert engine._stt_language("mimo") == ""
+
+
 def test_v6_stt_language_normalized_and_forwarded_to_services(monkeypatch):
     engine = _engine()
     engine.cfg = SimpleNamespace(stt="fake:x", stt_language="ES", partial_every_s=0.4, heartbeat_s=2.0)

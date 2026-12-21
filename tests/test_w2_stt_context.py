@@ -336,6 +336,34 @@ def test_make_stt_attaches_context_provider_to_local_whisper():
     assert client._context_value() == "Current task: open chrome"
 
 
+def test_mimo_prompt_auto_detects_russian_and_english():
+    server = _load_server()
+    auto = server.mimo_prompt("")
+    assert "Russian or English" in auto
+    assert "Cyrillic Russian" in auto and "Latin English" in auto
+    assert "Never translate" in auto and "never assume English" in auto
+    assert "The spoken language is English" not in auto
+    # Explicit hints remain available for a caller that asks for one.
+    assert "The spoken language is Russian" in server.mimo_prompt("ru")
+
+
+def test_make_stt_mimo_always_auto_detects_language():
+    cfg = SimpleNamespace(
+        stt_language="en",
+        base_url_unchecked=lambda vendor: "http://127.0.0.1:8178/v1",
+    )
+    client = stt.make_stt("whisper-local:mimo-v2.6-pro", cfg)
+    assert isinstance(client, stt.LocalWhisper)
+    assert client.language == ""
+    assert "language" not in client.form()
+    direct = stt.LocalWhisper("mimo-v2.6-pro", "http://127.0.0.1:8178/v1", "ru")
+    assert direct.language == "" and "language" not in direct.form()
+    # Local single-language engines retain the configured language hint.
+    parakeet = stt.make_stt("whisper-local:parakeet-tdt-0.6b-v2-int8", cfg)
+    assert parakeet.language == "en"
+    assert parakeet.form()["language"] == "en"
+
+
 def test_voice_controller_remembers_final_transcripts_for_next_stt_request():
     seen = []
 

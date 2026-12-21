@@ -49,12 +49,14 @@ STALE_TTL_S = 30.0
 # prompt and no fixed vocabulary list: a static list biased short commands
 # (for example "open chrome" -> "opencode"). Optional compact session context
 # is supplied per request from the client, limited to what was actually said
-# in this session, and marked as untrusted reference data. Language hints are
-# appended only when the request names one (LocalWhisper sends config.toml's
-# stt_language, "en" by default; an empty value stays auto-detect).
+# in this session, and marked as untrusted reference data. MiMo clients send
+# no language hint so it auto-detects the spoken language (RU/EN/etc.); a
+# hint is still honoured when an explicit request names one.
 MIMO_PROMPT = (
     "You are a precise speech-to-text engine for a desktop voice assistant. "
-    "Transcribe the audio verbatim in the language actually spoken; never translate or transliterate. "
+    "The speaker may speak Russian or English. Identify the language from the audio itself and transcribe "
+    "verbatim in that same language and native script: Russian speech must be written in Cyrillic Russian, "
+    "English speech in Latin English. Never translate or transliterate, and never assume English. "
     "Do not add, omit, summarize, or correct words. "
     "Output only the transcript with no quotes, labels, or commentary."
 )
@@ -291,7 +293,9 @@ class STTEngine:
         self.model_name = os.environ.get("AIRDRIVE_STT_MODEL", default_model)
         self.device = "cpu"
         self.compute = "int8"
-        self.language = _normalize_language(os.environ.get("AIRDRIVE_STT_LANGUAGE", "en")) or "en"
+        self.language = _normalize_language(os.environ.get("AIRDRIVE_STT_LANGUAGE", "en"))
+        if not self.language and self.engine != "mimo":
+            self.language = "en"
         self.recognizer = None
         if self.engine == "cohere":
             self._load_cohere()
@@ -910,9 +914,12 @@ class STTHandler(_AuthHandler):
                        "cloud": compute == "cloud" or engine_name == "mimo",
                        "ok": True}
             if path == "/health":
-                language = (getattr(eng, "language", None)
-                            or _normalize_language(os.environ.get("AIRDRIVE_STT_LANGUAGE", "en"))
-                            or "en")
+                if hasattr(eng, "language"):
+                    language = _normalize_language(getattr(eng, "language", None))
+                else:
+                    language = _normalize_language(os.environ.get("AIRDRIVE_STT_LANGUAGE", "en"))
+                if not language:
+                    language = "auto" if engine_name == "mimo" else "en"
                 payload["build_id"] = BUILD_ID
                 payload["language"] = language
             self._json(200, payload)

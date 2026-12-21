@@ -486,6 +486,100 @@ def test_local_whisper_stream_error_event_raises_local_speech_error(monkeypatch)
         asyncio.run(whisper.transcribe_stream(b"\0\0" * 160, 16000))
 
 
+def test_service_env_mimo_is_auto_language(monkeypatch):
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    for lang in ("en", "ru", "auto", ""):
+        env = services._service_env("mimo", "mimo-v2.6-pro", "t", lang)
+        assert env["AIRDRIVE_STT_ENGINE"] == "mimo"
+        assert env["AIRDRIVE_STT_LANGUAGE"] == ""
+
+
+def test_sync_services_source_updates_stale_installed_scripts(monkeypatch, tmp_path):
+    installed = tmp_path / "airdrive-services"
+    installed.mkdir()
+    stale = installed / "server.py"
+    stale.write_text("# stale server\n", encoding="utf-8")
+    monkeypatch.setattr(services, "SERVICES_DIR", installed)
+    source = Path(__file__).resolve().parents[1] / "services"
+    logs: list[str] = []
+    assert services.sync_services_source(logs.append) is True
+    assert stale.read_bytes() == (source / "server.py").read_bytes()
+    assert (installed / "download_models.py").read_bytes() == (source / "download_models.py").read_bytes()
+    assert any("updated local services server.py" in line for line in logs)
+    # Idempotent once installed scripts match the bundle.
+    assert services.sync_services_source(logs.append) is False
+
+
+def test_ensure_services_syncs_bundle_before_build_check_and_restarts(monkeypatch, tmp_path):
+    installed = tmp_path / "airdrive-services"
+    installed.mkdir()
+    stale_bytes = b"# old installed server\n"
+    (installed / "server.py").write_bytes(stale_bytes)
+    old_build = hashlib.sha256(stale_bytes).hexdigest()
+    monkeypatch.setattr(services, "TOKEN_PATH", tmp_path / "token")
+    monkeypatch.delenv("AIRDRIVE_SERVICE_TOKEN", raising=False)
+    monkeypatch.setattr(services, "SERVICES_DIR", installed)
+    monkeypatch.setattr(services, "services_ready", lambda: True)
+    monkeypatch.setattr(services, "current_stt_model",
+                        lambda: "parakeet-tdt-0.6b-v2-int8")
+    monkeypatch.setattr(services, "health_info", lambda: {
+        "engine": "parakeet", "model": "parakeet-tdt-0.6b-v2-int8",
+        "language": "en", "build_id": old_build,
+    })
+    stopped = []
+    monkeypatch.setattr(services, "stop_all_servers", lambda: stopped.append(True))
+    monkeypatch.setattr(services, "_wait_down", lambda timeout: True)
+    monkeypatch.setattr(services, "load_user_env", lambda: None)
+    if sys.platform == "win32":
+        py = installed / ".venv" / "Scripts" / "python.exe"
+    else:
+        py = installed / ".venv" / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text("", encoding="utf-8")
+
+    class Started(Exception):
+        pass
+
+    seen = []
+    def fake_popen(*args, **kwargs):
+        seen.append(kwargs)
+        raise Started()
+
+    monkeypatch.setattr(services.subprocess, "Popen", fake_popen)
+    with pytest.raises(Started):
+        services.ensure_services(log=None, wait_s=0.1)
+    source = Path(__file__).resolve().parents[1] / "services" / "server.py"
+    assert (installed / "server.py").read_bytes() == source.read_bytes()
+    assert stopped == [True]
+    assert seen and seen[0]["env"]["AIRDRIVE_STT_LANGUAGE"] == "en"
+
+
+def test_ensure_services_accepts_mimo_auto_health_but_rejects_en(monkeypatch, tmp_path):
+    installed = tmp_path / "airdrive-services"
+    installed.mkdir()
+    monkeypatch.setattr(services, "SERVICES_DIR", installed)
+    monkeypatch.setattr(services, "TOKEN_PATH", tmp_path / "token")
+    monkeypatch.delenv("AIRDRIVE_SERVICE_TOKEN", raising=False)
+    monkeypatch.setattr(services, "services_ready", lambda: True)
+    monkeypatch.setattr(services, "current_stt_model", lambda: "mimo-v2.6-pro")
+    monkeypatch.setattr(services, "server_build_id", lambda path=None: "b1")
+    health = {"engine": "mimo", "model": "mimo-v2.6-pro",
+              "language": "auto", "build_id": "b1"}
+    monkeypatch.setattr(services, "health_info", lambda: health)
+    # Configured language "en" is ignored for MiMo; auto health is accepted.
+    assert services.ensure_services(log=None, wait_s=0.1, engine="mimo",
+                                    model="mimo-v2.6-pro", language="en") is None
+    stopped = []
+    monkeypatch.setattr(services, "stop_all_servers", lambda: stopped.append(True))
+    monkeypatch.setattr(services, "_wait_down", lambda timeout: True)
+    monkeypatch.setattr(services, "load_user_env", lambda: None)
+    health["language"] = "en"
+    with pytest.raises(RuntimeError):
+        services.ensure_services(log=None, wait_s=0.1, engine="mimo",
+                                 model="mimo-v2.6-pro", language="en")
+    assert stopped == [True]
+
+
 def test_service_env_language_normalization(monkeypatch):
     monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
     assert services._service_env("parakeet", "m", "t")["AIRDRIVE_STT_LANGUAGE"] == "en"

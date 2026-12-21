@@ -90,6 +90,16 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
+def is_mimo_model(model: str | None) -> bool:
+    """True for the MiMo speech model, which auto-detects spoken language.
+
+    MiMo must not be pinned to the configured ``stt_language`` (often ``en``
+    for local Whisper/Parakeet): doing so forces Russian speech into English.
+    Its neutral prompt transcribes the language actually spoken instead.
+    """
+    return "mimo" in str(model or "").strip().lower()
+
+
 VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
 
 
@@ -270,6 +280,10 @@ class LocalWhisper(OpenAITranscription):
         context_provider=None,
     ):
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
+        if is_mimo_model(self.model):
+            # MiMo is multilingual on-device-style auto detection; never send
+            # the config language hint that would translate Russian to English.
+            self.language = ""
         self.timeout_s = timeout_s
         self.context_provider = context_provider
         self._client_obj: httpx.AsyncClient | None = None
@@ -644,7 +658,7 @@ def voice_stays_local(config: Config) -> bool:
 
 def make_stt(spec: str, config: Config, context_provider=None) -> STT:
     vendor, model = split_spec(spec)
-    language = getattr(config, "stt_language", "")
+    language = "" if is_mimo_model(model) else getattr(config, "stt_language", "")
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "off":

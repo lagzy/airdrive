@@ -250,6 +250,72 @@ def server_build_id(path: Path | None = None) -> str:
         return ""
 
 
+def bundled_services_dir() -> Path | None:
+    """Repository/bundle ``services/`` source directory beside the app, if present."""
+    candidate = Path(__file__).resolve().parent.parent / "services"
+    try:
+        if (candidate / "server.py").is_file():
+            return candidate
+    except OSError:
+        pass
+    return None
+
+
+def sync_services_source(log=None) -> bool:
+    """Copy bundled services scripts into SERVICES_DIR when they changed.
+
+    Source checkouts update ``services/server.py`` faster than the installed
+    copy under ``~/airdrive-services``. Without this sync the running app
+    keeps launching the old server and its build-id check only compares the
+    stale installed file with itself. Atomic writes avoid half-copied files.
+    """
+    source = bundled_services_dir()
+    if source is None:
+        return False
+    try:
+        if SERVICES_DIR.resolve() == source.resolve() or not SERVICES_DIR.is_dir():
+            return False
+    except OSError:
+        return False
+    changed = False
+    for name in ("server.py", "download_models.py", "requirements.txt"):
+        src = source / name
+        if not src.is_file():
+            continue
+        try:
+            data = src.read_bytes()
+        except OSError:
+            continue
+        target = SERVICES_DIR / name
+        try:
+            if target.is_file() and target.read_bytes() == data:
+                continue
+        except OSError:
+            pass
+        tmp = target.with_name(f"{target.name}.tmp-{os.getpid()}")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            if log:
+                try:
+                    log(f"could not update local services {name}: {type(exc).__name__}")
+                except Exception:
+                    pass
+            continue
+        changed = True
+        if log:
+            try:
+                log(f"updated local services {name}")
+            except Exception:
+                pass
+    return changed
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -555,11 +621,14 @@ def _service_env(engine: str, model: str, token: str,
     go_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
     if go_key:
         env["OPENCODE_GO_API_KEY"] = go_key
+    # MiMo auto-detects RU/EN (and other languages); an empty env value keeps
+    # it out of the "en" default that local single-language engines need.
+    stt_language = "" if _engine_name(engine) == "mimo" else (_normalize_language(language) or "en")
     env.update({
         "AIRDRIVE_STT_ENGINE": engine,
         "AIRDRIVE_STT_MODEL": model,
         "AIRDRIVE_STT_THREADS": "4",
-        "AIRDRIVE_STT_LANGUAGE": _normalize_language(language) or "en",
+        "AIRDRIVE_STT_LANGUAGE": stt_language,
         "AIRDRIVE_STT_PORT": str(STT_PORT),
         "AIRDRIVE_PROXY_PORT": str(PROXY_PORT),
         "AIRDRIVE_SERVICE_TOKEN": token,
@@ -758,7 +827,11 @@ def ensure_services(log=None, wait_s: float = 50.0,
         token = service_token(create=True)
     except TypeError:
         token = service_token()
-    desired_language = _normalize_language(language) or "en"
+    # Refresh the installed server from the app bundle before comparing its
+    # build id, so a stale server is detected and restarted with the new code.
+    sync_services_source(log)
+    is_mimo = _engine_name(engine) == "mimo"
+    desired_language = "" if is_mimo else (_normalize_language(language) or "en")
     expected_build = server_build_id()
 
     def matches() -> bool:
@@ -775,7 +848,10 @@ def ensure_services(log=None, wait_s: float = 50.0,
             return False
         if "language" in info:
             reported_lang = _normalize_language(info.get("language"))
-            if (reported_lang or "en") != desired_language:
+            if is_mimo:
+                if reported_lang:
+                    return False
+            elif (reported_lang or "en") != desired_language:
                 return False
         return True
 
@@ -811,7 +887,7 @@ def ensure_services(log=None, wait_s: float = 50.0,
     _rotate_log(err_path)
     out = open(out_path, "ab", buffering=0)
     err = open(err_path, "ab", buffering=0)
-    say(f"starting local speech + proxy services ({engine}/{model}, {desired_language})…")
+    say(f"starting local speech + proxy services ({engine}/{model}, {desired_language or 'auto'})…")
     popen_kwargs: dict = {}
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW

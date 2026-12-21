@@ -2409,11 +2409,18 @@ class AirDriveEngine:
         self._idle_state()
         self._bootstrap_ok = True
 
-    def _stt_language(self) -> str:
-        """Normalized STT language forwarded to local services ("" = auto)."""
-        try:
-            from airdrive.core.audio.stt import normalize_language
+    def _stt_language(self, model: str | None = None) -> str:
+        """Normalized STT language forwarded to local services ("" = auto).
 
+        MiMo is multilingual and auto-detects the spoken language (RU/EN);
+        it must not inherit the global ``stt_language = "en"`` default.
+        """
+        active = self.stt_model if model is None else model
+        try:
+            from airdrive.core.audio.stt import is_mimo_model, normalize_language
+
+            if is_mimo_model(active):
+                return ""
             return normalize_language(getattr(getattr(self, "cfg", None), "stt_language", "") or "")
         except Exception:
             value = getattr(getattr(self, "cfg", None), "stt_language", "") or ""
@@ -2530,7 +2537,7 @@ class AirDriveEngine:
                 await asyncio.to_thread(services.stop_all_servers)
                 self._services_proc = await asyncio.to_thread(
                     services.ensure_services, self._log, 50.0, spec["engine"], spec["model"],
-                    language=self._stt_language(),
+                    language=self._stt_language(model),
                 )
                 if self._shutdown_requested:
                     return
@@ -2572,7 +2579,7 @@ class AirDriveEngine:
                             50.0,
                             old_spec["engine"],
                             old_spec["model"],
-                            language=self._stt_language(),
+                            language=self._stt_language(old_model),
                         )
                     except Exception as restore_exc:
                         _debug(f"restore previous speech service failed: {restore_exc}")
