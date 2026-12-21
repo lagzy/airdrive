@@ -2899,6 +2899,45 @@ class ControllerAPI:
         self._record_frame(frame, grab_ms=grab_ms, seq=seq)
         return frame
 
+    def _normal_menu_buttons(self, frame, region=None):
+        """Filtered primary/stacked menu buttons, never own UI or art cards."""
+        try:
+            import numpy as np
+
+            arr = np.asarray(frame)
+            if arr.ndim != 3 or arr.shape[2] < 3:
+                return []
+            h, w = int(arr.shape[0]), int(arr.shape[1])
+            buttons = self.find_buttons(frame=arr[:, :, :3], region=region)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            return []
+        out = []
+        max_h = max(44.0, min(130.0, 0.16 * h))
+        for b in buttons or ():
+            if not isinstance(b, dict):
+                continue
+            try:
+                bw = int(b.get("width", 0) or 0)
+                bh = int(b.get("height", 0) or 0)
+                detail = float(b.get("detail", 0.0) or 0.0)
+                cx, cy = b.get("center", (0.0, 0.0))
+                cx, cy = float(cx), float(cy)
+            except Exception:
+                continue
+            if bw < 120 or bh < 18 or bh > max_h or detail < 0.01:
+                continue
+            if not (0.08 * w <= cx <= 0.92 * w and 0.20 * h <= cy <= 0.93 * h):
+                continue
+            out.append(b)
+        return out
+
+    def _primary_play_button(self, frame, region=None):
+        """Return the topmost normal-sized Play/menu button, never own UI."""
+        items = self._normal_menu_buttons(frame, region=region)
+        return items[0] if items else None
+
     def _auto_game_menu_recover(self, frame):
         """Click the primary menu button after an active board disappears.
 
@@ -2912,9 +2951,9 @@ class ControllerAPI:
         if not isinstance(cache, dict):
             # One-time initial start: if the controller starts on a menu with
             # a visible Play/Start button, click it immediately instead of
-            # letting generated scripts stall on grid polling.  Restricted to
-            # a detected playfield panel so browser chrome/taskbar are never
-            # considered.
+            # letting generated scripts stall on grid polling.  Prefer the
+            # detected playfield panel; if detection fails, the button helper
+            # still rejects browser chrome/AirDrive's top-center own UI.
             if getattr(self, "_auto_menu_initial_checked", False):
                 return frame
             self._auto_menu_initial_checked = True
@@ -2924,30 +2963,19 @@ class ControllerAPI:
                 raise
             except Exception:
                 pf = None
-            if not isinstance(pf, dict) or not pf.get("bbox"):
+            region = tuple(pf["bbox"]) if isinstance(pf, dict) and pf.get("bbox") else None
+            pick = self._primary_play_button(frame, region=region)
+            if not isinstance(pick, dict) and region is not None:
+                pick = self._primary_play_button(frame)
+            if not isinstance(pick, dict):
                 return frame
-            try:
-                buttons = self.find_buttons(frame=frame, region=tuple(pf["bbox"]))
-            except (ControllerStopped, ControllerFinished):
-                raise
-            except Exception:
-                buttons = []
-            wide = [
-                b
-                for b in buttons or ()
-                if isinstance(b, dict)
-                and int(b.get("width", 0) or 0) >= 120
-                and float(b.get("detail", 0.0) or 0.0) >= 0.01
-            ]
-            if not wide:
-                return frame
-            pick = wide[0]
             self._auto_menu_busy = True
             try:
                 try:
                     cx, cy = pick.get("center", (0.0, 0.0))
                     self.click(float(cx), float(cy))
                     self._grid_checked_at = None
+                    self._grid_checked_ok = False
                     self.log(f"auto_menu_start: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
                 except (ControllerStopped, ControllerFinished):
                     raise
@@ -2972,39 +3000,34 @@ class ControllerAPI:
         self._grid_checked_at = now
         if self._grid_checked_ok:
             return frame
-        # Use the detected playfield panel rather than the cached board bbox:
-        # clipping the menu to the board rect can turn a tall preview card into
-        # a wide button-like component that outranks Play, while full-frame
-        # scanning could include AirDrive's own top-center UI.
+        # Menus are overlaid on the board, so the cached board bbox contains
+        # Play/New Game while excluding browser chrome and AirDrive's own
+        # top-center orb/capsule.  Fall back to playfield only when the cached
+        # rect has no normal-sized primary button.
         try:
-            pf = self.find_playfield(frame=frame)
+            pick = self._primary_play_button(frame, region=tuple(cache["bbox"]))
         except (ControllerStopped, ControllerFinished):
             raise
         except Exception:
-            pf = None
-        region = tuple(pf["bbox"]) if isinstance(pf, dict) and pf.get("bbox") else None
-        try:
-            buttons = self.find_buttons(frame=frame, region=region)
-        except (ControllerStopped, ControllerFinished):
-            raise
-        except Exception:
-            buttons = []
-        wide = [
-            b
-            for b in buttons or ()
-            if isinstance(b, dict)
-            and int(b.get("width", 0) or 0) >= 120
-            and float(b.get("detail", 0.0) or 0.0) >= 0.01
-        ]
-        if not wide:
+            pick = None
+        if not isinstance(pick, dict):
+            try:
+                pf = self.find_playfield(frame=frame)
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                pf = None
+            region = tuple(pf["bbox"]) if isinstance(pf, dict) and pf.get("bbox") else None
+            pick = self._primary_play_button(frame, region=region)
+        if not isinstance(pick, dict):
             return frame
-        pick = wide[0]
         self._auto_menu_busy = True
         try:
             try:
                 cx, cy = pick.get("center", (0.0, 0.0))
                 self.click(float(cx), float(cy))
                 self._grid_checked_at = None
+                self._grid_checked_ok = False
                 self.log(f"auto_menu_restart: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
             except (ControllerStopped, ControllerFinished):
                 raise
@@ -4172,6 +4195,47 @@ class ControllerAPI:
                     return out
                 return None
 
+        def _roi_ref_rgb(rect):
+            """Median board RGB: stable across active play, drops on dim menus."""
+            x0, y0, x1, y1 = (int(v) for v in rect)
+            x0, x1 = max(0, min(width, x0)), max(0, min(width, x1))
+            y0, y1 = max(0, min(height, y0)), max(0, min(height, y1))
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                return None
+            roi = arr[y0:y1:4, x0:x1:4, :3].reshape(-1, 3)
+            if roi.size == 0:
+                return None
+            med = np.median(roi.astype(np.float32), axis=0)
+            return [int(round(float(v))) for v in med]
+
+        def _finalize_grid(out):
+            """Cache only a verified active board (no Play/menu overlay)."""
+            if out is None:
+                return None
+            # Two or more stacked normal-sized buttons inside the detected
+            # board mean the checkerboard is a dimmed menu backdrop, not an
+            # active board (a single horizontal entity can resemble a button).
+            try:
+                if len(self._normal_menu_buttons(arr, region=tuple(out["bbox"]))) >= 2:
+                    return None
+            except (ControllerStopped, ControllerFinished):
+                raise
+            except Exception:
+                pass
+            ref = _roi_ref_rgb(out["bbox"])
+            remembered = dict(out)
+            remembered["shape"] = (height, width)
+            if ref is not None:
+                remembered["ref_rgb"] = ref
+            self._last_board_grid = remembered
+            self._grid_checked_at = time.monotonic()
+            self._grid_checked_ok = True
+            try:
+                self.state["_airdrive_grid_cache"] = remembered
+            except Exception:
+                pass
+            return out
+
         def _grid_result(rect, source, rgb=None):
             gx0, gy0, gx1, gy1 = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
             if gx1 <= gx0 or gy1 <= gy0:
@@ -4241,15 +4305,6 @@ class ControllerAPI:
                 float(best.get("confidence", 0.0)), int(best.get("width", 0)) * int(best.get("height", 0))
             ):
                 best = out
-                remembered = dict(out)
-                remembered["shape"] = (height, width)
-                self._last_board_grid = remembered
-                self._grid_checked_at = time.monotonic()
-                self._grid_checked_ok = True
-                try:
-                    self.state["_airdrive_grid_cache"] = remembered
-                except Exception:
-                    pass
             return out
 
         # 1) Largest uniform playfield in the search region. On an active
@@ -4272,12 +4327,16 @@ class ControllerAPI:
                 rgb=pf.get("rgb"),
             )
             if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
-                return out
+                fin = _finalize_grid(out)
+                if fin is not None:
+                    return fin
 
         # 2) Direct grid detection on the requested region.
         out = _consider((rx0, ry0, rx1, ry1), "region")
         if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
-            return out
+            fin = _finalize_grid(out)
+            if fin is not None:
+                return fin
 
         # 3) Dominant rectangular color components inside the region (catches
         # an inner checkerboard/tile board surrounded by a header/margin).
@@ -4327,8 +4386,10 @@ class ControllerAPI:
                     continue
                 out = _consider((bx0 + rx0, by0 + ry0, bx1 + rx0, by1 + ry0), "component", rgb=rgb)
                 if out is not None and float(out.get("confidence", 0.0)) >= 0.5:
-                    return out
-        return best
+                    fin = _finalize_grid(out)
+                    if fin is not None:
+                        return fin
+        return _finalize_grid(best)
 
     def _validate_cached_grid(
         self,
@@ -4359,6 +4420,18 @@ class ControllerAPI:
             if x1 - x0 < 24 or y1 - y0 < 24:
                 return False
             roi = arr[y0:y1, x0:x1]
+            ref = cache.get("ref_rgb")
+            if not isinstance(ref, (list, tuple)) or len(ref) != 3:
+                return False
+            try:
+                sample = roi[::4, ::4, :3].reshape(-1, 3).astype(np.float32)
+                if sample.size == 0:
+                    return False
+                cur = np.median(sample, axis=0)
+                if float(np.mean(np.abs(cur - np.asarray(ref, dtype=np.float32)))) > 28.0:
+                    return False
+            except Exception:
+                return False
             target_w = max(16, int(roi.shape[1] * 0.5))
             target_h = max(16, int(roi.shape[0] * 0.5))
             if roi.shape[1] >= 80 and roi.shape[0] >= 80:
@@ -4618,20 +4691,9 @@ class ControllerAPI:
         # already ranked topmost-primary and uniform preview strips are
         # filtered out.  OCR is a fallback because a controller-worker OCR
         # call can take seconds/be unavailable.
-        try:
-            buttons = self.find_buttons(frame=arr, region=region)
-        except (ControllerStopped, ControllerFinished):
-            raise
-        except Exception:
-            buttons = []
-        wide = [
-            b
-            for b in buttons or ()
-            if isinstance(b, dict)
-            and int(b.get("width", 0) or 0) >= 120
-            and float(b.get("detail", 0.0) or 0.0) >= 0.01
-        ]
-        pick = wide[0] if wide else (buttons[0] if buttons else None)
+        pick = self._primary_play_button(arr, region=region)
+        if not isinstance(pick, dict) and region is not None:
+            pick = self._primary_play_button(arr)
         if isinstance(pick, dict):
             try:
                 cx, cy = pick.get("center", (0.0, 0.0))

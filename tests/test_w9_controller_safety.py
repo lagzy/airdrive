@@ -1206,6 +1206,94 @@ def test_auto_game_menu_clicks_primary_button_after_active_board_is_lost():
     assert backend.events, "auto menu recovery should click the primary button"
 
 
+def test_menu_grid_is_not_cached_and_airdrive_top_ui_is_ignored():
+    import numpy as np
+
+    menu = np.full((720, 1280, 3), (41, 55, 20), dtype=np.uint8)
+    # AirDrive's own top-center orb/capsule controls (wide + labeled).
+    menu[40:74, 500:660] = (17, 85, 204)
+    menu[48:62, 550:610] = (245, 245, 245)
+    menu[40:74, 760:920] = (17, 85, 204)
+    menu[48:62, 805:875] = (245, 245, 245)
+    menu[392:456, 516:765] = (167, 217, 72)  # uniform preview strip
+    menu[465:504, 516:716] = (17, 85, 204)  # Play
+    menu[478:492, 590:642] = (245, 245, 245)
+    menu[514:553, 516:765] = (17, 85, 204)  # Settings
+    menu[527:541, 600:690] = (245, 245, 245)
+
+    # An unseen dimmed menu backdrop is never returned/cached as a board.
+    api = _make_api(_config(seconds=10.0, auto_game_menu=True))
+    try:
+        assert api.find_board_grid(frame=menu) is None
+        assert api._last_board_grid is None
+    finally:
+        api.close()
+
+    class SeqCapture(_Capture):
+        def grab_fresh(self, display, max_edge=0):
+            return Image.fromarray(menu, "RGB")
+
+    backend = _Backend()
+    api = _make_api(
+        _config(seconds=10.0, auto_game_menu=True),
+        backend=backend,
+        capture=SeqCapture(),
+        sleep_fn=lambda seconds: None,
+    )
+    try:
+        api.grab()
+    finally:
+        api.close()
+    assert any("auto_menu_start" in line for line in api.logs)
+    assert any("(616,484)" in line for line in api.logs)
+    assert not any("(580,57)" in line or "(840,57)" in line for line in api.logs)
+    assert any(ev.kind == "mouse_down" for ev in backend.events)
+
+
+def test_cached_board_rejects_dimmed_menu_and_never_clicks_own_ui():
+    import numpy as np
+
+    active = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for r in range(15):
+        for c in range(17):
+            color = (163, 209, 74) if (r + c) % 2 == 0 else (146, 195, 70)
+            active[180 + r * 30:180 + (r + 1) * 30, 385 + c * 30:385 + (c + 1) * 30] = color
+    menu = (active * 0.30).astype(np.uint8)
+    # AirDrive top-center own controls.
+    menu[40:74, 500:660] = (17, 85, 204)
+    menu[48:62, 550:610] = (245, 245, 245)
+    menu[40:74, 760:920] = (17, 85, 204)
+    menu[48:62, 805:875] = (245, 245, 245)
+    # Clipped preview card + stacked game menu buttons inside the board rect.
+    menu[180:430, 516:765] = (78, 194, 251)
+    menu[465:504, 516:716] = (17, 85, 204)
+    menu[478:492, 590:642] = (245, 245, 245)
+    menu[514:553, 516:765] = (17, 85, 204)
+    menu[527:541, 600:690] = (245, 245, 245)
+
+    class SeqCapture(_Capture):
+        def grab_fresh(self, display, max_edge=0):
+            return Image.fromarray(menu, "RGB")
+
+    backend = _Backend()
+    api = _make_api(
+        _config(seconds=10.0, auto_game_menu=True),
+        backend=backend,
+        capture=SeqCapture(),
+        sleep_fn=lambda seconds: None,
+    )
+    try:
+        assert api.find_board_grid(frame=active) is not None
+        time.sleep(0.31)
+        api.grab()
+    finally:
+        api.close()
+    assert any("auto_menu_restart" in line for line in api.logs)
+    assert any("(616,484)" in line for line in api.logs)
+    assert not any("(580,57)" in line or "(840,57)" in line for line in api.logs)
+    assert backend.events
+
+
 def test_start_game_clicks_topmost_labeled_primary_button():
     import numpy as np
 
