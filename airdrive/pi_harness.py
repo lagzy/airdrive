@@ -39,11 +39,17 @@ READY_TIMEOUT_S = 25.0
 LINE_LIMIT = 16 * 1024 * 1024
 VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 GAME_MAX_TURNS = 48
-GAME_FIRST_TOOL_TIMEOUT_S = 20.0
+try:
+    GAME_FIRST_TOOL_TIMEOUT_S = max(
+        1.0, float(os.environ.get("AIRDRIVE_GAME_FIRST_TOOL_TIMEOUT_S", "30") or 30)
+    )
+except (TypeError, ValueError):
+    GAME_FIRST_TOOL_TIMEOUT_S = 30.0
 GAME_DIAGNOSTIC_NEXT_STEP = (
-    "NEXT STEP (mandatory): diagnostic-only run — write ONE complete desktop_controller script now "
-    "that handles dialogs/start/calibration/play/verify end-to-end; do not make another probe-only "
-    "call; return only on verified goal or concrete blocker."
+    "NEXT STEP — STOP PROBING. The game/match may already be running in real time while you spend "
+    "model turns. Do NOT run another inspect/calibrate/log-only controller call. Your next "
+    "desktop_controller must include the full menu->start->calibrate->play loop and continue playing "
+    "until verified win/loss/timeout (or real blocker). If you already started the match, losing time now."
 )
 GAME_COMPLETE_NEXT_STEP = (
     "NEXT STEP (mandatory): if the goal is not verified yet, write ONE desktop_controller call that "
@@ -57,6 +63,33 @@ GAME_SUCCESS_REJECTED_NOTE = (
     "Re-check calibration (grid origin/pitch, entity and pellet masks, blocked cells) and the real "
     "win/level-clear evidence (next-level READY, maze flash, intermission screen, target tile/score); "
     "actually play and verify before finishing."
+)
+GAME_SUPERVISOR_NOTE = (
+    "SUPERVISOR (replan now): controller ended stopped/error/timed out or reported loss/stall/repeated "
+    "click/target lost. DO NOT rerun the same script unchanged; analyze logs/visible_text/final screenshot, "
+    "change strategy/constants/structure, and rewrite ONE new desktop_controller script in this same task. "
+    "If it is losing repeatedly (score deficit/deaths), stop/return early and change strategy instead of "
+    "grinding to defeat."
+)
+_GAME_ABNORMAL_STATUS = {
+    "stopped",
+    "error",
+    "failed",
+    "timeout",
+    "timed_out",
+    "timedout",
+    "aborted",
+    "stalled",
+}
+_GAME_LOSS_STALL_RE = re.compile(
+    r"(?:"
+    r"\bloss\b|\blose\b|\blosing\b|\blost\b|\bdefeat(?:ed)?\b|\bgame[ _-]?over\b|"
+    r"\byou (?:died|lost)\b|\bdied\b|\bdeath\b|\bdead\b|"
+    r"\bstall(?:ed)?\b|\bstuck\b|\bno (?:score|progress)\b|\bscore (?:unchanged|stagnant|deficit)\b|"
+    r"\btarget[ _-]?lost\b|\brepeat(?:ed|ing)?[ _-]?(?:click|loop|action)\b|\bno change\b|"
+    r"\btime(?:d)?[ _-]?out\b|\btimeout\b"
+    r")",
+    re.IGNORECASE,
 )
 _API_SIGNATURE_ERROR_TOKENS = (
     "unexpected keyword argument",
@@ -1227,6 +1260,70 @@ class PiHarness:
         if duration is None:
             duration = 0.0
 
+        def _visible_summary(raw: Any) -> str:
+            items: list[str] = []
+            if isinstance(raw, str):
+                items = [part.strip() for part in raw.splitlines() if part.strip()]
+            elif isinstance(raw, (list, tuple)):
+                for item in raw:
+                    value = item.get("text") if isinstance(item, dict) else item
+                    if value is not None and str(value).strip():
+                        items.append(str(value).strip())
+            seen: set[str] = set()
+            kept: list[str] = []
+            total = 0
+            for item in items:
+                key = item.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                kept.append(item)
+                total += len(item)
+                if len(kept) >= 6 or total >= 180:
+                    break
+            return " | ".join(kept)[:240]
+
+        stop_status = str(details.get("status") or "").strip().lower()
+        stop_reason = " ".join(
+            str(details.get(key) or "")
+            for key in ("stop_reason", "reason")
+            if details.get(key)
+        ).lower()
+        visible_raw = details.get("visible_text")
+        if visible_raw is None:
+            visible_raw = result.get("visible_text")
+        visible_summary = _visible_summary(visible_raw)
+        logs_raw = details.get("logs")
+        if logs_raw is None:
+            logs_raw = result.get("logs")
+        if isinstance(logs_raw, (list, tuple)):
+            logs_blob = "\n".join(str(line) for line in logs_raw if line is not None)
+        else:
+            logs_blob = str(logs_raw or "")
+        scan_text = "\n".join(
+            part
+            for part in (
+                text,
+                logs_blob,
+                visible_summary,
+                str(details.get("error") or ""),
+                str(details.get("result") or ""),
+                stop_reason,
+                str(result.get("error") or ""),
+            )
+            if part
+        )
+        steered = (
+            stop_status == "steered"
+            or "because the user sent a new instruction" in text.lower()
+        )
+        abnormal_stop = (
+            stop_status in _GAME_ABNORMAL_STATUS
+            or bool(details.get("timed_out"))
+            or any(token in stop_reason for token in _GAME_ABNORMAL_STATUS)
+        )
+        loss_or_stall = bool(_GAME_LOSS_STALL_RE.search(scan_text))
+
         notes: list[str] = []
         out = dict(result)
         out["details"] = details
@@ -1251,6 +1348,11 @@ class PiHarness:
                 notes.append(GAME_DIAGNOSTIC_NEXT_STEP)
             else:
                 notes.append(GAME_COMPLETE_NEXT_STEP)
+        if not steered and not keep_success and (abnormal_stop or loss_or_stall):
+            supervisor_note = GAME_SUPERVISOR_NOTE
+            if visible_summary:
+                supervisor_note += f" visible_text: {visible_summary}"
+            notes.insert(0, supervisor_note)
         error_text = f"{text} {details.get('error') or ''}".lower()
         if any(token in error_text for token in _API_SIGNATURE_ERROR_TOKENS):
             notes.append(GAME_API_ERROR_NOTE)
@@ -1393,7 +1495,7 @@ class PiHarness:
         detail += f" | {target_segment} | Opened: " + ", ".join(opened_bits) + "."
         lines = [
             "GAME TASK (already open/foregrounded; controllers never change focus; do NOT reopen browser, "
-            "press alt+F4, close apps, blindly click New Game, or call api.play_game (removed)):",
+            "alt+F4, blindly click New Game, api.play_game (removed)):",
             detail,
         ]
         try:
@@ -1411,69 +1513,75 @@ class PiHarness:
         lines.extend(
             [
                 "MANDATORY EXECUTION RULES (one shot):",
-                "- ONE desktop_controller call = the WHOLE attempt: handle loading/popups/start/play/continue/"
-                "restart/game-over/death + calibrate + play + verify in ONE script. Never return after a read-only "
-                "probe or diagnostics — adapt/store diagnostics in logs/checkpoints; return only on verified "
-                "goal/win/level-clear OR real blocker with concrete evidence. Max 2-3 calls; every retry changes "
-                "code/constants.",
-                "- Popups: OCR Welcome/Tutorial/Cookie/Modal text -> dismiss inside SAME controller (close X top-right "
-                "or No/Skip/Close/Play via OCR/DOM/desktop_browser), re-grab and VERIFY modal OCR gone; never assume "
-                "guessed coordinates.",
-                "- Reads: use api.grab() (immediate) for reads; next_frame/wait_change only short timeouts (~50-250ms) "
-                "when waiting. Slice ONE frame in numpy, not per-cell grab_roi; do NOT call grab_roi/ocr per cell/move "
-                "in a loop; cache OCR/static geometry, crop HUD/modal regions, throttle OCR (~1Hz). NEVER call "
-                "api.ocr() on the full frame inside a gameplay loop (seconds per call): use fast pixel checks "
-                "(color fraction/bbox/HUD bar/beige/red tint) for state and small cropped OCR only at milestones.",
+                "- ONE desktop_controller call = the WHOLE attempt: start/play/continue/restart/"
+                "game-over/death + play/verify in ONE script. Never return after a read-only probe; return "
+                "only on verified goal/win/level-clear OR real blocker with concrete evidence. Max 2-3 calls; every "
+                "retry changes code/constants.",
+                "- Popups: OCR Welcome/Tutorial/Cookie/Modal text -> dismiss inside SAME controller, VERIFY modal OCR "
+                "gone; never assume guessed coordinates.",
+                "- Menus: desktop_browser observe read-only. Real-time NEVER click Start/Play/ONE PLAYER/Play Solo/EASY/"
+                "difficulty apart (clock runs); click INSIDE SAME controller (calibrates/plays/verifies/returns). "
+                "Turn-based DOM OK. Probe/calibrate pre-start only; once started play — never return/log/finish. "
+                "Canvas/no DOM same controller 4 rounds: grab->OCR lines+state (region= clipped to canvas, never "
+                "taskbar/chrome) -> api.click_text(label, exact=False, region=game_rect) (whole-word/split-label; "
+                "exact=True falls back) (start/play/1P/difficulty/Easy..Hard/Continue/OK) or arrow keys+return; "
+                "easiest/default; log; wait 1s, VERIFY (menu gone, HUD/board/ball visible) in cropped game/menu "
+                "region (not page-wide WELCOME); before play loop; 2-3 OCR fail -> log OCR, DO NOT blind-loop/burn "
+                "budget: within ~5-10s api.finish('blocker: menu/start button not found — <OCR text>', success=False); "
+                "play not started ~2s -> abort early with visible state; no idle at menus.",
+                "- Starting without playing = losing real time; next call MUST be ONE complete "
+                "menu→start→calibrate→play→verify script, no menu-only calls.",
+                "- Reads: use api.grab() (immediate) for reads; timeouts (~50-250ms); Slice ONE frame in numpy; "
+                "do NOT call grab_roi/ocr per cell/move in a loop; cache OCR/static geometry, throttle OCR (~1Hz).",
                 "- Playbook inlined — do NOT call desktop_skill first (desktop_skill optional). First tool MUST be "
-                "desktop_controller (~50-60 line script; output-length latency); desktop_browser only when DOM exposes "
-                "state; no per-game hardcoding: derive from live frames, cache geometry/calibration in api.state.",
-                "- Exact API: grab()/grab_roi(x0,y0,x1,y1)/next_frame(timeout_ms=...) -> numpy uint8 RGB (H,W,3) "
-                "(not PIL); api.top_colors(frame,count=8)->list[((r,g,b),fraction)]; "
-                "api.sample_cells(frame,rect,cols,rows,inset=0.3); api.cell_fractions(frame,rect,cols,rows,"
-                "rgb,tol=40); api.find_color(frame,rgb,tol=40,min_area=6,region=None)->blob dict/None; "
-                "api.find_all_color(...)->blob dicts(area/center/bbox/width/height); api.components(mask,min_area=4,"
-                "max_components=64); api.color_mask/range_mask/hsv_mask; api.mask_grid(mask,rect,cols,rows,"
-                "threshold=0.0); api.bfs_distances(starts,blocked,width=None,height=None,max_dist=0); "
-                "api.maze_step(player,targets,enemies,blocked,power=None,speed_ratio=0.95,margin=1.0)->"
-                "{step,target,kind,safe,dist,danger,reason}; api.estimate_motion(prev,cur)->{dx,dy,confidence}; "
-                "api.diff(prev,cur,threshold=24,region=None)->{changed_fraction,changed_pixels,bbox,mean_delta}; "
-                "api.ocr(frame=None,region=None,scale=1.0)->"
-                "line dicts{text,x,y,w,h,cx,cy,words}; api.press('space',100)/press('e',120) (key is POSITIONAL; use "
-                "'space' not ' ', names: letters, up/down/left/right, return, escape, tab, shift, ctrl, alt; chords "
-                "'ctrl+l'); api.click(x,y,...); api.elapsed_s "
-                "property(not call); api.finish(msg,success=True); seconds 1-240(up to 240s).",
+                "desktop_controller (~50-60 line; output-length latency); desktop_browser only when DOM exposes state; "
+                "no per-game hardcoding; cache geometry/calibration in api.state.",
+                "- API: grab()/grab_roi(x0,y0,x1,y1)/next_frame(timeout_ms=...) -> numpy uint8 RGB (H,W,3) "
+                "(not PIL); api.find_playfield(frame=None,min_area_frac=0.03,max_edge_margin=0.03,min_fill=0.55,"
+                "tol=35)->{bbox:(x0,y0,x1,y1),x0,y0,x1,y1,width,height,center:(cx,cy),area,fill,rgb}|None; "
+                "api.sample_cells(frame,rect,cols,rows,inset=0.3); api.cell_fractions(frame,rect,cols,rows,rgb,tol=40); "
+                "api.find_color(frame,rgb,tol=40,min_area=6,region=None)->blob dict/None; "
+                "api.components(mask,min_area=4,max_components=64)->list of {area,center:(x,y),bbox:(x0,y0,x1,y1 "
+                "half-open),width,height,x,y,w,h alias} (find_color/find_all_color same; area/center/bbox/width/height); "
+                "api.color_mask/range_mask/hsv_mask; api.mask_grid(mask,rect,cols,rows,threshold=0.0); "
+                "api.bfs_distances(starts,blocked,width=None,height=None,max_dist=0); "
+                "api.estimate_motion->{dx,dy,confidence}; "
+                "api.ocr(frame=None,region=None,scale=1.0)->line dicts{text,x,y,w,h,cx,cy,words}; "
+                "api.click_text(text,exact=True,region=None,scale=1.0,button='left')->match/None; "
+                "api.wait_for_text(text,timeout_ms=3000,region=None,poll_ms=150,exact=True)->match/None; "
+                "api.press('space',100)/press('e',120); api.click(x,y,...); api.elapsed_s property(not call); "
+                "api.finish(msg,success=True); seconds 1-240(up to 240s).",
                 "GAME CLASS CRIB (generic):",
-                "- 2D arcade/maze (use the fast built-ins — MANDATORY for >=15fps): COARSE grid ~20-60 cells (never "
-                "200-400); infer pitch from dot/pellet/wall lattice or known geometry, cache static wall grid/flood once. "
-                "Build each color mask on the maze ROI and reduce it to the grid with api.mask_grid(mask, rect, cols, "
-                "rows, threshold) — NEVER write Python per-cell loops or call full-frame components each frame (they "
-                "drop to ~2fps). On each cell entry call api.maze_step(player_cell, dot_cells, ghost_cells, wall_grid, "
-                "power=pellet_cells) and press the direction key for res['step'] (step=[x,y] cell; convert step-player "
-                "to up/down/left/right); do NOT hand-write BFS/ghost avoidance unless maze_step is unavailable. Send a "
-                "direction key on EVERY cell entry (buffered input), turn only at junctions, replan only on cell "
-                "transitions/events; loop >=15fps (grab -> masks -> mask_grid -> maze_step -> press -> sleep ~30ms). "
-                "Dots/pellets calibrated; track ALL enemy colors/per-enemy speed/frightened; auto death/respawn/restart; "
-                "level clear = maze flash/next-level READY; game-over may need reload/reopen URL. VALIDATE calibration "
-                "once: log cols x rows, walkable count, dots count, player/enemy cells; if walkable <50 or dots == 0, fix "
-                "masks/pitch/origin — never declare success without observed clear evidence and real gameplay inputs.",
-                "- 3D FPS/sandbox: enter the level once (click Play/Play Solo or OCR/DOM), then follow menu defaults "
-                "with keys and verify the HUD bar appears — do not burn turns re-clicking entry. Keyboard-first "
-                "deterministic loop (hold move+run, strafe, calibrated turn keys/mouse X only; verify keys once); fire "
-                "short bursts only when an enemy/motion is in front (conserve ammo); press use at doors/blocked "
-                "walls/switches; detect stuck via api.diff(prev,cur,region=view_roi)['changed_fraction'] staying very "
-                "low across two bursts on a center/upper view ROI excluding weapon+HUD (threshold ~0.10; moving frames "
-                "are usually 0.15-0.8, weapon bob alone 0.02-0.06) (then back up/turn/recover); use wall-following, "
-                "not timer-based random turns; "
-                "read HUD/health on small cropped regions throttled (~1Hz) or pixel tests — only health 0%/uniform red "
-                "overlay means dead (not red/brown walls); respawn on death; detect cleared via HUD bar gone + beige "
-                "intermission/bright screen (not full-frame OCR per step).",
-                "- Board/grid: read tile VALUES via palette/OCR, search/lookahead, debounce unchanged moves, verify "
-                "exact target (tile vs total score); verify level/win/goal before api.finish(...).",
-                "- Paddle/ball games: start via the visible ONE PLAYER button; locate the playfield rect and track ball "
-                "+ paddle blobs with calibrated colors/motion, predict the ball's intercept on your paddle line, move "
-                "with mouse x/y or keys without over-shooting, and verify score/win via small HUD OCR; when the ball "
-                "disappears and a WIN/PLAY AGAIN overlay appears, finish(success=True) immediately; keep the loop fast "
-                "(>=15fps), no full-frame OCR per frame.",
+                "- 2D arcade/maze: COARSE grid ~20-60 cells (never 200-400); dot/pellet/wall lattice pitch; cache "
+                "static wall grid/flood once. Per cell api.maze_step(player_cell,dot_cells,ghost_cells,wall_grid,"
+                "power=pellet_cells); press key for res['step']; direction key on EVERY cell entry; turn only at "
+                "junctions; replan only on cell transitions/events; loop >=15fps; Dots/pellets calibrated; auto "
+                "death/respawn/restart; maze flash/next-level READY=clear; game-over may need reload/reopen URL.",
+                "- 3D FPS/sandbox: enter once; hold move+run, calibrated turn keys/mouse X; fire short bursts only when "
+                "an enemy/motion is in front; press use at doors/blocked walls/switches; detect stuck via "
+                "api.diff(prev,cur,region=view_roi)['changed_fraction'] very low x2 bursts -> back up/turn/recover; "
+                "HUD/health on small cropped regions: 0%/red=dead; respawn; cleared=HUD gone.",
+                "- Board: read tile VALUES via palette/OCR; debounce unchanged moves; verify exact target (tile vs total "
+                "score), win before api.finish(...).",
+                "- Playfield: pf=api.find_playfield(frame) first; pf bbox=canvas; if None fallback largest dark/dominant "
+                "region, reject border/full-width bboxes, validate size/fill; clamp blobs/score OCR/inputs inside "
+                "(reject chrome/header/nav/ads); crop score/winner OCR to canvas strip/overlay only; mouse pointer "
+                "INSIDE playfield for mousemove; before loop verify paddle blob near expected edge + mouse/key test "
+                "moves it, else recalibrate/abort.",
+                "- Overlays: check win/loss/game-over/next-level ~1s UNCONDITIONALLY (small throttled canvas/center OCR "
+                "or big-text pixel check), NOT gated on score digits (may be unreadable); WIN/PLAY AGAIN/GAME OVER/YOU "
+                "WIN/LEVEL CLEAR are large/reliable — end immediately with correct result. If static + no overlay/NPC/"
+                "level progress a few seconds with inputs, abort early with visible_text/final frame.",
+                "- Paddle/ball: start ONE PLAYER; mouse=api.move (not click) inside canvas your side; never assume left "
+                "paddle yours—jiggle pointer/key, see which moves, map score side; ball=SMALL MOVING blob, not largest "
+                "square (static/tall dashes/score/paddles): 2 frames/diff/motion or exclude center column rejects "
+                "static glyphs; track continuity/velocity; verify score/win via HUD OCR; WIN/PLAY AGAIN overlay may be "
+                "opponent win — success ONLY if your side won (score/winner text, paddle winning), else "
+                "api.finish('lost: ...', success=False).",
+                "- SUPERVISOR/replan: log/report progress in logs/finish (score/lives/health/level; loss vs win). DO NOT "
+                "rerun the same script — analyze logs/visible_text/screenshot, change strategy/constants/structure, "
+                "rewrite controller in the same task; if losing repeatedly (deficit/deaths) stop/return early. Keep "
+                "total controller calls small (<=4).",
             ]
         )
         return lines

@@ -596,6 +596,11 @@ _GAME_IT_RE = re.compile(
     r"снова|еще\s+раз|еще|заново|давай\s+еще)(?:\s+(?:again|now|снова|еще\s+раз))?$",
     re.I,
 )
+_GAME_IT_PREFIX_RE = re.compile(
+    r"^(?:it|this|that|the\s+game|this\s+game|that\s+game|game|"
+    r"(?:в\s+)?(?:нее|ее|это|эту)(?:\s+игру)?|игру)(?:\b.*)?$",
+    re.I,
+)
 _GAME_MARKER_RE = re.compile(
     r"\b(?:game|games|browser|web|online)\b|\b(?:игр[а-я]*|браузер[а-я]*|онлайн)\b",
     re.I,
@@ -686,8 +691,14 @@ def _parse_game_command(cleaned: str, *, last_game: str | None = None) -> Parsed
                 action = "play"
     if not action:
         rest = s
-        # A bare game name ("snake", "змейка") is not acted on; only clear
-        # commands. (Falls through to the regular parser/planner.)
+        # Bare known catalog game names ("pong", "2048", "змейка") are
+        # unambiguous play requests: open the page and play it. Unknown bare
+        # words still fall through to the regular parser/planner.
+        bare_name = game_launcher.canonical_game(rest)
+        if bare_name and game_launcher.is_known_game(bare_name):
+            return ParsedLocal(
+                "game", raw=cleaned, action="play", text=bare_name, target_score=None
+            )
         return None
 
     rest, target_score = _strip_game_score(rest)
@@ -702,7 +713,9 @@ def _parse_game_command(cleaned: str, *, last_game: str | None = None) -> Parsed
                     target_score=target_score,
                 )
             return None
-        if _GAME_IT_RE.fullmatch(rest):
+        if _GAME_IT_RE.fullmatch(rest) or (
+            remembered and _GAME_IT_PREFIX_RE.fullmatch(rest)
+        ):
             return ParsedLocal(
                 "game", raw=cleaned, action="play", text=remembered,
                 target_score=target_score,

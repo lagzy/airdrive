@@ -18,12 +18,12 @@ FAST_MODEL = "deepseek-v4.1-flash-fast"
 KIMI_FAST_MODEL = "glm-5.3-flash"
 # Fast model/effort for game play tasks (browser page already opened, no
 # reasoning vision + tool calls). User Settings are never mutated.
-GAME_MODEL = "hy4-flash"
-GAME_EFFORT = "none"
+GAME_MODEL = "muse-ember-1.1"
+GAME_EFFORT = "high"
 # Optional fallback if the primary game route fails at the API layer (never
 # the default, and never overrides an explicit env/config choice).
-GAME_FALLBACK_MODEL = "claude-haiku-5-5"
-GAME_FALLBACK_EFFORT = "low"
+GAME_FALLBACK_MODEL = "hy4-flash"
+GAME_FALLBACK_EFFORT = "none"
 # Models that are already fast enough to keep for simple tasks.
 FLASH_MODELS = frozenset(
     {

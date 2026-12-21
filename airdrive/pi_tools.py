@@ -35,6 +35,33 @@ class ToolError(RuntimeError):
     """A model-visible tool failure (returned with isError=True)."""
 
 
+class _ControllerCancel:
+    """Cancel predicate for controller runs: steer, emergency stop, shutdown."""
+
+    def __init__(self, steer_signal: Any = None, killswitch: Any = None, engine: Any = None) -> None:
+        self._steer = steer_signal
+        self._killswitch = killswitch
+        self._engine = engine
+
+    def is_set(self) -> bool:
+        try:
+            if getattr(self._engine, "_shutdown_requested", False):
+                return True
+        except Exception:
+            pass
+        try:
+            if self._killswitch is not None and getattr(self._killswitch, "stopped", False):
+                return True
+        except Exception:
+            pass
+        try:
+            if self._steer is not None and self._steer.is_set():
+                return True
+        except Exception:
+            pass
+        return False
+
+
 HOVER_DWELL_S = 0.7
 VERIFY_SETTLE_S = 0.12
 VERIFY_RETRY_SETTLE_S = 0.18
@@ -460,6 +487,39 @@ def _foreground_dialog_kind(info: dict[str, Any]) -> tuple[str, str] | None:
     if any(rx.match(title) for rx in _OPEN_SAVE_FG_TITLES):
         return "file_dialog", f"{app or 'dialog'} — {title}"
     return None
+
+
+_SHELL_OVERLAY_APPS = frozenset(
+    {
+        "shellexperiencehost",
+        "startmenuexperiencehost",
+        "searchhost",
+        "searchapp",
+        "shellhost",
+        "lockapp",
+    }
+)
+
+
+def _is_shell_overlay(info: dict[str, Any]) -> bool:
+    app = str((info or {}).get("app") or "").strip().casefold()
+    if app.endswith(".exe"):
+        app = app[:-4]
+    return app in _SHELL_OVERLAY_APPS
+
+
+def _dismiss_shell_overlay_escape() -> bool:
+    """Best-effort Escape tap to close a Windows shell flyout (Win32 only)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.keybd_event(0x1B, 0, 0, None)
+        time.sleep(0.02)
+        user32.keybd_event(0x1B, 0, 2, None)
+        return True
+    except Exception:
+        return False
 
 
 def foreground_window_info() -> dict[str, Any]:
@@ -3423,13 +3483,76 @@ class PiToolHost:
         if not isinstance(include_image, bool):
             include_image = True
         description = str(args.get("description") or "").strip()[:120]
+        fg_info = self._foreground_info_safe()
+        shared_pids = self._shared_browser_pids()
         preflight_error = controller_focus_preflight_error(
-            self._foreground_info_safe(),
+            fg_info,
             owner_pid=os.getpid(),
-            shared_browser_pids=self._shared_browser_pids(),
+            shared_browser_pids=shared_pids,
         )
         if preflight_error:
             raise ToolError(preflight_error)
+        try:
+            fg_pid = int(fg_info.get("pid") or 0)
+        except (TypeError, ValueError):
+            fg_pid = 0
+        # Bind this controller run to its target process(es). For game/shared
+        # browser runs that is the shared browser PID; for ordinary desktop
+        # work it is the app that was foreground when the controller started.
+        # The worker aborts if the target closes or focus leaves it instead of
+        # typing/clicking whatever app happens to be on screen later.
+        active_brain = getattr(self.engine, "_active_brain", None)
+        game_ctx = getattr(active_brain, "game_context", None) if active_brain is not None else None
+        if not isinstance(game_ctx, dict):
+            game_ctx = None
+        shared_game = bool(shared_pids) and (
+            bool(getattr(self, "_browser_shared", False)) or game_ctx is not None
+        )
+        if shared_game:
+            target_pids = list(shared_pids)
+            if fg_pid not in target_pids and fg_pid != os.getpid():
+                fg_dialog = _foreground_dialog_kind(fg_info)
+                if fg_dialog and fg_dialog[0] == "security":
+                    raise ToolError(
+                        f"Security dialog is in focus ({fg_dialog[1]}); refusing to "
+                        "run a game controller over it."
+                    )
+                # Recover from a shell flyout (notifications/start/search) or
+                # another stray window by dismissing shell UI and raising the
+                # shared game browser, then verifying focus. Never click into
+                # the other window; only our own shared browser is focused.
+                session = getattr(self, "_browser", None) or getattr(
+                    self.engine, "_shared_game_browser", None
+                )
+                for _attempt in range(2):
+                    if _is_shell_overlay(fg_info):
+                        _dismiss_shell_overlay_escape()
+                        await asyncio.sleep(0.15)
+                    if session is not None:
+                        try:
+                            await self._bring_browser_to_front(session)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.18)
+                    fg_info = self._foreground_info_safe()
+                    try:
+                        fg_pid = int(fg_info.get("pid") or 0)
+                    except (TypeError, ValueError):
+                        fg_pid = 0
+                    if fg_pid in target_pids:
+                        break
+                if fg_pid not in target_pids:
+                    app = str(fg_info.get("app") or "unknown")
+                    raise ToolError(
+                        "The shared game browser is not focused "
+                        f"(foreground is {app!r}). AirDrive tried to bring the game "
+                        "window to the front but focus did not return; dismiss the "
+                        "dialog/flyout and retry."
+                    )
+        else:
+            target_pids = [fg_pid] if fg_pid and fg_pid != os.getpid() else []
+        target_app = str(fg_info.get("app") or "")
+        target_title = str(fg_info.get("title") or "")
         frame = await self._fresh_frame()
         disp = getattr(self.engine, "display", None) or getattr(frame, "display", None)
         if disp is not None:
@@ -3461,6 +3584,10 @@ class PiToolHost:
             "owner_pid": os.getpid(),
             "worker_key": self._controller_worker_key(),
             "reset_state": self._controller_runs == 0,
+            "target_pids": target_pids,
+            "target_app": target_app,
+            "target_title": target_title,
+            "require_target_focus": bool(target_pids),
         }
 
         # Use the main capturer's high-fps shared frame channel when the
@@ -3578,7 +3705,7 @@ class PiToolHost:
                 config,
                 timeout_s=seconds + 8.0,
                 progress_cb=progress_cb,
-                cancel_event=steer_signal,
+                cancel_event=_ControllerCancel(steer_signal, self.killswitch, self.engine),
             )
             ok = bool(outcome.get("ok"))
             if isinstance(outcome, dict):
@@ -3675,6 +3802,19 @@ class PiToolHost:
         error_text = str(outcome.get("error") or "").strip()
         if error_text:
             lines.append("Error:\n" + error_text[-3_000:])
+        visible_text = [
+            str(line)[:80]
+            for line in (outcome.get("visible_text") or [])
+            if str(line).strip()
+        ][:12]
+        target_lost = bool(outcome.get("target_lost"))
+        if target_lost:
+            lines.append(
+                "Target lost: the controller's target window/browser closed or lost focus; "
+                "no further input was sent to other windows."
+            )
+        if visible_text:
+            lines.append("Visible text at stop: " + " | ".join(visible_text)[:900])
         logs = [str(line) for line in (outcome.get("logs") or []) if str(line).strip()]
         if logs:
             tail = "\n".join(logs[-40:])
@@ -3741,6 +3881,8 @@ class PiToolHost:
                 "exit_code": outcome.get("exit_code"),
                 "timed_out": bool(outcome.get("timed_out")),
                 "description": description,
+                "visible_text": visible_text,
+                "target_lost": target_lost,
             },
             "isError": not ok,
         }

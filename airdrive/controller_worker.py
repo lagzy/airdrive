@@ -257,6 +257,8 @@ class ControllerWorker:
                     "stats": {},
                     "state_snapshot": {},
                     "checkpoints": [],
+                    "visible_text": [],
+                    "target_lost": False,
                     "exit_code": 1,
                     "duration_ms": 0.0,
                     "timed_out": False,
@@ -281,6 +283,8 @@ class ControllerWorker:
                     "stats": {},
                     "state_snapshot": {},
                     "checkpoints": [],
+                    "visible_text": [],
+                    "target_lost": False,
                     "exit_code": 1,
                     "duration_ms": 0.0,
                     "timed_out": False,
@@ -414,6 +418,15 @@ class ControllerWorker:
                     self.state[key] = _copy_readonly_views(self.state[key])
             except Exception:
                 pass
+            visible_text: list[str] = []
+            try:
+                if status == "stopped" and bool(getattr(api, "_abnormal_stop", False)):
+                    collect = getattr(api, "_visible_text_diagnostics", None)
+                    if callable(collect):
+                        visible_text = script_runner._clean_visible_text(collect())
+            except Exception:
+                visible_text = []
+            target_lost = bool(getattr(api, "_target_lost", False))
             try:
                 api.close()
             except Exception:
@@ -449,6 +462,8 @@ class ControllerWorker:
                     "state_keys": state_keys,
                     "state_snapshot": state_snapshot,
                     "checkpoints": checkpoints,
+                    "visible_text": visible_text,
+                    "target_lost": target_lost,
                     "result_success": bool(
                         ok
                         and status == "finished"

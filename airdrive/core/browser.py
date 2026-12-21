@@ -180,7 +180,8 @@ def launch_args(
         "--disable-extensions",
         "--disable-default-apps",
         "--disable-component-update",
-        "--disable-features=Translate,MediaRouter",
+        "--disable-translate",
+        "--disable-features=Translate,TranslateUI,MediaRouter",
     ]
     if maximized and not headless:
         args.append("--start-maximized")

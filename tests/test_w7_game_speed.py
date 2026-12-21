@@ -27,20 +27,20 @@ GAME_2048_URL = game_launcher.GAME_CATALOG["2048"]
 
 # ---------------------------------------------------------------- fast game route
 def test_game_route_constants_catalog_and_thinking_level():
-    assert routing.GAME_MODEL == "hy4-flash"
-    assert routing.GAME_EFFORT == "none"
-    assert routing.GAME_FALLBACK_MODEL == "claude-haiku-5-5"
-    assert routing.GAME_FALLBACK_EFFORT == "low"
+    assert routing.GAME_MODEL == "muse-ember-1.1"
+    assert routing.GAME_EFFORT == "high"
+    assert routing.GAME_FALLBACK_MODEL == "hy4-flash"
+    assert routing.GAME_FALLBACK_EFFORT == "none"
     assert routing.GAME_MODEL in PLANNER_MODELS
-    assert "none" in PLANNER_MODELS[routing.GAME_MODEL]["efforts"]
-    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, routing.GAME_EFFORT) == "off"
-    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "high") == "high"
-    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "") == "off"
+    assert "high" in PLANNER_MODELS[routing.GAME_MODEL]["efforts"]
+    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, routing.GAME_EFFORT) == "high"
+    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "low") == "low"
+    assert pi_harness.pi_thinking_level(routing.GAME_MODEL, "") == "low"
     assert (
         pi_harness.pi_thinking_level(
             routing.GAME_FALLBACK_MODEL, routing.GAME_FALLBACK_EFFORT
         )
-        == "low"
+        == "off"
     )
     compat = pi_harness.models_config()["providers"]["airdrive-proxy"]["models"][0]["compat"]
     assert compat.get("requiresToolResultName") is False
@@ -115,7 +115,7 @@ def test_game_route_fallback_is_optional_and_never_overrides_explicit_choice(mon
     primary = routing.route_for_task(
         "play snake", base_model="muse-ember-1.1", base_effort="high", game=True
     )
-    assert (primary.model, primary.effort) == ("hy4-flash", "none")
+    assert (primary.model, primary.effort) == ("muse-ember-1.1", "high")
 
     fallback = routing.route_for_task(
         "play snake",
@@ -124,7 +124,7 @@ def test_game_route_fallback_is_optional_and_never_overrides_explicit_choice(mon
         game=True,
         game_fallback=True,
     )
-    assert (fallback.model, fallback.effort) == ("claude-haiku-5-5", "low")
+    assert (fallback.model, fallback.effort) == ("hy4-flash", "none")
     assert fallback.tier == "game"
 
     explicit = routing.route_for_task(
@@ -300,7 +300,7 @@ def _make_harness_class():
 @pytest.mark.parametrize(
     ("game_cfg", "expected"),
     [
-        ({}, [("hy4-flash", "none"), ("claude-haiku-5-5", "low")]),
+        ({}, [("muse-ember-1.1", "high"), ("hy4-flash", "none")]),
         (
             {"game_model": "gpt-6-luna", "game_effort": "high"},
             [("gpt-6-luna", "high"), ("gpt-6-luna", "high")],
@@ -700,7 +700,7 @@ def test_game_task_prompt_inlines_playbook_without_loading_skill_first():
     )
     prompt = harness._compose_prompt("Play the puzzle to 12", None)
     assert "GAME TASK" in prompt
-    assert len(prompt) <= 6500, len(prompt)
+    assert len(prompt) <= 6800, len(prompt)
     assert "MANDATORY EXECUTION RULES" in prompt
     assert "ONE desktop_controller call = the WHOLE attempt" in prompt
     assert "Never return after a read-only probe" in prompt
@@ -786,7 +786,7 @@ def test_pi_service_start_prompt_records_game_flag_and_model():
         assert sent[-1]["type"] == "prompt"
         assert sent[-1]["game"] is True
         assert sent[-1]["model"] == routing.GAME_MODEL
-        assert sent[-1]["thinkingLevel"] == "off"
+        assert sent[-1]["thinkingLevel"] == "high"
         fut.cancel()
         service._run_futures.clear()
 
@@ -1078,4 +1078,4 @@ def test_controller_directives_only_for_game_desktop_controller_results():
 
 
 def test_game_first_tool_timeout_is_twenty_seconds():
-    assert pi_harness.GAME_FIRST_TOOL_TIMEOUT_S == 20.0
+    assert pi_harness.GAME_FIRST_TOOL_TIMEOUT_S == 30.0

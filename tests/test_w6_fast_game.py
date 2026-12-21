@@ -756,7 +756,30 @@ class _FakeCapturer:
         self.fps = fps
 
 
-def test_controller_capture_emits_hidden_on_depth_transitions(tmp_path):
+def test_controller_capture_keeps_ui_visible_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("AIRDRIVE_HIDE_UI_ON_CONTROLLER", raising=False)
+    engine = _engine(tmp_path)
+    engine.capturer = _FakeCapturer()
+    signal = engine.bridge.capture_hidden_changed
+
+    async def go():
+        token1 = await engine.begin_controller_capture()
+        assert token1 is not None and token1["name"] == "airdrive-shared-test"
+        assert signal.calls == []
+        token2 = await engine.begin_controller_capture()
+        assert token2 is not None
+        assert signal.calls == []
+        await engine.end_controller_capture(token1)
+        assert signal.calls == []
+        await engine.end_controller_capture(token2)
+        assert signal.calls == []
+
+    asyncio.run(go())
+    assert engine._capture_hidden_active is False
+
+
+def test_controller_capture_opt_in_emits_hidden_on_depth_transitions(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIRDRIVE_HIDE_UI_ON_CONTROLLER", "1")
     engine = _engine(tmp_path)
     engine.capturer = _FakeCapturer()
     signal = engine.bridge.capture_hidden_changed

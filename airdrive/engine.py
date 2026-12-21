@@ -248,6 +248,47 @@ def _foreground_pid() -> int:
         return 0
 
 
+def _pid_has_visible_window(pid: int) -> bool | None:
+    """Whether ``pid`` owns a visible, non-minimized top-level window (Win32).
+
+    Returns None when the platform cannot answer (Linux/macOS or error), so
+    callers can fail open only where no check exists.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        pid_i = int(pid or 0)
+    except (TypeError, ValueError):
+        return None
+    if pid_i <= 0:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        found = [False]
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                if user32.IsIconic(hwnd):
+                    return True
+                owner = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if int(owner.value) == pid_i:
+                    found[0] = True
+                    return False
+            except Exception:
+                pass
+            return True
+
+        cb = proc_type(_cb)
+        user32.EnumWindows(cb, 0)
+        return bool(found[0])
+    except Exception:
+        return None
+
+
 def short(text: str, n: int = 26) -> str:
     t = " ".join(str(text).split())
     return t if len(t) <= n else t[: n - 1] + "…"
@@ -2021,8 +2062,23 @@ class AirDriveEngine:
         self._set_capturer_fps(1.0)
 
     # ---------------- controller capture sharing ----------------
+    @staticmethod
+    def _controller_capture_hide_ui_enabled() -> bool:
+        """Whether controller runs should WDA-exclude AirDrive's own UI.
+
+        Default is OFF: WDA_EXCLUDEFROMCAPTURE hides windows from *every*
+        capture client (including remote desktop/VM viewers), which made the
+        orb and control capsule disappear for the local user during games.
+        Opt in explicitly with AIRDRIVE_HIDE_UI_ON_CONTROLLER=1 (or launch
+        AirDrive with --hide-from-capture).
+        """
+        raw = os.environ.get("AIRDRIVE_HIDE_UI_ON_CONTROLLER")
+        if raw is None or not str(raw).strip():
+            return False
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
     def _emit_capture_hidden(self, hidden: bool) -> None:
-        """Tell the UI to hide/show its own overlays during controller capture."""
+        """Tell the UI to exclude/include its own overlays in screen captures."""
         self._capture_hidden_active = bool(hidden)
         bridge = getattr(self, "bridge", None)
         signal = getattr(bridge, "capture_hidden_changed", None)
@@ -2076,7 +2132,10 @@ class AirDriveEngine:
         token = {"name": name, "width": width, "height": height}
         self._controller_capture_token = token
         self._controller_capture_depth = 1
-        self._emit_capture_hidden(True)
+        hide_ui = self._controller_capture_hide_ui_enabled()
+        self._controller_capture_hide_ui = hide_ui
+        if hide_ui:
+            self._emit_capture_hidden(True)
         # Wait for the first published frame (up to 1.2s); controllers read
         # frames directly from shared memory and should never start blind.
         deadline = time.monotonic() + 1.2
@@ -2101,7 +2160,9 @@ class AirDriveEngine:
             self._controller_capture_prev_fps = None
             self._controller_capture_token = None
             self._controller_capture_depth = 0
-            self._emit_capture_hidden(False)
+            if getattr(self, "_controller_capture_hide_ui", False):
+                self._emit_capture_hidden(False)
+                self._controller_capture_hide_ui = False
             raise
         if seq <= 0:
             _debug("controller shared capture produced no initial frame; falling back")
@@ -2114,7 +2175,9 @@ class AirDriveEngine:
             self._controller_capture_prev_fps = None
             self._controller_capture_token = None
             self._controller_capture_depth = 0
-            self._emit_capture_hidden(False)
+            if getattr(self, "_controller_capture_hide_ui", False):
+                self._emit_capture_hidden(False)
+                self._controller_capture_hide_ui = False
             return None
         return token
 
@@ -2135,7 +2198,9 @@ class AirDriveEngine:
             self._controller_capture_depth -= 1
         if self._controller_capture_depth > 0:
             return
-        self._emit_capture_hidden(False)
+        if getattr(self, "_controller_capture_hide_ui", False):
+            self._emit_capture_hidden(False)
+            self._controller_capture_hide_ui = False
         capturer = getattr(self, "capturer", None)
         name = None
         if isinstance(token, dict):
@@ -5858,6 +5923,126 @@ class AirDriveEngine:
             return False
         return bool(isinstance(outcome, dict) and outcome.get("ok"))
 
+    def _abort_game_target(
+        self,
+        reason: str,
+        harness: Any,
+        killswitch: Any,
+    ) -> None:
+        """Stop the whole active task because its game target vanished."""
+        self._game_abort_reason = str(reason or "game target closed")
+        self._log(f"game target lost: {self._game_abort_reason}")
+        try:
+            self._set_state("error", self._game_abort_reason)
+        except Exception:
+            pass
+        try:
+            killswitch.trigger(self._game_abort_reason)
+        except Exception:
+            pass
+        try:
+            harness.interrupt(self._game_abort_reason)
+        except Exception:
+            pass
+
+    async def _watch_game_target(
+        self,
+        harness: Any,
+        killswitch: Any,
+        game_context: dict[str, Any],
+    ) -> None:
+        """Stop immediately when the game browser/window is closed or lost.
+
+        The controller worker also guards every input by target PID/foreground
+        checks, but this engine-side watcher covers gaps between inputs and
+        while the model/Pi side is thinking, so a closed browser can never
+        leave the agent clicking the desktop.
+        """
+        session = None
+        seen_running = False
+        missing_window_checks = 0
+        grace_deadline = time.monotonic() + 20.0
+        try:
+            while not self._shutdown_requested:
+                await asyncio.sleep(0.3)
+                if killswitch is not None and getattr(killswitch, "stopped", False):
+                    return
+                ctx = None
+                try:
+                    getter = getattr(harness, "_game_ctx", None)
+                    ctx = getter() if callable(getter) else None
+                except Exception:
+                    ctx = None
+                if not isinstance(ctx, dict):
+                    ctx = game_context
+                if not isinstance(ctx, dict):
+                    return
+                if ctx.get("open_error"):
+                    return
+                pending = getattr(self, "_pending_game_open_task", None)
+                pending_open = bool(ctx.get("open_pending")) or (
+                    isinstance(pending, asyncio.Task) and not pending.done()
+                )
+                if pending_open:
+                    grace_deadline = time.monotonic() + 20.0
+                    continue
+                backend = str(ctx.get("backend") or "").strip().lower()
+                if backend and backend != "cdp":
+                    # Fallback OS-browser launch has no CDP session to watch;
+                    # the controller's own foreground/PID guard still protects
+                    # every action.
+                    return
+                if session is None:
+                    session = getattr(self, "_shared_game_browser", None)
+                    if session is None:
+                        try:
+                            session = game_launcher.get_shared_session()
+                        except Exception:
+                            session = None
+                running = False
+                if session is not None:
+                    try:
+                        raw_running = getattr(session, "running", False)
+                        running = bool(raw_running() if callable(raw_running) else raw_running)
+                    except Exception:
+                        running = False
+                if running:
+                    seen_running = True
+                    missing_window_checks = 0
+                    pid = None
+                    try:
+                        raw_pid = getattr(session, "pid", None)
+                        pid = int(raw_pid() if callable(raw_pid) else (raw_pid or 0))
+                    except Exception:
+                        pid = 0
+                    if pid > 0:
+                        visible = _pid_has_visible_window(pid)
+                        if visible is False:
+                            missing_window_checks += 1
+                            if missing_window_checks >= 2:
+                                self._abort_game_target(
+                                    "game browser window was closed", harness, killswitch
+                                )
+                                return
+                else:
+                    missing_window_checks = 0
+                    if seen_running:
+                        self._abort_game_target(
+                            "game browser was closed", harness, killswitch
+                        )
+                        return
+                    if time.monotonic() > grace_deadline:
+                        if backend == "cdp":
+                            self._abort_game_target(
+                                "game browser session is not running", harness, killswitch
+                            )
+                            return
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
     async def _try_local_task(self, task_text: str, *, from_voice: bool) -> LocalOutcome:
         """Run a zero-AI local command/workflow if the text matches exactly.
 
@@ -6040,10 +6225,12 @@ class AirDriveEngine:
         killswitch = None
         harness = None
         host = None
+        game_target_watch: asyncio.Task | None = None
         late_to_run: list[str] = []
         finish_status: str | None = None
         finish_summary = ""
         game_context: dict[str, Any] | None = None
+        self._game_abort_reason = None
         try:
             # A final transcript that landed while the previous setup ran is
             # authoritative for a partial-started task.
@@ -6199,6 +6386,17 @@ class AirDriveEngine:
                 )
                 self._active_brain = harness
                 self._active_pi_host = host
+                if game_target_watch is not None and not game_target_watch.done():
+                    game_target_watch.cancel()
+                game_target_watch = None
+                if game_context is not None:
+                    try:
+                        game_target_watch = asyncio.create_task(
+                            self._watch_game_target(harness, killswitch, game_context),
+                            name="airdrive-game-target-watch",
+                        )
+                    except Exception:
+                        game_target_watch = None
                 # S4: start speculative only from a partial before final.
                 if self._pi_provisional_text is not None:
                     setter = getattr(host, "set_speculative", None)
@@ -6259,6 +6457,10 @@ class AirDriveEngine:
 
             status = result.status
             summary = result.summary or ""
+            abort_reason = str(getattr(self, "_game_abort_reason", "") or "").strip()
+            if abort_reason and status in ("stopped", "error"):
+                status = "error"
+                summary = abort_reason
             finish_status = status
             finish_summary = summary
             self._log(
@@ -6325,6 +6527,14 @@ class AirDriveEngine:
             self._pi_speculative = False
             self._pi_provisional_text = None
             self._pending_game_context = None
+            if game_target_watch is not None:
+                if not game_target_watch.done():
+                    game_target_watch.cancel()
+                try:
+                    await asyncio.gather(game_target_watch, return_exceptions=True)
+                except Exception:
+                    pass
+                game_target_watch = None
             pending_open = getattr(self, "_pending_game_open_task", None)
             self._pending_game_open_task = None
             if isinstance(pending_open, asyncio.Task):

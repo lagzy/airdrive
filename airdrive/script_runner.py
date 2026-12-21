@@ -8,10 +8,11 @@ No game/app-specific behavior lives here. A controller can only:
   * observe the live screen via ``api.grab()``/``api.grab_roi()`` (RGB numpy
     array, same pixel space as ``desktop_observe``; latest frame immediately),
     or wait for a newer frame via ``api.next_frame()``/``api.wait_change()``,
-    and
-  * send ordinary keyboard/mouse input via ``api.press/click/drag/scroll/...``;
+    and  * send ordinary keyboard/mouse input via ``api.press/click/drag/scroll/...``;
     pointer coordinates are frame pixels in ``[0, frame_width) x [0, frame_height)``
-    and keys may be single keys or modifier chords (e.g. ``shift+w``, ``alt+tab``).
+    and keys may be single keys or modifier chords (e.g. ``shift+w``, ``alt+tab``);
+    OCR menu helpers ``api.click_text(text, ...)`` and ``api.wait_for_text(...)``
+    find and click visible labels.
 
 Source is AST-checked and runs with a restricted builtin/import set: no files,
 OS, network, window handles or app/game internals. It is therefore a general
@@ -72,6 +73,29 @@ NO_INPUT_STALL_SECONDS = 30.0
 # start/game-over menu it does not recognize). This applies to short validation
 # runs too; without it a 20s pilot can burn its whole budget on one menu.
 STATIC_STALL_SECONDS = 6.0
+# Observation-only dead loop: a controller that keeps grabbing frames for this
+# long without sending ANY input (e.g. a menu/region it never recognizes) is
+# stuck even though the input-based stall watchdogs are not armed yet.
+ZERO_INPUT_STALL_SECONDS = 25.0
+# Target-window guard: how long to wait for the target to regain focus after
+# focus moves to another app (e.g. Chrome loses focus to the console/desktop),
+# and how often to poll while waiting.
+TARGET_FOCUS_WAIT_SECONDS = 2.0
+TARGET_FOCUS_POLL_SECONDS = 0.05
+# While focus is on another app, try to bring a target window back to the
+# foreground once ~0.35s after focus loss, then retry ~0.7s later.
+TARGET_REFOCUS_FIRST_DELAY_S = 0.35
+TARGET_REFOCUS_RETRY_DELAY_S = 0.7
+# Process/window checks can enumerate all top-level windows; cache them briefly
+# so check_stop() stays cheap when called before every input/grab/sleep.
+TARGET_CHECK_CACHE_SECONDS = 0.15
+# Repeated identical click guard: a click on the same coordinate/button repeated
+# this many times in a short window almost always means a stuck menu/retry loop.
+DEFAULT_REPEAT_CLICK_LIMIT = 6
+DEFAULT_REPEAT_CLICK_WINDOW_S = 3.0
+# OCR diagnostics attached to abnormal stops: bounded JSON-safe text lines.
+DIAG_VISIBLE_TEXT_MAX_LINES = 12
+DIAG_VISIBLE_TEXT_MAX_CHARS = 40
 
 ALLOWED_IMPORTS = frozenset(
     {
@@ -91,6 +115,7 @@ ALLOWED_IMPORTS = frozenset(
         "PIL.ImageOps",
         "PIL.ImageStat",
         "random",
+        "re",
         "statistics",
         "time",
         "typing",
@@ -494,6 +519,44 @@ SAFE_NUMPY_RANDOM_ATTRS = frozenset(
 )
 _PIL_SUBMODULES = ("Image", "ImageChops", "ImageDraw", "ImageFilter", "ImageOps", "ImageStat")
 _PIL_SUBMODULES_STR = frozenset(_PIL_SUBMODULES)
+# Read-only standard-library regex surface. ``compile`` is normally in
+# BLOCKED_NAMES (to hide the builtin compile), but re.compile is a safe
+# pattern compiler and is explicitly allow-listed on re module aliases.
+SAFE_RE_ATTRS = frozenset(
+    {
+        "A",
+        "ASCII",
+        "DOTALL",
+        "I",
+        "IGNORECASE",
+        "L",
+        "LOCALE",
+        "M",
+        "MULTILINE",
+        "Match",
+        "NOFLAG",
+        "Pattern",
+        "RegexFlag",
+        "S",
+        "T",
+        "TEMPLATE",
+        "U",
+        "UNICODE",
+        "VERBOSE",
+        "X",
+        "compile",
+        "error",
+        "escape",
+        "findall",
+        "finditer",
+        "fullmatch",
+        "match",
+        "search",
+        "split",
+        "sub",
+        "subn",
+    }
+)
 
 
 class ControllerValidationError(ValueError):
@@ -610,6 +673,12 @@ def validate_controller_code(code: Any) -> str:
     nodes = list(ast.walk(tree))
     if len(nodes) > MAX_AST_NODES:
         raise ControllerValidationError(f"code is too complex ({len(nodes)} AST nodes; max {MAX_AST_NODES})")
+    re_aliases: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if str(alias.name) == "re":
+                    re_aliases.add(str(alias.asname or "re"))
 
     for node in nodes:
         line = getattr(node, "lineno", 0)
@@ -633,7 +702,12 @@ def validate_controller_code(code: Any) -> str:
                 name = str(alias.name)
                 if name == "*":
                     raise ControllerValidationError(f"line {line}: star imports are not allowed")
-                if name.startswith("_") or name in BLOCKED_NAMES or name in BLOCKED_ATTRS:
+                if mod == "re":
+                    if name not in SAFE_RE_ATTRS:
+                        raise ControllerValidationError(
+                            f"line {line}: re attribute {name!r} is not allowed in controllers"
+                        )
+                elif name.startswith("_") or name in BLOCKED_NAMES or name in BLOCKED_ATTRS:
                     raise ControllerValidationError(f"line {line}: import name {name!r} is not allowed")
                 if mod == "numpy" and name not in SAFE_NUMPY_ATTRS:
                     raise ControllerValidationError(
@@ -648,8 +722,18 @@ def validate_controller_code(code: Any) -> str:
                 raise ControllerValidationError(f"line {line}: private/dunder name {node.name!r} is not allowed")
         elif isinstance(node, ast.Attribute):
             attr = str(node.attr)
-            if attr.startswith("_") or attr in BLOCKED_ATTRS or attr in BLOCKED_NAMES:
-                raise ControllerValidationError(f"line {line}: attribute {attr!r} is not allowed")
+            blocked_attr = (
+                attr.startswith("_") or attr in BLOCKED_ATTRS or attr in BLOCKED_NAMES
+            )
+            if blocked_attr:
+                # Allow ``re.compile(...)`` on a validated/imported re alias.
+                re_compile = (
+                    attr == "compile"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in re_aliases
+                )
+                if not re_compile:
+                    raise ControllerValidationError(f"line {line}: attribute {attr!r} is not allowed")
             if isinstance(node.ctx, (ast.Store, ast.Del)):
                 raise ControllerValidationError(
                     f"line {line}: attribute assignment/deletion is not allowed in controllers"
@@ -692,17 +776,15 @@ class _ModuleFacade:
         object.__setattr__(self, "_nested", nested or {})
 
     def __getattr__(self, attr: str):
-        if (
-            not isinstance(attr, str)
-            or attr.startswith("_")
-            or attr in BLOCKED_ATTRS
-            or attr in BLOCKED_NAMES
-        ):
+        if not isinstance(attr, str) or attr.startswith("_"):
+            raise AttributeError(f"{self._label}.{attr} is not available")
+        allow = object.__getattribute__(self, "_allow")
+        allowlisted = allow is not None and attr in allow
+        if (attr in BLOCKED_ATTRS or attr in BLOCKED_NAMES) and not allowlisted:
             raise AttributeError(f"{self._label}.{attr} is not available")
         nested = object.__getattribute__(self, "_nested")
         if attr in nested:
             return nested[attr]
-        allow = object.__getattribute__(self, "_allow")
         if allow is not None and attr not in allow:
             raise AttributeError(f"{self._label}.{attr} is not available")
         val = getattr(self._module, attr)
@@ -727,6 +809,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "cell_fractions",
         "checkpoint",
         "click",
+        "click_text",
         "color_mask",
         "components",
         "detect_grid",
@@ -737,6 +820,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "estimate_motion",
         "find_all_color",
         "find_color",
+        "find_playfield",
         "find_text",
         "finish",
         "frame_height",
@@ -775,6 +859,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "top_colors",
         "type_text",
         "wait_change",
+        "wait_for_text",
         "bfs_distances",
     }
 )
@@ -853,6 +938,18 @@ def _pil_root_facade() -> _ModuleFacade:
     return facade
 
 
+def _re_facade() -> _ModuleFacade:
+    key = "re"
+    cached = _FACADE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    import re as _re
+
+    facade = _ModuleFacade(_re, "re", allow=SAFE_RE_ATTRS)
+    _FACADE_CACHE[key] = facade
+    return facade
+
+
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
     if level != 0:
         raise ImportError("relative imports are not allowed in an AirDrive controller")
@@ -873,6 +970,8 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa
         return builtins.__import__("__future__", globals, locals, fromlist or (), level)
     if mod_name == "numpy":
         return _numpy_facade()
+    if mod_name == "re":
+        return _re_facade()
     if mod_name == "PIL" or mod_name.startswith("PIL."):
         root = _pil_root_facade()
         if mod_name == "PIL":
@@ -997,6 +1096,398 @@ def _foreground_pid() -> int:
         return 0
 
 
+def _pid_alive(pid: int) -> bool:
+    """Best-effort: whether an OS process with ``pid`` is still running."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+            if not handle:
+                # Access denied can still mean the process exists (protected).
+                try:
+                    return int(kernel32.GetLastError()) == 5
+                except Exception:
+                    return False
+            try:
+                code = wintypes.DWORD(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return int(code.value) == 259  # STILL_ACTIVE
+            finally:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _has_visible_window(pid: int) -> bool:
+    """Best-effort: whether ``pid`` owns a visible, non-minimized top-level window.
+
+    Win32 uses EnumWindows + IsWindowVisible + !IsIconic. Linux uses X11
+    ``_NET_CLIENT_LIST``/``_NET_WM_PID`` with map state (best effort; returns
+    True when X11 inspection is unavailable so the guard never bricks a
+    headless environment it cannot inspect).
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            found = [False]
+
+            def _callback(hwnd, _lparam):
+                try:
+                    win_pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                    if int(win_pid.value) == pid:
+                        if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                            found[0] = True
+                            return False
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_callback), 0)
+            return bool(found[0])
+        except Exception:
+            return False
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        from Xlib import X, display as xdisplay
+    except Exception:
+        return True
+    try:
+        disp = xdisplay.Display()
+        if disp is None:
+            return True
+    except Exception:
+        return True
+    try:
+        root = disp.screen().root
+        atom = disp.intern_atom
+        wids: list[int] = []
+        try:
+            client_list = root.get_full_property(atom("_NET_CLIENT_LIST"), X.AnyPropertyType)
+            if client_list is not None and client_list.value:
+                wids = [int(w) for w in client_list.value]
+        except Exception:
+            wids = []
+        if not wids:
+            try:
+                wids = [int(w.id) for w in root.query_tree().children]
+            except Exception:
+                wids = []
+        state_atom = atom("_NET_WM_STATE")
+        hidden_atom = atom("_NET_WM_STATE_HIDDEN")
+        for wid in wids:
+            try:
+                win = disp.create_resource_object("window", wid)
+                pid_prop = win.get_full_property(atom("_NET_WM_PID"), X.AnyPropertyType)
+                if pid_prop is None or not pid_prop.value:
+                    continue
+                if int(pid_prop.value[0]) != pid:
+                    continue
+                attrs = win.get_attributes()
+                if int(getattr(attrs, "map_state", 0)) != int(X.IsViewable):
+                    continue
+                state_prop = win.get_full_property(state_atom, X.AnyPropertyType)
+                if state_prop is not None and state_prop.value:
+                    states = {int(v) for v in state_prop.value}
+                    if int(hidden_atom) in states:
+                        continue
+                return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return True
+    finally:
+        try:
+            disp.close()
+        except Exception:
+            pass
+
+
+def _focus_target_window(target_pids: Any) -> bool:
+    """Best-effort Win32: bring a target PID's visible window to foreground.
+
+    Finds a visible top-level window owned by one of ``target_pids``, restores
+    it if minimized, then uses AttachThreadInput + BringWindowToTop +
+    SetForegroundWindow (plus a synthetic Alt tap to bypass the foreground
+    lock) and verifies GetForegroundWindow. Returns False on Linux/other
+    platforms (best-effort skip) or when focus could not be confirmed.
+    """
+    if sys.platform != "win32":
+        return False
+    pids: set[int] = set()
+    if isinstance(target_pids, (int, float, str)):
+        target_pids = (target_pids,)
+    try:
+        for raw_pid in target_pids:
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0:
+                pids.add(pid)
+    except TypeError:
+        return False
+    if not pids:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.BOOL,
+        ]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        candidates: list[tuple[int, bool]] = []
+
+        def _enum_cb(hwnd, _lparam):
+            try:
+                hwnd_val = hwnd if isinstance(hwnd, int) else getattr(hwnd, "value", None)
+                if not hwnd_val:
+                    return True
+                win_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) in pids and user32.IsWindowVisible(hwnd):
+                    candidates.append((int(hwnd_val), bool(user32.IsIconic(hwnd))))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        if not candidates:
+            return False
+        non_iconic = [hwnd for hwnd, iconic in candidates if not iconic]
+        hwnd = non_iconic[0] if non_iconic else candidates[0][0]
+
+        def _foreground_pid() -> int:
+            try:
+                fg = user32.GetForegroundWindow()
+                if not fg:
+                    return 0
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+                return int(pid.value)
+            except Exception:
+                return 0
+
+        def _is_target_fg() -> bool:
+            return _foreground_pid() in pids
+
+        if _is_target_fg():
+            return True
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            else:
+                user32.ShowWindow(hwnd, SW_SHOW)
+        except Exception:
+            pass
+        current_tid = int(kernel32.GetCurrentThreadId())
+        fg_hwnd = user32.GetForegroundWindow()
+        attached: list[int] = []
+        thread_ids: set[int] = set()
+        try:
+            if fg_hwnd:
+                fg_pid = wintypes.DWORD(0)
+                fg_tid = int(
+                    user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid)) or 0
+                )
+                if fg_tid:
+                    thread_ids.add(fg_tid)
+            target_pid_tmp = wintypes.DWORD(0)
+            target_tid = int(
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid_tmp))
+                or 0
+            )
+            if target_tid:
+                thread_ids.add(target_tid)
+            for tid in thread_ids:
+                if tid and tid != current_tid:
+                    try:
+                        if user32.AttachThreadInput(current_tid, tid, True):
+                            attached.append(tid)
+                    except Exception:
+                        pass
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            if _is_target_fg():
+                return True
+            # Synthetic Alt tap: unlocks SetForegroundWindow restrictions.
+            try:
+                VK_MENU = 0x12
+                KEYEVENTF_KEYUP = 0x0002
+                user32.keybd_event(VK_MENU, 0, 0, 0)
+                user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+                time.sleep(0.03)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            return _is_target_fg()
+        finally:
+            for tid in attached:
+                try:
+                    user32.AttachThreadInput(current_tid, tid, False)
+                except Exception:
+                    pass
+    except Exception:
+        return False
+
+
+def _blob_with_aliases(blob: Any) -> Any:
+    """Copy a vision blob adding x/y/w/h compatibility aliases.
+
+    Blob dicts keep their canonical ``area``/``center``/``bbox``/``width``/
+    ``height`` keys; controllers that mistakenly access ``c['x']``/``c['y']``/
+    ``c['w']``/``c['h']`` get bbox-origin/size aliases instead of KeyError.
+    """
+    if not isinstance(blob, dict):
+        return blob
+    try:
+        bbox = blob.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 2:
+            return blob
+        x = int(bbox[0])
+        y = int(bbox[1])
+        if len(bbox) >= 4:
+            width = int(bbox[2]) - x
+            height = int(bbox[3]) - y
+        else:
+            width = int(blob.get("width", 0) or 0)
+            height = int(blob.get("height", 0) or 0)
+        if "width" in blob:
+            width = int(blob.get("width") or width)
+        if "height" in blob:
+            height = int(blob.get("height") or height)
+        out = dict(blob)
+        out["x"] = x
+        out["y"] = y
+        out["w"] = width
+        out["h"] = height
+        return out
+    except Exception:
+        return blob
+
+
+def _blobs_with_aliases(blobs: Any) -> Any:
+    if blobs is None:
+        return None
+    try:
+        return [_blob_with_aliases(blob) for blob in blobs]
+    except Exception:
+        return blobs
+
+
+def _clean_visible_text(raw: Any) -> list[str]:
+    """Bounded, JSON-safe OCR text lines attached to abnormal stop outcomes."""
+    out: list[str] = []
+    try:
+        items = list(raw or ())
+    except Exception:
+        return out
+    for item in items:
+        try:
+            text = " ".join(str(item or "").split())
+        except Exception:
+            continue
+        if not text:
+            continue
+        out.append(text[:DIAG_VISIBLE_TEXT_MAX_CHARS])
+        if len(out) >= DIAG_VISIBLE_TEXT_MAX_LINES:
+            break
+    return out
+
+
 def _display_geometry(config: dict[str, Any]):
     from .core.types import DisplayGeometry
 
@@ -1025,6 +1516,11 @@ class ControllerAPI:
         state: dict[str, Any] | None = None,
         event_cb=None,
         ocr_service: Any = None,
+        foreground_pid_fn=None,
+        pid_alive_fn=None,
+        visible_window_fn=None,
+        sleep_fn=None,
+        focus_window_fn=None,
     ) -> None:
         self.frame_width = int(config.get("frame_width", 1280) or 1280)
         self.frame_height = int(config.get("frame_height", 720) or 720)
@@ -1049,8 +1545,108 @@ class ControllerAPI:
         self._ocr_cache: "OrderedDict[Any, Any]" = OrderedDict()
         self._ocr_lock = threading.RLock()
         self._safety_gate = None
+        self._stop_lock = threading.RLock()
         self._stop_flag = False
         self._stop_reason = "stopped by user"
+        self._abnormal_stop = False
+        self._stop_category = ""
+        self._target_lost = False
+        # Optional target-window safety: PID(s) of the app/game the controller
+        # is allowed to drive. When configured, check_stop() verifies the
+        # window still exists and (by default) owns OS focus before any input.
+        raw_pids = config.get("target_pids") or ()
+        if isinstance(raw_pids, (int, float, str)):
+            raw_pids = (raw_pids,)
+        target_pids: set[int] = set()
+        try:
+            pid_iter = list(raw_pids)
+        except TypeError:
+            pid_iter = []
+        for raw_pid in pid_iter:
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0:
+                target_pids.add(pid)
+        self._target_pids: tuple[int, ...] = tuple(sorted(target_pids))
+        self._target_app = str(config.get("target_app") or "").strip()
+        self._target_title = str(config.get("target_title") or "").strip()
+        raw_require_focus = config.get("require_target_focus")
+        if raw_require_focus is None:
+            require_focus = bool(self._target_pids)
+        elif isinstance(raw_require_focus, str):
+            require_focus = raw_require_focus.strip().lower() not in (
+                "",
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        else:
+            require_focus = bool(raw_require_focus)
+        self._require_target_focus = bool(require_focus and self._target_pids)
+        raw_zero_stall = config.get("zero_input_stall_s", ZERO_INPUT_STALL_SECONDS)
+        if raw_zero_stall is None:
+            raw_zero_stall = ZERO_INPUT_STALL_SECONDS
+        try:
+            zero_stall_s = float(raw_zero_stall)
+        except (TypeError, ValueError):
+            zero_stall_s = ZERO_INPUT_STALL_SECONDS
+        if not math.isfinite(zero_stall_s):
+            zero_stall_s = ZERO_INPUT_STALL_SECONDS
+        self._zero_input_stall_s = max(0.0, zero_stall_s)
+        self._foreground_pid_fn = foreground_pid_fn or (lambda: _foreground_pid())
+        self._pid_alive_fn = pid_alive_fn or (lambda pid: _pid_alive(pid))
+        self._visible_window_fn = visible_window_fn or (lambda pid: _has_visible_window(pid))
+        self._sleep_fn = sleep_fn or (lambda seconds: time.sleep(seconds))
+        self._focus_window_fn = focus_window_fn or (
+            lambda pids: _focus_target_window(pids)
+        )
+        self._target_lock = threading.RLock()
+        self._target_cache_at: float | None = None
+        self._target_cache_ok = False
+        # Repeated identical click guard (config-tunable; <=0 disables).
+        raw_guard = config.get("repeat_click_guard")
+        guard_disabled = False
+        if raw_guard is not None:
+            if isinstance(raw_guard, str):
+                guard_disabled = raw_guard.strip().lower() in ("0", "false", "no", "off")
+            else:
+                guard_disabled = not bool(raw_guard)
+        raw_click_limit = config.get(
+            "repeat_click_limit",
+            config.get(
+                "repeated_click_limit",
+                DEFAULT_REPEAT_CLICK_LIMIT,
+            ),
+        )
+        if raw_click_limit is None:
+            raw_click_limit = DEFAULT_REPEAT_CLICK_LIMIT
+        try:
+            self._repeat_click_limit = 0 if guard_disabled else int(raw_click_limit)
+        except (TypeError, ValueError):
+            self._repeat_click_limit = (
+                0 if guard_disabled else DEFAULT_REPEAT_CLICK_LIMIT
+            )
+        raw_click_window = config.get(
+            "repeat_click_window_s", config.get("repeated_click_window_s")
+        )
+        if raw_click_window is None and "repeat_click_window_ms" in config:
+            try:
+                raw_click_window = float(config.get("repeat_click_window_ms")) / 1000.0
+            except (TypeError, ValueError):
+                raw_click_window = None
+        if raw_click_window is None:
+            raw_click_window = DEFAULT_REPEAT_CLICK_WINDOW_S
+        try:
+            click_window = float(raw_click_window)
+        except (TypeError, ValueError):
+            click_window = DEFAULT_REPEAT_CLICK_WINDOW_S
+        if not math.isfinite(click_window) or click_window <= 0.0:
+            click_window = DEFAULT_REPEAT_CLICK_WINDOW_S
+        self._repeat_click_window_s = click_window
+        self._click_history: list[tuple[float, tuple[str, int, int]]] = []
         self._event_cb = event_cb
         # Persistent plain-data workspace shared by controller runs in the
         # same AirDrive task (e.g. learned board geometry/thresholds).
@@ -1080,6 +1676,7 @@ class ControllerAPI:
         self._frame_times: list[float] = []
         self._grab_ms: deque[float] = deque(maxlen=240)
         self._input_events: deque[dict[str, Any]] = deque(maxlen=200)
+        self._last_frame: Any = None
         self._last_frame_sig: bytes | None = None
         self._last_change_at = self._start
         self._screen_changes = 0
@@ -1103,9 +1700,10 @@ class ControllerAPI:
 
     # -------------------------------------------------------------- lifecycle
     def request_stop(self, reason: str = "stopped by user") -> None:
-        self._stop_flag = True
-        if reason:
-            self._stop_reason = str(reason)
+        with self._stop_lock:
+            self._stop_flag = True
+            if reason:
+                self._stop_reason = str(reason)
         # Release held input immediately: a controller stuck in pure Python
         # computation may never reach check_stop/close before the worker dies.
         self._release_all_input()
@@ -1121,9 +1719,238 @@ class ControllerAPI:
         except Exception:
             pass
 
-    def _raise_stopped(self, message: str) -> None:
+    def _raise_stopped(self, message: str, *, category: str | None = None) -> None:
+        if category:
+            self._stop_category = str(category)
+            self._abnormal_stop = True
         self._release_all_input()
         raise ControllerStopped(message)
+
+    # ------------------------------------------------------ target safety
+    def _target_label(self) -> str:
+        parts = [part for part in (self._target_app, self._target_title) if part]
+        return " — ".join(parts)
+
+    def _target_closed_message(self) -> str:
+        label = self._target_label()
+        return "target window closed" + (f" — {label}" if label else "")
+
+    def _target_window_ok(self, *, force: bool = False) -> bool:
+        """Whether a configured target PID is alive with a visible window."""
+        if not self._target_pids:
+            return True
+        now = float(self._clock())
+        if not force:
+            with self._target_lock:
+                if (
+                    self._target_cache_at is not None
+                    and (now - self._target_cache_at) < TARGET_CHECK_CACHE_SECONDS
+                ):
+                    return self._target_cache_ok
+        any_alive = False
+        any_visible = False
+        for pid in self._target_pids:
+            try:
+                alive = bool(self._pid_alive_fn(pid))
+            except Exception:
+                alive = False
+            if not alive:
+                continue
+            any_alive = True
+            try:
+                visible = bool(self._visible_window_fn(pid))
+            except Exception:
+                visible = False
+            if visible:
+                any_visible = True
+                break
+        ok = bool(any_alive and any_visible)
+        with self._target_lock:
+            self._target_cache_at = now
+            self._target_cache_ok = ok
+        return ok
+
+    def _current_foreground_pid(self) -> int:
+        try:
+            return int(self._foreground_pid_fn() or 0)
+        except Exception:
+            return 0
+
+    def _try_refocus_target(self) -> bool:
+        fn = getattr(self, "_focus_window_fn", None)
+        if not callable(fn):
+            return False
+        try:
+            try:
+                result = fn(self._target_pids)
+            except TypeError:
+                # Tolerate simple test hooks taking no argument or one pid.
+                try:
+                    result = fn()
+                except TypeError:
+                    if len(self._target_pids) == 1:
+                        result = fn(self._target_pids[0])
+                    else:
+                        raise
+            return bool(result)
+        except Exception:
+            return False
+
+    def _target_focus_lost_message(self, fg_pid: int) -> str:
+        details = [f"foreground pid {int(fg_pid)}"]
+        if self._target_pids:
+            details.append("target pids " + ",".join(str(p) for p in self._target_pids))
+        label = self._target_label()
+        if label:
+            details.append(f"target {label}")
+        return (
+            "target window lost focus — paused/aborted before touching another app "
+            f"({'; '.join(details)})"
+        )
+
+    def _await_target_focus(self, fg_pid: int) -> None:
+        """Wait/retry briefly for target focus, without sending controller input.
+
+        Held keys/buttons are released immediately. The target window is
+        verified alive throughout (abort immediately if it disappears). After
+        ~0.35s a safe OS refocus is attempted via ``focus_window_fn`` and
+        retried ~0.7s later; if focus is still elsewhere at the deadline the
+        run aborts with observed foreground/target diagnostics.
+        """
+        # Never leave a key/button pressed while focus is on another app.
+        self._release_all_input()
+        with self._stop_lock:
+            if self._stop_flag:
+                self._raise_stopped(self._stop_reason or "stopped by user")
+        wait_started = float(self._clock())
+        deadline = wait_started + max(0.0, float(TARGET_FOCUS_WAIT_SECONDS))
+        next_attempt_at = wait_started + TARGET_REFOCUS_FIRST_DELAY_S
+        attempts = 0
+        max_attempts = 2
+        current_fg = int(fg_pid)
+        while True:
+            with self._stop_lock:
+                stopped = self._stop_flag
+                reason = self._stop_reason
+            if stopped:
+                self._raise_stopped(reason or "stopped by user")
+            if not self._target_window_ok(force=True):
+                self._target_lost = True
+                self._raise_stopped(self._target_closed_message(), category="target_closed")
+            current_fg = self._current_foreground_pid()
+            if current_fg in self._target_pids:
+                return
+            now = float(self._clock())
+            if now >= deadline:
+                self._target_lost = True
+                self._raise_stopped(
+                    self._target_focus_lost_message(current_fg),
+                    category="target_focus",
+                )
+            if attempts < max_attempts and now >= next_attempt_at:
+                self._try_refocus_target()
+                attempts += 1
+                if attempts < max_attempts:
+                    next_attempt_at = now + TARGET_REFOCUS_RETRY_DELAY_S
+                with self._stop_lock:
+                    stopped = self._stop_flag
+                    reason = self._stop_reason
+                if stopped:
+                    self._raise_stopped(reason or "stopped by user")
+                if not self._target_window_ok(force=True):
+                    self._target_lost = True
+                    self._raise_stopped(
+                        self._target_closed_message(), category="target_closed"
+                    )
+                current_fg = self._current_foreground_pid()
+                if current_fg in self._target_pids:
+                    return
+                now = float(self._clock())
+                if now >= deadline:
+                    self._target_lost = True
+                    self._raise_stopped(
+                        self._target_focus_lost_message(current_fg),
+                        category="target_focus",
+                    )
+            remaining = max(0.0, deadline - now)
+            self._release_all_input()
+            sleep_s = min(TARGET_FOCUS_POLL_SECONDS, remaining)
+            if sleep_s > 0.0:
+                self._sleep_fn(sleep_s)
+
+    def _check_target_window(self) -> None:
+        if not self._target_pids:
+            return
+        if not self._target_window_ok():
+            self._target_lost = True
+            self._raise_stopped(self._target_closed_message(), category="target_closed")
+        if not self._require_target_focus:
+            return
+        fg_pid = self._current_foreground_pid()
+        if fg_pid in self._target_pids:
+            return
+        self._await_target_focus(fg_pid)
+
+    def _visible_text_diagnostics(self) -> list[str]:
+        """OCR the last captured frame once on an abnormal stop (never raises)."""
+        if not self._abnormal_stop:
+            return []
+        frame = self._last_frame
+        if frame is None:
+            return []
+        try:
+            if self._ocr_service is not None and not self._ocr_is_available():
+                return []
+            import numpy as np
+
+            frame_copy = np.array(frame, dtype=np.uint8, copy=True)
+            lines = self.ocr(frame=frame_copy)
+        except (ControllerStopped, ControllerFinished):
+            return []
+        except Exception:
+            return []
+        texts: list[str] = []
+        for line in lines or ():
+            try:
+                if isinstance(line, dict):
+                    texts.append(line.get("text"))
+                else:
+                    texts.append(getattr(line, "text", ""))
+            except Exception:
+                continue
+        return _clean_visible_text(texts)
+
+    def _check_repeated_click(
+        self, x: float, y: float, gx: float, gy: float, button: str
+    ) -> None:
+        limit = int(getattr(self, "_repeat_click_limit", DEFAULT_REPEAT_CLICK_LIMIT))
+        if limit <= 0:
+            return
+        now = float(self._clock())
+        window = float(
+            getattr(self, "_repeat_click_window_s", DEFAULT_REPEAT_CLICK_WINDOW_S)
+        )
+        key = (str(button), int(round(float(gx))), int(round(float(gy))))
+        history = [
+            (t, k)
+            for (t, k) in getattr(self, "_click_history", [])
+            if (now - t) <= window
+        ]
+        history.append((now, key))
+        keep = max(limit * 2, 32)
+        if len(history) > keep:
+            history = history[-keep:]
+        self._click_history = history
+        count = sum(1 for _, k in history if k == key)
+        if count >= limit:
+            self._raise_stopped(
+                f"controller stopped: stuck repeated click at ({float(x):.0f},{float(y):.0f}) "
+                f"button {button} — {count} identical clicks within {window:g}s. "
+                "The app/game did not respond (broken menu/control or wrong target); "
+                "inspect the final screenshot and finish early with api.finish(...) "
+                "instead of retrying the same click.",
+                category="repeat_click",
+            )
 
     def _has_held_input(self) -> bool:
         """Whether a key or mouse button is currently held down.
@@ -1136,8 +1963,11 @@ class ControllerAPI:
         return bool((held is not None and getattr(held, "keys", None)) or self._held_buttons)
 
     def check_stop(self) -> None:
-        if self._stop_flag:
-            self._raise_stopped(self._stop_reason or "stopped by user")
+        with self._stop_lock:
+            stopped = self._stop_flag
+            stop_reason = self._stop_reason
+        if stopped:
+            self._raise_stopped(stop_reason or "stopped by user")
         if self._stop_file is not None:
             try:
                 if self._stop_file.exists():
@@ -1148,6 +1978,25 @@ class ControllerAPI:
         elapsed = now - self._start
         if self.seconds > 0 and elapsed >= self.seconds:
             self._raise_stopped(f"controller time limit ({self.seconds:g}s) reached")
+        self._check_target_window()
+        zero_stall_s = float(
+            getattr(self, "_zero_input_stall_s", ZERO_INPUT_STALL_SECONDS)
+        )
+        if (
+            zero_stall_s > 0.0
+            and self._inputs_sent == 0
+            and self.counts["frames"] >= 5
+            and not self._has_held_input()
+            and (self.seconds <= 0 or self.seconds > zero_stall_s)
+            and elapsed >= zero_stall_s
+        ):
+            self._raise_stopped(
+                f"controller stalled: no input sent after {elapsed:.1f}s "
+                f"({self.counts['frames']} frames) — the app/game menu/region was not "
+                "found or the controller only observed the screen; inspect the visible "
+                "text/final frame and act or exit early with api.finish(...).",
+                category="stall",
+            )
         if (
             self._inputs_sent > 0
             and not self._has_held_input()
@@ -1160,7 +2009,8 @@ class ControllerAPI:
                 f"controller stalled: no keyboard/mouse input for {idle:.0f}s after "
                 f"{self._inputs_sent} earlier input action(s). The app/game may not be active "
                 "(start/menu/game-over prompt?) or the controller got stuck on an unchanged "
-                "screen. Handle that state or exit early with api.finish(...) instead of looping."
+                "screen. Handle that state or exit early with api.finish(...) instead of looping.",
+                category="stall",
             )
         # Short but dead runs: at least two frames seen, the controller has
         # already sent input, and since then neither the screen changed nor has
@@ -1180,13 +2030,15 @@ class ControllerAPI:
                     f"after {self._inputs_sent} input action(s) ({self.counts['frames']} frames). "
                     "The app/game is probably showing a start/menu/game-over prompt or the "
                     "controller is looking at the wrong area. Inspect the final screenshot, "
-                    "handle that state, and exit early with api.finish(...) if needed."
+                    "handle that state, and exit early with api.finish(...) if needed.",
+                    category="stall",
                 )
 
     @property
     def stop_requested(self) -> bool:
-        if self._stop_flag:
-            return True
+        with self._stop_lock:
+            if self._stop_flag:
+                return True
         if self._stop_file is not None:
             try:
                 if self._stop_file.exists():
@@ -1200,7 +2052,7 @@ class ControllerAPI:
         return max(0.0, float(self._clock()) - self._start)
 
     def _check_keyboard_focus(self) -> None:
-        if self._owner_pid and _foreground_pid() == self._owner_pid:
+        if self._owner_pid and self._current_foreground_pid() == self._owner_pid:
             raise RuntimeError(
                 "AirDrive's own window has keyboard focus; skipped controller keyboard input "
                 "so it does not type into itself. Focus the target app and retry."
@@ -1753,6 +2605,7 @@ class ControllerAPI:
             raise ValueError("count must be 1..3")
         gx, gy = self._to_global(x, y)
         self._check_not_own_window(gx, gy, "click")
+        self._check_repeated_click(x, y, gx, gy, btn)
         self._mouse_pos = (gx, gy)
         backend = self._get_backend()
         for k in range(n):
@@ -1908,6 +2761,7 @@ class ControllerAPI:
             raise RuntimeError("screen frame has an unexpected shape")
         now = float(self._clock())
         self.counts["frames"] += 1
+        self._last_frame = frame
         self._last_frame_at = now
         if self._first_frame_at is None:
             self._first_frame_at = now
@@ -2240,14 +3094,33 @@ class ControllerAPI:
         return vision_kit.hsv_mask(frame, low_hsv, high_hsv, region=region)
 
     def components(self, mask, min_area: int = 4, max_components: int = 64):
+        """Connected blobs from a boolean mask.
+
+        Each dict keeps ``area``/``center``/``bbox``/``width``/``height`` and
+        also includes compatibility aliases ``x``, ``y``, ``w``, ``h``
+        (``x=bbox[0]``, ``y=bbox[1]``, ``w=width``, ``h=height``).
+        """
         from . import vision_kit
 
-        return vision_kit.connected_components(mask, min_area=min_area, max_components=max_components)
+        return _blobs_with_aliases(
+            vision_kit.connected_components(
+                mask, min_area=min_area, max_components=max_components
+            )
+        )
 
     def find_color(self, frame, rgb, tol: int = 40, min_area: int = 6, region=None):
+        """Largest blob matching ``rgb`` (or None).
+
+        Includes the same ``x``/``y``/``w``/``h`` aliases in addition to
+        ``area``/``center``/``bbox``/``width``/``height``.
+        """
         from . import vision_kit
 
-        return vision_kit.find_color(frame, rgb, tol=tol, min_area=min_area, region=region)
+        return _blob_with_aliases(
+            vision_kit.find_color(
+                frame, rgb, tol=tol, min_area=min_area, region=region
+            )
+        )
 
     def find_all_color(
         self,
@@ -2258,11 +3131,17 @@ class ControllerAPI:
         region=None,
         limit: int = 32,
     ):
-        """All blobs matching ``rgb``, sorted by area descending (bounded)."""
+        """All blobs matching ``rgb``, sorted by area descending (bounded).
+
+        Each blob also carries ``x``/``y``/``w``/``h`` aliases alongside
+        ``area``/``center``/``bbox``/``width``/``height``.
+        """
         from . import vision_kit
 
-        return vision_kit.find_all_color(
-            frame, rgb, tol=tol, min_area=min_area, region=region, limit=limit
+        return _blobs_with_aliases(
+            vision_kit.find_all_color(
+                frame, rgb, tol=tol, min_area=min_area, region=region, limit=limit
+            )
         )
 
     def top_colors(self, frame, count: int = 8, quantize: int = 16, region=None, n: int | None = None):
@@ -2286,15 +3165,22 @@ class ControllerAPI:
         min_area: int = 12,
         max_components: int = 16,
     ):
+        """Changed-pixel blobs between two frames.
+
+        Each blob keeps ``area``/``center``/``bbox``/``width``/``height`` and
+        adds ``x``/``y``/``w``/``h`` aliases (bbox origin and size).
+        """
         from . import vision_kit
 
-        return vision_kit.motion_components(
-            prev,
-            cur,
-            region=region,
-            threshold=threshold,
-            min_area=min_area,
-            max_components=max_components,
+        return _blobs_with_aliases(
+            vision_kit.motion_components(
+                prev,
+                cur,
+                region=region,
+                threshold=threshold,
+                min_area=min_area,
+                max_components=max_components,
+            )
         )
 
     def estimate_motion(self, prev, cur, region=None, max_shift: int = 64):
@@ -2772,7 +3658,281 @@ class ControllerAPI:
             except Exception:
                 pass
 
-    def find_text(self, text, frame=None, region=None, near=None):
+    def find_playfield(
+        self,
+        frame=None,
+        min_area_frac: float = 0.03,
+        max_edge_margin: float = 0.03,
+        min_fill: float = 0.55,
+        tol: int = 35,
+    ):
+        """Generic largest uniform rectangular playfield/canvas detector.
+
+        Finds the best large, uniform, roughly rectangular color region away
+        from screen edges, using ``vision_kit.top_colors`` + ``rgb_mask`` +
+        ``connected_components`` (plus dark-color candidates such as
+        ``(0, 43, 43)`` / black).  It is a generic screen-geometry primitive for
+        games/video canvases/boards, not game-specific: no game rules or fixed
+        coordinates live here.  Edge-touching full-width bars (browser chrome,
+        taskbar) and low-fill fragmented regions are rejected so ads/text
+        blobs are not mistaken for the playfield.
+
+        Components with bbox ``(x0, y0, x1, y1)`` must:
+          * not touch/near edges: ``x0 > W*max_edge_margin``,
+            ``x1 < W*(1-max_edge_margin)`` (same for y);
+          * have pixel area >= ``min_area_frac * W * H``;
+          * have ``fill = area / bbox_area >= min_fill``.
+
+        Candidates are ranked by ``area * fill**2``.  Returns a plain dict::
+
+            {"bbox": (x0, y0, x1, y1), "x0", "y0", "x1", "y1",
+             "width", "height", "center": (cx, cy),
+             "area", "fill", "rgb"}
+
+        or ``None`` when no suitable candidate exists.
+        """
+        if frame is None:
+            frame = self.grab()
+        import numpy as np
+        from . import vision_kit
+
+        try:
+            arr = np.asarray(frame)
+        except Exception:
+            return None
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return None
+        arr = arr[:, :, :3]
+        height, width = int(arr.shape[0]), int(arr.shape[1])
+        if width <= 0 or height <= 0:
+            return None
+
+        def _frac(value: Any, default: float) -> float:
+            try:
+                out = float(value)
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(out):
+                return default
+            return out
+
+        min_area_frac = max(0.0, min(1.0, _frac(min_area_frac, 0.03)))
+        max_edge_margin = max(0.0, min(0.45, _frac(max_edge_margin, 0.03)))
+        min_fill = max(0.0, min(1.0, _frac(min_fill, 0.55)))
+        try:
+            tol = int(tol)
+        except (TypeError, ValueError):
+            tol = 35
+        tol = max(0, min(255, tol))
+
+        min_area_px = max(1.0, float(min_area_frac) * float(width) * float(height))
+        margin_x = float(width) * float(max_edge_margin)
+        margin_y = float(height) * float(max_edge_margin)
+        x_edge_hi = float(width) * (1.0 - float(max_edge_margin))
+        y_edge_hi = float(height) * (1.0 - float(max_edge_margin))
+
+        # Coarse pass on a subsampled frame keeps 1280x720 calls fast (full-res
+        # top_colors/masks across ~0.9M pixels are tens of ms per candidate).
+        # Final bbox/area/fill are always measured at full resolution.
+        longest = max(width, height)
+        step = 4 if longest >= 900 else (2 if longest >= 480 else 1)
+        coarse = arr[::step, ::step, :]
+        c_height, c_width = int(coarse.shape[0]), int(coarse.shape[1])
+        if c_width <= 0 or c_height <= 0:
+            return None
+
+        raw_colors: list[tuple[int, int, int]] = []
+        try:
+            top = vision_kit.top_colors(coarse, count=6)
+        except Exception:
+            top = []
+        for entry in top or ():
+            try:
+                if isinstance(entry, (list, tuple)) and entry:
+                    rgb_raw = entry[0]
+                elif isinstance(entry, dict):
+                    rgb_raw = entry.get("rgb")
+                else:
+                    continue
+                rgb = (int(rgb_raw[0]), int(rgb_raw[1]), int(rgb_raw[2]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            raw_colors.append(rgb)
+        # Always consider dark/black candidates even if they miss top_colors
+        # (e.g. a dark canvas plus brighter page/ads dominating the histogram).
+        raw_colors.append((0, 43, 43))
+        raw_colors.append((0, 0, 0))
+
+        unique_colors: list[tuple[int, int, int]] = []
+        for rgb in raw_colors:
+            if any(
+                max(
+                    abs(rgb[0] - seen[0]),
+                    abs(rgb[1] - seen[1]),
+                    abs(rgb[2] - seen[2]),
+                )
+                <= 8
+                for seen in unique_colors
+            ):
+                continue
+            unique_colors.append(rgb)
+
+        comp_min_area = int(max(1, math.floor(min_area_px)))
+        coarse_min_area = int(
+            max(1, math.floor((min_area_px / float(step * step)) * 0.5))
+        )
+        coarse_min_fill = max(0.0, min_fill - 0.1)
+        coarse_candidates: list[
+            tuple[float, tuple[int, int, int], tuple[int, int, int, int]]
+        ] = []
+        for rgb in unique_colors:
+            try:
+                mask = vision_kit.rgb_mask(coarse, rgb, tol=tol)
+                comps = vision_kit.connected_components(
+                    mask, min_area=coarse_min_area, max_components=6
+                )
+            except Exception:
+                continue
+            for comp in comps or ():
+                if not isinstance(comp, dict):
+                    continue
+                try:
+                    area_c = float(comp.get("area", 0) or 0)
+                    bbox_c = comp.get("bbox")
+                    cx0 = int(bbox_c[0])
+                    cy0 = int(bbox_c[1])
+                    cx1 = int(bbox_c[2])
+                    cy1 = int(bbox_c[3])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                if area_c * float(step * step) < min_area_px * 0.5:
+                    continue
+                # Coarse edge prefilter is deliberately lenient on the high
+                # side (rounded up by at most one coarse step); full-res pass
+                # below applies the exact edge rules.
+                if (
+                    cx0 == 0
+                    or cy0 == 0
+                    or cx1 >= c_width
+                    or cy1 >= c_height
+                ):
+                    continue
+                if (
+                    cx0 * step <= margin_x
+                    or cx1 * step >= x_edge_hi + step
+                    or cy0 * step <= margin_y
+                    or cy1 * step >= y_edge_hi + step
+                ):
+                    continue
+                c_bbox_area = float((cx1 - cx0) * (cy1 - cy0))
+                if c_bbox_area <= 0.0:
+                    continue
+                c_fill = area_c / c_bbox_area
+                if c_fill < coarse_min_fill:
+                    continue
+                coarse_candidates.append(
+                    (
+                        area_c * (c_fill * c_fill),
+                        rgb,
+                        (cx0, cy0, cx1, cy1),
+                    )
+                )
+
+        # Refine only the best coarse candidates on the full-resolution ROI.
+        coarse_candidates.sort(key=lambda item: -item[0])
+        best: dict[str, Any] | None = None
+        best_score = -1.0
+        best_fill = -1.0
+        for _c_score, rgb, cbbox in coarse_candidates[:2]:
+            cx0, cy0, cx1, cy1 = cbbox
+            pad = step * 2 + 2
+            rx0 = max(0, cx0 * step - pad)
+            ry0 = max(0, cy0 * step - pad)
+            rx1 = min(width, cx1 * step + pad)
+            ry1 = min(height, cy1 * step + pad)
+            if rx1 <= rx0 or ry1 <= ry0:
+                continue
+            try:
+                roi = arr[ry0:ry1, rx0:rx1]
+                mask = vision_kit.rgb_mask(roi, rgb, tol=tol)
+                comps = vision_kit.connected_components(
+                    mask, min_area=comp_min_area, max_components=8
+                )
+            except Exception:
+                continue
+            for comp in comps or ():
+                if not isinstance(comp, dict):
+                    continue
+                try:
+                    area = float(comp.get("area", 0) or 0)
+                    bbox = comp.get("bbox")
+                    bx0 = int(bbox[0])
+                    by0 = int(bbox[1])
+                    bx1 = int(bbox[2])
+                    by1 = int(bbox[3])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                x0 = rx0 + bx0
+                y0 = ry0 + by0
+                x1 = rx0 + bx1
+                y1 = ry0 + by1
+                if area < min_area_px:
+                    continue
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                # Reject full-width/edge-touching bars: taskbar, browser chrome,
+                # page headers, window borders.
+                if (
+                    x0 <= margin_x
+                    or x1 >= x_edge_hi
+                    or y0 <= margin_y
+                    or y1 >= y_edge_hi
+                ):
+                    continue
+                bbox_area = float((x1 - x0) * (y1 - y0))
+                if bbox_area <= 0.0:
+                    continue
+                fill = area / bbox_area
+                if fill < min_fill:
+                    continue
+                score = area * (fill * fill)
+                if score > best_score or (score == best_score and fill > best_fill):
+                    best_score = score
+                    best_fill = fill
+                    report_rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+                    try:
+                        sub_mask = mask[by0:by1, bx0:bx1]
+                        if bool(sub_mask.any()):
+                            pixels = roi[by0:by1, bx0:bx1][sub_mask]
+                            mean = pixels.mean(axis=0)
+                            report_rgb = (
+                                int(round(float(mean[0]))),
+                                int(round(float(mean[1]))),
+                                int(round(float(mean[2]))),
+                            )
+                    except Exception:
+                        pass
+                    best = {
+                        "bbox": (x0, y0, x1, y1),
+                        "x0": x0,
+                        "y0": y0,
+                        "x1": x1,
+                        "y1": y1,
+                        "width": int(x1 - x0),
+                        "height": int(y1 - y0),
+                        "center": (
+                            float(x0 + x1) / 2.0,
+                            float(y0 + y1) / 2.0,
+                        ),
+                        "area": int(round(area)),
+                        "fill": float(fill),
+                        "rgb": report_rgb,
+                    }
+        return best
+
+    def find_text(self, text, frame=None, region=None, near=None, scale: float = 1.0):
         """Find one unambiguous OCR label; return a match dict or ``None``.
 
         Uses the same full-frame pixel coordinates as :meth:`ocr`.  The
@@ -2793,7 +3953,7 @@ class ControllerAPI:
             arr = np.asarray(frame)
             if arr.ndim != 3 or arr.shape[2] < 3:
                 return None
-            lines = self.ocr(frame=arr[:, :, :3], region=region, scale=1.0)
+            lines = self.ocr(frame=arr[:, :, :3], region=region, scale=scale)
             if not lines:
                 return None
             ocr_lines: list[Any] = []
@@ -2848,6 +4008,299 @@ class ControllerAPI:
             raise
         except Exception:
             return None
+
+    def _fuzzy_text_match(
+        self, text, *, region=None, scale: float = 1.0
+    ) -> dict[str, Any] | None:
+        """Case-insensitive whole-word fuzzy match for ``click_text(exact=False)``.
+
+        Safety/matching rules (single-line first, then split same-row labels):
+
+        * Normalized targets shorter than 2 characters are rejected: single
+          letters/digits like ``"1"`` must use ``exact=True``. A lone glyph is
+          too ambiguous and can hit Windows taskbar/notification icons.
+        * Single-line matches require the target as a whole-word sequence
+          inside the OCR line (not an arbitrary mid-word substring, e.g.
+          ``"7"`` will not match ``"17"``/"Display").
+        * If no single line matches, tokens (line words, or the line text when
+          it has no word list) matching the target tokens in order are merged
+          when they sit on the same horizontal band, increase left-to-right,
+          and are separated by a small gap (<= max(80px, 2*line height)).
+        * Ambiguous single-line or merged matches return ``None``.
+
+        The bottom taskbar area is intentionally not blanket-ignored because
+        desktop-control tasks may legitimately target taskbar controls; the
+        2-character + whole-word + ambiguity rules are the guard.
+        """
+        target = str(text or "").strip()
+        if not target:
+            return None
+        from . import ocr as ocr_mod
+
+        norm_target = ocr_mod.norm_label(target)
+        if len(norm_target) < 2:
+            return None
+        target_tokens = norm_target.split()
+        lines = self.ocr(region=region, scale=scale)
+        exact: list[dict[str, Any]] = []
+        partial: list[dict[str, Any]] = []
+        tokens: list[dict[str, Any]] = []
+
+        def add_token(
+            raw_text: str,
+            x: float,
+            y: float,
+            w: float,
+            h: float,
+            order: int,
+        ) -> None:
+            norm = ocr_mod.norm_label(raw_text)
+            if not norm or w <= 0.0 or h <= 0.0:
+                return
+            tokens.append(
+                {
+                    "text": str(raw_text),
+                    "norm": norm,
+                    "x": float(x),
+                    "y": float(y),
+                    "w": float(w),
+                    "h": float(h),
+                    "cx": float(x + w / 2.0),
+                    "cy": float(y + h / 2.0),
+                    "order": int(order),
+                }
+            )
+
+        for line_index, line in enumerate(lines or ()):
+            if not isinstance(line, dict):
+                continue
+            line_text = str(line.get("text") or "")
+            norm_line = ocr_mod.norm_label(line_text)
+            words = line.get("words")
+            if isinstance(words, (list, tuple)) and words:
+                for word_index, word in enumerate(words):
+                    if not isinstance(word, dict):
+                        continue
+                    try:
+                        wx = float(word.get("x", 0.0))
+                        wy = float(word.get("y", 0.0))
+                        ww = float(word.get("w", 0.0))
+                        wh = float(word.get("h", 0.0))
+                    except (TypeError, ValueError):
+                        continue
+                    add_token(
+                        str(word.get("text") or ""),
+                        wx,
+                        wy,
+                        ww,
+                        wh,
+                        line_index * 1000 + word_index,
+                    )
+            elif norm_line and " " not in norm_line:
+                try:
+                    wx = float(line.get("x", 0.0))
+                    wy = float(line.get("y", 0.0))
+                    ww = float(line.get("w", 0.0))
+                    wh = float(line.get("h", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                add_token(line_text, wx, wy, ww, wh, line_index * 1000)
+            if not norm_line:
+                continue
+            matched = norm_line == norm_target or (
+                f" {norm_target} " in f" {norm_line} "
+            )
+            if not matched:
+                continue
+            try:
+                x = float(line.get("x", 0.0))
+                y = float(line.get("y", 0.0))
+                w = float(line.get("w", 0.0))
+                h = float(line.get("h", 0.0))
+                cx = float(line.get("cx", x + w / 2.0))
+                cy = float(line.get("cy", y + h / 2.0))
+            except (TypeError, ValueError):
+                continue
+            entry = {
+                "text": line_text,
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "cx": cx,
+                "cy": cy,
+                "number": 0,
+                "badge_x": 0.0,
+                "badge_y": 0.0,
+            }
+            if norm_line == norm_target:
+                exact.append(entry)
+            else:
+                partial.append(entry)
+
+        if len(exact) == 1:
+            return exact[0]
+        if len(partial) == 1 and not exact:
+            return partial[0]
+        if exact or partial:
+            # There was at least one single-line match but it was ambiguous.
+            return None
+
+        # Split-label fallback: multi-token target assembled from same-row
+        # OCR tokens (e.g. "ONE PLAYER" split into "ONE" + "PLAYER").
+        if len(target_tokens) < 2:
+            return None
+        candidates: list[list[dict[str, Any]]] = []
+
+        def band_ok(seq: list[dict[str, Any]]) -> bool:
+            max_h = max((t["h"] for t in seq), default=0.0)
+            cys = [t["cy"] for t in seq]
+            return (max(cys) - min(cys)) <= (0.75 * max_h) + 1e-9
+
+        def extend(seq: list[dict[str, Any]], next_index: int) -> None:
+            if next_index >= len(target_tokens):
+                candidates.append(list(seq))
+                return
+            last = seq[-1]
+            want = target_tokens[next_index]
+            for token in tokens:
+                if token is last or token["norm"] != want:
+                    continue
+                if token["cx"] <= last["cx"] or token["x"] < last["x"]:
+                    continue
+                gap = token["x"] - (last["x"] + last["w"])
+                max_gap = max(80.0, 2.0 * max(last["h"], token["h"]))
+                if gap > max_gap:
+                    continue
+                next_seq = seq + [token]
+                if not band_ok(next_seq):
+                    continue
+                extend(next_seq, next_index + 1)
+
+        for token in tokens:
+            if token["norm"] == target_tokens[0]:
+                extend([token], 1)
+
+        if not candidates:
+            return None
+        merged_by_bbox: dict[tuple[int, int, int, int], dict[str, Any]] = {}
+        for seq in candidates:
+            x = min(t["x"] for t in seq)
+            y = min(t["y"] for t in seq)
+            x2 = max(t["x"] + t["w"] for t in seq)
+            y2 = max(t["y"] + t["h"] for t in seq)
+            w = max(0.0, x2 - x)
+            h = max(0.0, y2 - y)
+            if w <= 0.0 or h <= 0.0:
+                continue
+            key = (int(round(x)), int(round(y)), int(round(w)), int(round(h)))
+            if key in merged_by_bbox:
+                continue
+            merged_by_bbox[key] = {
+                "text": " ".join(t["text"] for t in seq),
+                "x": float(x),
+                "y": float(y),
+                "w": float(w),
+                "h": float(h),
+                "cx": float(x + w / 2.0),
+                "cy": float(y + h / 2.0),
+                "number": 0,
+                "badge_x": 0.0,
+                "badge_y": 0.0,
+            }
+        if len(merged_by_bbox) != 1:
+            return None
+        return next(iter(merged_by_bbox.values()))
+
+    def _find_text_match(
+        self, text, *, region=None, scale: float = 1.0, exact: bool = True
+    ) -> dict[str, Any] | None:
+        if exact:
+            return self.find_text(text, region=region, scale=scale)
+        return self._fuzzy_text_match(text, region=region, scale=scale)
+
+    def click_text(
+        self,
+        text,
+        exact: bool = True,
+        region=None,
+        scale: float = 1.0,
+        button: str = "left",
+    ):
+        """Click the center of a visible OCR label; return a dict or ``None``.
+
+        With ``exact=True`` matching first uses :meth:`find_text` label
+        semantics; if that finds nothing and the normalized target is at least
+        2 characters, it falls back to the same safe unique whole-word
+        partial/split-row merge as ``exact=False`` (so ``"ONE PLAYER"`` can
+        match an OCR line like ``"1 ONE PLAYER"`` uniquely). Single-character
+        targets remain exact-only.  ``exact=False`` allows the case-insensitive
+        whole-word match directly.  Returns ``{"clicked": True, "text", "x",
+        "y", "cx", "cy"}`` after clicking, or ``None`` when no match is visible.
+        Honors stop/time, own-window and target-window guards before clicking.
+        """
+        self.check_stop()
+        if exact:
+            match = self.find_text(text, region=region, scale=scale)
+            if match is None:
+                match = self._fuzzy_text_match(text, region=region, scale=scale)
+        else:
+            match = self._fuzzy_text_match(text, region=region, scale=scale)
+        if match is None:
+            return None
+        self.check_stop()
+        cx = float(match.get("cx", 0.0))
+        cy = float(match.get("cy", 0.0))
+        self.click(cx, cy, button=button)
+        return {
+            "clicked": True,
+            "text": str(match.get("text") or text),
+            "x": float(match.get("x", 0.0)),
+            "y": float(match.get("y", 0.0)),
+            "cx": cx,
+            "cy": cy,
+        }
+
+    def wait_for_text(
+        self,
+        text,
+        timeout_ms: float = 3000,
+        region=None,
+        poll_ms: float = 150,
+        exact: bool = True,
+    ):
+        """Poll OCR until ``text`` appears; return its match dict or ``None``.
+
+        Uses strict :meth:`find_text` semantics when ``exact=True`` (unlike
+        :meth:`click_text`, ``wait_for_text`` does not add the fuzzy fallback),
+        or the case-insensitive whole-word/split-row match when
+        ``exact=False``.  Stop/time and target-window guards stay active while
+        waiting.
+        """
+        self.check_stop()
+        try:
+            timeout = float(timeout_ms)
+        except (TypeError, ValueError):
+            raise ValueError("timeout_ms must be a number") from None
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout_ms must be >= 0")
+        try:
+            poll = float(poll_ms)
+        except (TypeError, ValueError):
+            raise ValueError("poll_ms must be a number") from None
+        if not math.isfinite(poll) or poll <= 0:
+            raise ValueError("poll_ms must be > 0")
+        deadline = time.monotonic() + timeout / 1000.0
+        while True:
+            match = self._find_text_match(text, region=region, exact=exact)
+            if match is not None:
+                return match
+            self.check_stop()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return None
+            wait_ms = min(poll, max(1.0, remaining * 1000.0))
+            self.sleep(wait_ms)
 
     def describe_scene(self, frame=None, max_colors: int = 12):
         """Plain scene summary: dominant colors with their largest blobs.
@@ -3394,6 +4847,8 @@ async def run_controller_subprocess(
         "state_keys": list(data.get("state_keys") or []),
         "state_snapshot": state_snapshot,
         "checkpoints": _checkpoint_snapshot(data.get("checkpoints")),
+        "visible_text": _clean_visible_text(data.get("visible_text")),
+        "target_lost": bool(data.get("target_lost")),
         "result_success": bool(
             ok
             and not timed_out
@@ -3850,6 +5305,8 @@ class ControllerSession:
                     "input_events": list(partial["input_events"]),
                     "state_snapshot": {},
                     "checkpoints": [],
+                    "visible_text": [],
+                    "target_lost": False,
                     "exit_code": 0,
                     "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
                     "timed_out": False,
@@ -3895,6 +5352,8 @@ class ControllerSession:
                     "input_events": list(partial["input_events"]),
                     "state_snapshot": {},
                     "checkpoints": [],
+                    "visible_text": [],
+                    "target_lost": False,
                     "exit_code": None,
                     "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
                     "timed_out": True,
@@ -3923,6 +5382,8 @@ class ControllerSession:
             "state_keys": list(result.get("state_keys") or []),
             "state_snapshot": state_snapshot,
             "checkpoints": _checkpoint_snapshot(result.get("checkpoints")),
+            "visible_text": _clean_visible_text(result.get("visible_text")),
+            "target_lost": bool(result.get("target_lost")),
             "result_success": bool(
                 outcome_ok
                 and not outcome_timed_out
@@ -3954,6 +5415,8 @@ class ControllerSession:
             "state_keys": [],
             "state_snapshot": {},
             "checkpoints": [],
+            "visible_text": [],
+            "target_lost": False,
             "stdout": "",
             "stderr": "",
             "exit_code": None,
@@ -4051,6 +5514,14 @@ def _run_script(
             api._release_all_input()
         except Exception:
             pass
+        visible_text: list[str] = []
+        try:
+            if status == "stopped" and bool(getattr(api, "_abnormal_stop", False)):
+                collect = getattr(api, "_visible_text_diagnostics", None)
+                if callable(collect):
+                    visible_text = _clean_visible_text(collect())
+        except Exception:
+            visible_text = []
         if own_api:
             api.close()
     return {
@@ -4065,6 +5536,8 @@ def _run_script(
         "state_keys": sorted(str(k) for k in (getattr(api, "state", {}) or {}).keys()),
         "state_snapshot": _state_snapshot(getattr(api, "state", {}) or {}),
         "checkpoints": _checkpoint_snapshot(getattr(api, "_checkpoints", []) or []),
+        "visible_text": visible_text,
+        "target_lost": bool(getattr(api, "_target_lost", False)),
         "result_success": bool(
             ok and status == "finished" and getattr(api, "result_success", False) is True
         ),
