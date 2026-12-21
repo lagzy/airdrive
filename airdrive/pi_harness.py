@@ -45,6 +45,13 @@ try:
     )
 except (TypeError, ValueError):
     GAME_FIRST_TOOL_TIMEOUT_S = 30.0
+try:
+    GAME_FIRST_TOOL_MAX_S = max(
+        GAME_FIRST_TOOL_TIMEOUT_S,
+        float(os.environ.get("AIRDRIVE_GAME_FIRST_TOOL_MAX_S", "120") or 120),
+    )
+except (TypeError, ValueError):
+    GAME_FIRST_TOOL_MAX_S = 120.0
 GAME_DIAGNOSTIC_NEXT_STEP = (
     "NEXT STEP — STOP PROBING. The game/match may already be running in real time while you spend "
     "model turns. Do NOT run another inspect/calibrate/log-only controller call. Your next "
@@ -945,6 +952,9 @@ class PiHarness:
         self.game_context = dict(game_context) if isinstance(game_context, dict) else None
         self._first_tool_event: asyncio.Event | None = None
         self._game_watch_task: asyncio.Task | None = None
+        self._model_activity_seen = False
+        self._last_model_activity_at = 0.0
+        self._retryable_limit = False
         self._running = False
         self._stopped = False
         self._stopped_event: asyncio.Event | None = None
@@ -993,6 +1003,17 @@ class PiHarness:
     def _current_limit_reason(self) -> str | None:
         """Synchronous predicate bound to the tool host before dispatch."""
         return self._limit_reason
+
+    @property
+    def retryable_failure(self) -> bool:
+        """True when the run failed before any tool/mutation and can be retried.
+
+        A game first-tool watchdog timeout means the model request produced no
+        usable first turn (for example an upstream API stall); the engine may
+        restart the sidecar and retry the same task once instead of surfacing
+        an immediate error.
+        """
+        return bool(self._retryable_limit and self._limit_reason and self._turns == 0)
 
     def _queue_late(self, text: str) -> None:
         """Remember an undelivered instruction for a follow-up task (raw text)."""
@@ -1956,11 +1977,12 @@ class PiHarness:
             elapsed=time.monotonic() - started,
         )
 
-    def _abort_limited(self, status: str, reason: str) -> None:
+    def _abort_limited(self, status: str, reason: str, *, retryable: bool = False) -> None:
         if self._limit_reason is not None:
             return
         self._limit_reason = reason
         self._limit_status = status
+        self._retryable_limit = bool(retryable and self._turns == 0)
         self.interrupt(reason)
 
     @staticmethod
@@ -2012,6 +2034,9 @@ class PiHarness:
         elif kind == "assistant_error":
             self._last_error = str(ev.get("message") or ev.get("stopReason") or "assistant error")
             _debug(f"assistant_error {self._last_error}")
+        elif kind == "model_activity":
+            self._model_activity_seen = True
+            self._last_model_activity_at = time.monotonic()
         elif kind == "compaction_start":
             try:
                 self.engine._log("Pi: compacting conversation context")
@@ -2040,15 +2065,54 @@ class PiHarness:
         if event is None:
             return
         timeout = max(0.0, float(GAME_FIRST_TOOL_TIMEOUT_S))
+        max_wait = max(timeout, float(GAME_FIRST_TOOL_MAX_S))
+        started = time.monotonic()
+        last_activity = self._last_model_activity_at
+        idle_deadline = started + timeout
+        if last_activity > 0:
+            idle_deadline = min(started + max_wait, last_activity + timeout)
+        hard_deadline = started + max_wait
+        # Poll in small slices so streaming deltas extend the idle deadline
+        # without needing another asyncio.Event per activity update.
+        step = max(0.005, min(0.2, timeout / 4.0 if timeout > 0 else 0.01))
         try:
-            await asyncio.wait_for(event.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            if self._limit_reason is None and not self._stopped:
-                self._abort_limited(
-                    "error",
-                    f"Stopped: game first-tool watchdog — no tool call within {timeout:g}s "
-                    "(expected desktop_controller PROBE); restart the task.",
-                )
+            while not event.is_set():
+                now = time.monotonic()
+                if self._last_model_activity_at > last_activity:
+                    last_activity = self._last_model_activity_at
+                    idle_deadline = min(hard_deadline, last_activity + timeout)
+                deadline = min(idle_deadline, hard_deadline)
+                remaining = deadline - now
+                if remaining <= 0:
+                    if self._limit_reason is None and not self._stopped:
+                        if now >= hard_deadline:
+                            reason = (
+                                f"Stopped: game first-tool watchdog — no tool call within "
+                                f"{max_wait:g}s (model streamed without calling "
+                                "desktop_controller)."
+                            )
+                        elif self._model_activity_seen:
+                            reason = (
+                                f"Stopped: game first-tool watchdog — no tool call within "
+                                f"{timeout:g}s (model response stalled; expected "
+                                "desktop_controller PROBE)."
+                            )
+                        else:
+                            reason = (
+                                f"Stopped: game first-tool watchdog — no tool call within "
+                                f"{timeout:g}s (no model response; expected "
+                                "desktop_controller PROBE)."
+                            )
+                        # No tool turn started and nothing was mutated; this is
+                        # usually a transient provider stall, so let the engine
+                        # restart the sidecar and retry the same route once.
+                        self._abort_limited("error", reason, retryable=True)
+                    return
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=min(step, remaining))
+                    return
+                except asyncio.TimeoutError:
+                    continue
         except asyncio.CancelledError:
             pass
 
@@ -2085,6 +2149,9 @@ class PiHarness:
         self._turn_limit = self._turn_budget()
         self._limit_reason = None
         self._limit_status = None
+        self._retryable_limit = False
+        self._model_activity_seen = False
+        self._last_model_activity_at = 0.0
         self._last_tool_sig = None
         self._repeat_count = 0
         self._first_tool_event = asyncio.Event() if self._game_ctx() is not None else None

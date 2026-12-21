@@ -456,8 +456,50 @@ def test_game_first_tool_watchdog_aborts_promptly(monkeypatch):
         assert "first-tool watchdog" in error
         assert "no tool call" in error
         assert "desktop_controller" in error
+        assert "no model response" in error
+        assert harness.retryable_failure is True
         assert service.aborts >= 1
         assert elapsed < 1.0
+
+    asyncio.run(go())
+
+
+def test_game_watchdog_model_activity_extends_idle_deadline(monkeypatch):
+    monkeypatch.setattr(pi_harness, "GAME_FIRST_TOOL_TIMEOUT_S", 0.06)
+    monkeypatch.setattr(pi_harness, "GAME_FIRST_TOOL_MAX_S", 2.0)
+
+    async def go():
+        service = _Service()
+        service.started_event = asyncio.Event()
+        harness = pi_harness.PiHarness(
+            service,
+            engine=_Engine(0),
+            host=_Host(),
+            model="muse-ember-1.1",
+            effort="high",
+            mode="drive",
+            game_context=_game_context(),
+        )
+        task = asyncio.create_task(harness.run("Play the game"))
+        await asyncio.wait_for(service.started_event.wait(), timeout=2.0)
+        # Stream reasoning/text deltas for longer than one idle window. The
+        # watchdog must keep the run alive because the model is active.
+        for i in range(5):
+            service.cb({"kind": "model_activity", "phase": "thinking_delta"})
+            await asyncio.sleep(0.035)
+        assert not task.done()
+        assert service.aborts == 0
+        service.cb(
+            {
+                "kind": "tool_start",
+                "tool": "desktop_controller",
+                "args": {"code": "def run(api):\n    api.finish('ok')\n"},
+            }
+        )
+        service.fut.set_result({"ok": True, "text": "Done."})
+        result = await asyncio.wait_for(task, timeout=2.0)
+        assert result.status == "done"
+        assert harness.retryable_failure is False
 
     asyncio.run(go())
 

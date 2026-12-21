@@ -244,7 +244,7 @@ class _FakePiHost:
         return {"text": "ok", "details": {}, "isError": False}
 
 
-def _make_harness_class():
+def _make_harness_class(retryable_first: bool = False):
     class _FakePiHarness:
         instances: list = []
 
@@ -255,6 +255,7 @@ def _make_harness_class():
             self.kwargs = kwargs
             self.index = len(_FakePiHarness.instances)
             self._stopped = False
+            self.retryable_failure = bool(retryable_first and self.index == 0)
             self._late: list[str] = []
             self._running = False
             _FakePiHarness.instances.append(self)
@@ -263,6 +264,8 @@ def _make_harness_class():
             self._running = True
             try:
                 if self.index == 0:
+                    if retryable_first:
+                        self._stopped = True
                     return SimpleNamespace(
                         status="error",
                         summary="",
@@ -298,17 +301,21 @@ def _make_harness_class():
 
 
 @pytest.mark.parametrize(
-    ("game_cfg", "expected"),
+    ("game_cfg", "expected", "retryable_first"),
     [
-        ({}, [("muse-ember-1.1", "high"), ("hy4-flash", "none")]),
+        ({}, [("muse-ember-1.1", "high"), ("hy4-flash", "none")], False),
         (
             {"game_model": "gpt-6-luna", "game_effort": "high"},
             [("gpt-6-luna", "high"), ("gpt-6-luna", "high")],
+            False,
         ),
+        # A watchdog stall before any tool turn retries the same game route
+        # (the provider hiccup, not a model incompatibility).
+        ({}, [("muse-ember-1.1", "high"), ("muse-ember-1.1", "high")], True),
     ],
 )
 def test_engine_game_route_logs_and_retries_fast_model_without_mutating_settings(
-    tmp_path, monkeypatch, game_cfg, expected
+    tmp_path, monkeypatch, game_cfg, expected, retryable_first
 ):
     engine = _engine(tmp_path)
     for key, value in game_cfg.items():
@@ -332,7 +339,7 @@ def test_engine_game_route_logs_and_retries_fast_model_without_mutating_settings
         "backend": "cdp",
         "foreground": True,
     }
-    fake_harness = _make_harness_class()
+    fake_harness = _make_harness_class(retryable_first=retryable_first)
     service_a = _FakeService()
     service_b = _FakeService()
     ensure_calls: list = []

@@ -871,12 +871,33 @@ try {
   }
 
   function attachSessionEvents(targetSession) {
+  let lastModelActivitySentAt = 0;
   targetSession.subscribe((event) => {
     try {
       switch (event?.type) {
         case "agent_start":
           send({ type: "event", kind: "agent_start" });
           break;
+        case "message_update": {
+          // Keep the game first-tool watchdog alive while the model is
+          // actually generating content (reasoning/text/tool-call deltas),
+          // not merely when HTTP stream headers arrive.
+          if (event.message?.role !== "assistant") break;
+          const phase = String(event.assistantMessageEvent?.type || "update");
+          const now = Date.now();
+          const important =
+            phase === "start" ||
+            phase === "thinking_start" ||
+            phase === "text_start" ||
+            phase === "toolcall_start" ||
+            phase === "done" ||
+            phase === "error";
+          if (important || now - lastModelActivitySentAt >= 200) {
+            lastModelActivitySentAt = now;
+            send({ type: "event", kind: "model_activity", phase });
+          }
+          break;
+        }
         case "agent_settled":
           send({ type: "event", kind: "agent_settled", aborted: Boolean(event.aborted) });
           break;

@@ -6337,6 +6337,7 @@ class AirDriveEngine:
             current_service = service
             result = None
             attempt = 0
+            retry_same_route = False
             while True:
                 adaptive = bool(getattr(self, "adaptive_routing", True))
                 cfg = getattr(self, "cfg", None)
@@ -6350,7 +6351,7 @@ class AirDriveEngine:
                     game=game_context is not None,
                     game_model=getattr(cfg, "game_model", None),
                     game_effort=getattr(cfg, "game_effort", None),
-                    game_fallback=attempt > 0,
+                    game_fallback=attempt > 0 and not retry_same_route,
                 )
                 self._current_route = route
                 self._update_checkpoint_route(route)
@@ -6428,17 +6429,22 @@ class AirDriveEngine:
                 result = await harness.run(task_text)
                 late_to_run.extend(harness.take_late_utterances())
                 mutated = bool(getattr(host, "mutated", False))
+                retryable_failure = bool(getattr(harness, "retryable_failure", False))
                 can_retry = (
                     attempt == 0
                     and getattr(result, "status", "") == "error"
                     and not mutated
-                    and not getattr(harness, "_stopped", False)
+                    and (not getattr(harness, "_stopped", False) or retryable_failure)
                     and not killswitch.stopped
                     and not self._shutdown_requested
                 )
                 if not can_retry:
                     break
-                _debug("pi error before any mutation; restarting sidecar for one retry")
+                retry_same_route = retryable_failure
+                _debug(
+                    "pi error before any mutation; restarting sidecar for one retry"
+                    + (" (same route)" if retry_same_route else "")
+                )
                 if self._pi_speculative:
                     setter = getattr(host, "set_speculative", None)
                     if callable(setter):
