@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from .game_templates import GRID_CHASE_TEMPLATE
 from .llm import PLANNER_MODELS, normalize_effort, normalize_planner_model
 from .pi_tools import foreground_window_info
 
