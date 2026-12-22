@@ -1606,6 +1606,9 @@ class PiHarness:
                 "len+3 or tail reachable, else max space; never reverse. Sudden occupancy jump (>2 cells/frame or "
                 ">board/3) or missing HUD = menu/death/overlay, NOT growth. finish success ONLY when requested target "
                 "is reached (HUD score/tile/level == target; one apple is NOT score 10).",
+                "- GRID-CHASE (grid-chase games: moving body eats targets). Use this 2-line call verbatim; edit ONLY "
+                "player_rgb/target_rgb/target/timeout_s. It runs the generic grid-chase helper (live vision + input "
+                "queue lookahead). Ignore for other game classes:\n" + GRID_CHASE_TEMPLATE + "\n",
                 "- 2D arcade/maze: COARSE grid ~20-60 cells (never 200-400); dot/pellet/wall lattice pitch; cache "
                 "static wall grid/flood once. Per cell api.maze_step(player_cell,dot_cells,ghost_cells,wall_grid,"
                 "power=pellet_cells); press key for res['step']; direction key on EVERY cell entry; turn only at "

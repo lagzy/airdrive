@@ -712,7 +712,7 @@ def test_game_task_prompt_inlines_playbook_without_loading_skill_first():
     )
     prompt = harness._compose_prompt("Play the puzzle to 12", None)
     assert "GAME TASK" in prompt
-    assert len(prompt) <= 8800, len(prompt)
+    assert len(prompt) <= 15500, len(prompt)
     assert "MANDATORY EXECUTION RULES" in prompt
     assert "ONE desktop_controller call = the WHOLE attempt" in prompt
     assert "Never return after a read-only probe" in prompt

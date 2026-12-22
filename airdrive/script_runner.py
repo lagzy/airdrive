@@ -836,6 +836,7 @@ class _ModuleFacade:
 
 _PUBLIC_API_ATTRS = frozenset(
     {
+        "auto_restarts",
         "bfs",
         "cell_fractions",
         "checkpoint",
@@ -856,6 +857,7 @@ _PUBLIC_API_ATTRS = frozenset(
         "find_playfield",
         "find_text",
         "finish",
+        "game_grid_chase",
         "frame_height",
         "frame_info",
         "frame_width",
@@ -1589,6 +1591,7 @@ class ControllerAPI:
         self._auto_menu_busy = False
         self._auto_menu_restarts = 0
         self._auto_menu_last_click = 0.0
+        self._auto_menu_candidate = None
         self._safety_gate = None
         self._stop_lock = threading.RLock()
         self._stop_flag = False
@@ -2092,6 +2095,11 @@ class ControllerAPI:
     @property
     def elapsed_s(self) -> float:
         return max(0.0, float(self._clock()) - self._start)
+
+    @property
+    def auto_restarts(self) -> int:
+        """Number of automatic game-menu Play restarts done by this API."""
+        return int(self._auto_menu_restarts)
 
     def _check_keyboard_focus(self) -> None:
         if self._owner_pid and self._current_foreground_pid() == self._owner_pid:
@@ -2975,6 +2983,63 @@ class ControllerAPI:
             out.append(b)
         return out
 
+    def _menu_overlay_fast(self, frame, bbox) -> bool:
+        """Cheap (downscaled) check for two stacked normal menu buttons.
+
+        Called only during full board-grid detection (never cached frames).
+        Full-resolution find_buttons on a 500x440 board can take seconds under
+        load and tripped the controller stall watchdog; a 220px thumbnail is
+        ~10x faster while preserving button shapes/labels.
+        """
+        try:
+            import numpy as np
+            from PIL import Image
+
+            arr = np.asarray(frame)[:, :, :3]
+            h, w = int(arr.shape[0]), int(arr.shape[1])
+            x0, y0, x1, y1 = (int(v) for v in bbox)
+            x0, x1 = max(0, min(w, x0)), max(0, min(w, x1))
+            y0, y1 = max(0, min(h, y0)), max(0, min(h, y1))
+            if x1 - x0 < 24 or y1 - y0 < 24:
+                return False
+            roi = arr[y0:y1, x0:x1]
+            rh, rw = roi.shape[:2]
+            scale = min(1.0, 220.0 / float(max(rh, rw)))
+            if scale < 1.0:
+                sw = max(32, int(round(rw * scale)))
+                sh = max(32, int(round(rh * scale)))
+                small = np.asarray(
+                    Image.fromarray(roi, "RGB").resize(
+                        (sw, sh), Image.Resampling.BILINEAR
+                    )
+                )
+            else:
+                small = roi
+            sh, sw = int(small.shape[0]), int(small.shape[1])
+            buttons = self.find_buttons(frame=small, region=None)
+        except (ControllerStopped, ControllerFinished):
+            raise
+        except Exception:
+            return False
+        max_h = max(10.0, 0.16 * sh)
+        min_w = max(36.0, 0.22 * sw)
+        count = 0
+        for b in buttons or ():
+            if not isinstance(b, dict):
+                continue
+            try:
+                bw = int(b.get("width", 0) or 0)
+                bh = int(b.get("height", 0) or 0)
+                detail = float(b.get("detail", 0.0) or 0.0)
+            except Exception:
+                continue
+            if bw < min_w or bh < 4 or bh > max_h or detail < 0.01:
+                continue
+            count += 1
+            if count >= 2:
+                return True
+        return False
+
     def _primary_play_button(self, frame, region=None):
         """Return the topmost normal-sized Play/menu button, never own UI.
 
@@ -3002,7 +3067,20 @@ class ControllerAPI:
                 gap = max(by0 - ay1, ay0 - by1)
                 if -2.0 <= gap <= max(18.0, 0.9 * min(ah, bh)):
                     return a
-        return items[0]
+        # No stacked menu group: only accept a single wide, short, labeled
+        # button (a lone Play/New Game). Tall preview cards/illustrations are
+        # never a menu action; better to wait one frame than click the art.
+        if len(items) == 1:
+            a = items[0]
+            try:
+                ax0, ay0, ax1, ay1 = (float(v) for v in a["bbox"])
+                aw, ah = ax1 - ax0, ay1 - ay0
+                detail = float(a.get("detail", 0.0) or 0.0)
+            except Exception:
+                return None
+            if ah >= 20.0 and ah <= 80.0 and aw >= 2.8 * ah and detail >= 0.02:
+                return a
+        return None
 
     def _auto_game_menu_recover(self, frame):
         """Click the primary menu button after an active board disappears.
@@ -3066,6 +3144,7 @@ class ControllerAPI:
         self._grid_checked_ok = self._validate_cached_grid(frame, cache, now)
         self._grid_checked_at = now
         if self._grid_checked_ok:
+            self._auto_menu_candidate = None
             return frame
         # Cap consecutive auto-restarts and space them out. A broken
         # controller can otherwise die immediately, get auto-restarted, and
@@ -3092,7 +3171,20 @@ class ControllerAPI:
             region = tuple(pf["bbox"]) if isinstance(pf, dict) and pf.get("bbox") else None
             pick = self._primary_play_button(frame, region=region)
         if not isinstance(pick, dict):
+            self._auto_menu_candidate = None
             return frame
+        # Require the same button at the same place on two checks (~0.3s apart)
+        # so mid-animation preview art can never be mistaken for Play.
+        try:
+            cx, cy = pick.get("center", (0.0, 0.0))
+            pos = (round(float(cx) / 8.0), round(float(cy) / 8.0))
+        except Exception:
+            pos = None
+        cand = getattr(self, "_auto_menu_candidate", None)
+        if pos is None or not isinstance(cand, tuple) or cand[0] != pos or (now - float(cand[1])) > 1.2:
+            self._auto_menu_candidate = (pos, now)
+            return frame
+        self._auto_menu_candidate = None
         self._auto_menu_busy = True
         try:
             try:
@@ -4286,11 +4378,11 @@ class ControllerAPI:
             """Cache only a verified active board (no Play/menu overlay)."""
             if out is None:
                 return None
-            # Two or more stacked normal-sized buttons inside the detected
+            # Two or more stacked normal-size buttons inside the detected
             # board mean the checkerboard is a dimmed menu backdrop, not an
             # active board (a single horizontal entity can resemble a button).
             try:
-                if len(self._normal_menu_buttons(arr, region=tuple(out["bbox"]))) >= 2:
+                if self._menu_overlay_fast(arr, out["bbox"]):
                     return None
             except (ControllerStopped, ControllerFinished):
                 raise
@@ -5182,6 +5274,30 @@ class ControllerAPI:
                 return None
             wait_ms = min(poll, max(1.0, remaining * 1000.0))
             self.sleep(wait_ms)
+
+    def game_grid_chase(
+        self,
+        player_rgb=(70, 120, 235),
+        target_rgb=(225, 65, 35),
+        target: int = 20,
+        timeout_s: float = 170.0,
+    ):
+        """Run the generic grid-chase controller (moving body eats targets).
+
+        Uses only live pixels and ordinary keyboard input: color masks give
+        board occupancy, sprite eyes + body endpoints give the head, and
+        two-step direction queueing handles input latency.  Adapt the colors
+        and target count for the observed grid-chase game.
+        """
+        from .game_templates import run_grid_chase
+
+        return run_grid_chase(
+            self,
+            player_rgb=player_rgb,
+            target_rgb=target_rgb,
+            target=target,
+            timeout_s=timeout_s,
+        )
 
     def describe_scene(self, frame=None, max_colors: int = 12):
         """Plain scene summary: dominant colors with their largest blobs.

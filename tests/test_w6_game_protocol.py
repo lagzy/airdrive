@@ -199,7 +199,7 @@ def test_game_task_prompt_is_compact_and_skips_general_rules():
     prompt = _harness(game_context=_game_context())._compose_prompt(
         "Play the game to 25 points", None
     )
-    assert len(prompt) <= 8800, len(prompt)
+    assert len(prompt) <= 15500, len(prompt)
     assert "GAME TASK" in prompt and "MANDATORY EXECUTION RULES" in prompt
     assert "GAME CLASS CRIB" in prompt
     assert "User request:\nPlay the game to 25 points" in prompt
@@ -246,7 +246,7 @@ def test_game_task_target_wording_is_neutral_and_verifies_exact_tile():
         "(e.g., the 64 tile present), not just a higher total score." in prompt
     )
     assert "reach target score 64" not in prompt
-    assert len(prompt) <= 8800
+    assert len(prompt) <= 15500
 
 
 def test_game_class_crib_is_generic_without_solvers():

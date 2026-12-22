@@ -1177,7 +1177,7 @@ def test_auto_game_menu_clicks_primary_button_after_active_board_is_lost():
     menu[514:553, 516:765] = (17, 85, 204)  # Settings
     menu[527:541, 600:690] = (245, 245, 245)
 
-    frames = iter([menu, active])
+    frames = iter([menu, menu, menu, active])
 
     class SeqCapture(_Capture):
         def grab_fresh(self, display, max_edge=0):
@@ -1197,7 +1197,9 @@ def test_auto_game_menu_clicks_primary_button_after_active_board_is_lost():
     try:
         first = api.find_board_grid(frame=active)
         assert first is not None
-        frame = api.grab()
+        api.grab()  # first menu frame records the stable-button candidate
+        time.sleep(0.31)
+        frame = api.grab()  # second identical check clicks Play
         assert frame.shape == (720, 1280, 3)
     finally:
         api.close()
@@ -1284,8 +1286,9 @@ def test_cached_board_rejects_dimmed_menu_and_never_clicks_own_ui():
     )
     try:
         assert api.find_board_grid(frame=active) is not None
+        api.grab()  # candidate confirmation frame
         time.sleep(0.31)
-        api.grab()
+        api.grab()  # stable menu -> click Play
     finally:
         api.close()
     assert any("auto_menu_restart" in line for line in api.logs)
