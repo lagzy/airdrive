@@ -192,7 +192,24 @@ def _on_edge(c, cols, rows):
     return c[0] in (0, cols - 1) or c[1] in (0, rows - 1)
 
 
-def _choose_dir(start, cur_dir, occ, apple_pos, cols, rows):
+def _seq_ok(start, cmds, occ, cols, rows):
+    blocked = set(occ)
+    pos = start
+    for c in cmds:
+        v = next((d for d in _DIRS if d[2] == c), None)
+        if v is None:
+            return False
+        n = (pos[0] + v[0], pos[1] + v[1])
+        if not (0 <= n[0] < cols and 0 <= n[1] < rows):
+            return False
+        if n in blocked:
+            return False
+        blocked.add(pos)
+        pos = n
+    return True
+
+
+def _choose_dir(start, cur_dir, occ, apple_pos, cols, rows, alt_start=None, alt_start2=None):
     tail = _tail_of(occ, start)
     blocked = set(occ) - {start}
     if tail is not None and len(occ) > 2:
@@ -230,15 +247,15 @@ def _choose_dir(start, cur_dir, occ, apple_pos, cols, rows):
             continue
         if n in blocked:
             continue
-        eat = apple_pos is not None and n == apple_pos
-        if eat and not corner:
-            if (
-                (apple_pos[0] == 0 and dx < 0)
-                or (apple_pos[0] == cols - 1 and dx > 0)
-                or (apple_pos[1] == 0 and dy < 0)
-                or (apple_pos[1] == rows - 1 and dy > 0)
-            ):
+        if alt_start is not None and alt_start != start:
+            an = (alt_start[0] + dx, alt_start[1] + dy)
+            if not (0 <= an[0] < cols and 0 <= an[1] < rows) or an in blocked:
                 continue
+        if alt_start2 is not None and alt_start2 != start and alt_start2 != alt_start:
+            an2 = (alt_start2[0] + dx, alt_start2[1] + dy)
+            if not (0 <= an2[0] < cols and 0 <= an2[1] < rows) or an2 in blocked:
+                continue
+        eat = apple_pos is not None and n == apple_pos
         if start_edge and not wall_near and not eat and _on_edge(n, cols, rows):
             continue
         b_after = set(occ)
@@ -312,6 +329,7 @@ def run_grid_chase(
     target_rgb=(225, 65, 35),
     target=20,
     timeout_s=170.0,
+    debug=False,
 ):
     """Generic grid-chase controller: follow a moving body, eat targets.
 
@@ -337,6 +355,9 @@ def run_grid_chase(
     prev_apple = None
     prev_gone = False
     prev_since = 0.0
+    ap_miss = 0
+    prev_body = set()
+    moved_once = False
     last_press = api.elapsed_s - 1.0
     last_move = api.elapsed_s
     last_start = 0.0
@@ -346,11 +367,15 @@ def run_grid_chase(
     pending = None
     pending_since = 0.0
     last_ar = int(api.auto_restarts)
+    grid = None
+    grid_at = -9.0
 
     while api.elapsed_s < timeout_s and eaten < TARGET:
         fr = api.grab()
-        grid = api.find_board_grid(fr)
         now = api.elapsed_s
+        if grid is None or (now - grid_at) > 0.35:
+            grid = api.find_board_grid(fr)
+            grid_at = now
         if grid is None:
             if none_since is None:
                 none_since = now
@@ -359,19 +384,24 @@ def run_grid_chase(
                 api.start_game(fr)
                 last_start = now
                 none_since = now
+                eaten = 0
             head = None
             actual = None
             apple = None
-            eaten = 0
             lost_at = None
             far_cand = None
             far_count = 0
             noeye = 0
             prev_apple = None
             prev_gone = False
+            ap_miss = 0
+            prev_body = set()
+            moved_once = False
             last_move = now
             last_key = None
             pending = None
+            grid = None
+            grid_at = now
             api.sleep(100)
             continue
         none_since = None
@@ -382,6 +412,9 @@ def run_grid_chase(
             apple = None
             prev_apple = None
             prev_gone = False
+            ap_miss = 0
+            prev_body = set()
+            moved_once = False
             head = None
             actual = None
             lost_at = None
@@ -406,29 +439,35 @@ def run_grid_chase(
         apv = 0.14
         for y in range(rows):
             for x in range(cols):
-                if bf[y][x] >= 0.22:
+                if bf[y][x] >= 0.12:
                     body.add((x, y))
                 v = rf[y][x]
                 if v >= apv:
                     apv = v
                     ap = (x, y)
+        body_now = set(body)
+        body |= prev_body
+        prev_body = body_now
 
         ends = _end_cells(body)
-        eh = (
-            _head_from_eyes(roi, blue, body, api, cols, rows, cw, ch)
-            if body
-            else None
-        )
-        if eh is not None and eh not in body:
-            eh = None
+        eh = None
+        eye_checked = False
+
+        def _check_eyes():
+            nonlocal eh, eye_checked
+            if eye_checked or not body:
+                return None
+            eye_checked = True
+            eh = _head_from_eyes(roi, blue, body, api, cols, rows, cw, ch)
+            if eh is not None and eh not in body:
+                eh = None
+            return eh
+
+        stale_head = head is not None and (now - last_move) > 0.18
+        if head is None or actual is None or stale_head:
+            _check_eyes()
         if head is None:
             if eh is not None:
-                if lost_at is not None and (now - lost_at) > 0.6 and eaten > 0:
-                    api.log("newrun", "gap", "eaten", eaten)
-                    eaten = 0
-                    apple = None
-                    prev_apple = None
-                    prev_gone = False
                 head = eh
                 actual = None
                 last_move = now
@@ -447,7 +486,10 @@ def run_grid_chase(
             chosen = None
             if eh is not None:
                 md = abs(eh[0] - head[0]) + abs(eh[1] - head[1])
-                if md <= 1 or (md == 2 and (eh[0] == head[0] or eh[1] == head[1])):
+                if md <= 1 or (
+                    md == 2
+                    and (stale_head or eh[0] == head[0] or eh[1] == head[1])
+                ):
                     chosen = eh
             if chosen is None:
                 near = []
@@ -460,7 +502,11 @@ def run_grid_chase(
                     cands = [e for md, e in near if md == mind]
                     if len(cands) == 1:
                         chosen = cands[0]
-                    elif actual is not None:
+                    else:
+                        eh2 = _check_eyes()
+                        if eh2 is not None and eh2 in cands:
+                            chosen = eh2
+                    if chosen is None and actual is not None:
                         for e in cands:
                             if (e[0] - head[0], e[1] - head[1]) == actual:
                                 chosen = e
@@ -475,6 +521,10 @@ def run_grid_chase(
                                     break
                     if chosen is None:
                         chosen = cands[0]
+                    if chosen is not None:
+                        chk = abs(chosen[0] - head[0]) + abs(chosen[1] - head[1])
+                        if chk > 1 and not stale_head:
+                            chosen = None
             if chosen is not None:
                 dx = chosen[0] - head[0]
                 dy = chosen[1] - head[1]
@@ -486,6 +536,7 @@ def run_grid_chase(
                     actual = (dx, dy)
                     head = chosen
                     last_move = now
+                    moved_once = True
                     noeye = 0
                 elif md == 2:
                     actual = None
@@ -507,13 +558,9 @@ def run_grid_chase(
                         far_cand = eh
                         far_count = 1
                     if far_count >= 2:
-                        api.log("newrun", "jump", md, "eaten", eaten)
+                        api.log("head_jump", md, "eaten", eaten)
                         head = eh
                         actual = None
-                        eaten = 0
-                        apple = None
-                        prev_apple = None
-                        prev_gone = False
                         far_cand = None
                         far_count = 0
                         last_move = now
@@ -535,17 +582,28 @@ def run_grid_chase(
                 last_key = "right"
                 last_key_t = now
             continue
-        if noeye >= 6 and (now - last_move) > 0.45:
+        if (now - last_move) > 0.45 and eh is None:
+            if debug and noeye % 40 == 0:
+                api.log("stale", round(now - last_move, 2), "head", head)
+            noeye += 1
             continue
 
-        # One-cell lead: captured frames trail the live head by ~one cell.
-        ph = head
+        # Frame loop is fast (~35-45 fps): the observed head is the live
+        # head.  Keep the one-cell-ahead cell only as a safety alternative
+        # for the rare laggy frame.
+        ahead = head
+        ahead2 = None
         if actual is not None:
             nh = (head[0] + actual[0], head[1] + actual[1])
             if 0 <= nh[0] < cols and 0 <= nh[1] < rows and nh not in body:
-                ph = nh
+                ahead = nh
+                nh2 = (nh[0] + actual[0], nh[1] + actual[1])
+                if 0 <= nh2[0] < cols and 0 <= nh2[1] < rows and nh2 not in body:
+                    ahead2 = nh2
+        ph = head
 
         # Count targets only when the old target actually disappears/changes.
+        ap_miss = ap_miss + 1 if ap is None else 0
         if prev_apple is not None:
             if ap is None:
                 prev_gone = True
@@ -575,17 +633,18 @@ def run_grid_chase(
                         api.sleep(350)
                         api.finish("success: score " + str(eaten), success=True)
                         return
-            if apple is not None and eh is not None and (ph == apple or head == apple):
+            if apple is not None and head is not None and head == apple:
                 prev_apple = apple
                 prev_gone = False
                 prev_since = now
                 apple = None
-            elif apple is not None and ap is None:
+            elif apple is not None and ap is None and ap_miss >= 2:
                 prev_apple = apple
                 prev_gone = True
                 prev_since = now
                 apple = None
 
+        body_frame = set(body)
         body.add(head)
         if ph != head:
             body.add(ph)
@@ -608,7 +667,16 @@ def run_grid_chase(
                     continue
                 pending = None
         actual_key = _KEY.get(actual) if actual else None
-        d1 = _choose_dir(ph, actual, body, apple, cols, rows)
+        d1 = _choose_dir(
+            ph,
+            actual,
+            body,
+            apple,
+            cols,
+            rows,
+            alt_start=ahead if ahead != head else None,
+            alt_start2=ahead2,
+        )
         if not d1:
             if now - last_move > 0.6 and now - last_press > 0.35:
                 api.press(actual_key or "right", 25)
@@ -632,13 +700,24 @@ def run_grid_chase(
         is_apple = inb and apple is not None and v2 == apple
         edge_apple = apple is not None and _on_edge(apple, cols, rows)
         need_esc = inb and (out_into or is_apple)
+
+        def seq_ok_for(cmds):
+            if not _seq_ok(ph, cmds, body_frame, cols, rows):
+                return False
+            if ahead != head and not _seq_ok(ahead, cmds, body_frame, cols, rows):
+                return False
+            if ahead2 is not None and not _seq_ok(ahead2, cmds, body_frame, cols, rows):
+                return False
+            return True
+
         if d1 == actual_key:
             if need_esc and (out_into or edge_apple):
                 esc = _perp_escape(
                     v2, d1v, apple if not is_apple else None, cols, rows
                 )
-                if esc and esc != d1:
-                    api.log("edge-q", [d1, esc], "head", head, "ph", ph)
+                if esc and esc != d1 and seq_ok_for([d1, esc]):
+                    if debug:
+                        api.log("edge-q", [d1, esc], "head", head, "ph", ph)
                     api.press(d1, 25)
                     api.sleep(22)
                     api.press(esc, 25)
@@ -661,7 +740,18 @@ def run_grid_chase(
             d2 = _choose_dir(v2, d1v[:2], body2, apple, cols, rows)
             if d2 and d2 != d1:
                 cmds.append(d2)
+        if not seq_ok_for(cmds):
+            if need_esc:
+                continue
+            if len(cmds) > 1 and seq_ok_for([cmds[0]]):
+                cmds = [cmds[0]]
+            elif not seq_ok_for([d1]):
+                continue
+            else:
+                cmds = [d1]
         if cmds[0] != last_key or now - last_key_t > 0.06:
+            if debug:
+                api.log("turn", cmds, "from", actual, "head", head, "ph", ph, "apple", apple, "len", len(body), "pend", pending)
             for i, c in enumerate(cmds):
                 if i:
                     api.sleep(22)

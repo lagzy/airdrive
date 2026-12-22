@@ -5281,6 +5281,7 @@ class ControllerAPI:
         target_rgb=(225, 65, 35),
         target: int = 20,
         timeout_s: float = 170.0,
+        debug: bool = False,
     ):
         """Run the generic grid-chase controller (moving body eats targets).
 
@@ -5297,6 +5298,7 @@ class ControllerAPI:
             target_rgb=target_rgb,
             target=target,
             timeout_s=timeout_s,
+            debug=debug,
         )
 
     def describe_scene(self, frame=None, max_colors: int = 12):
