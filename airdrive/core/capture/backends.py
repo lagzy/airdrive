@@ -720,6 +720,12 @@ class DxCamBackend:
 
 
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
+    if prefer == "auto":
+        # User override: on some hybrid-GPU laptops WinRT/DXGI capture stalls
+        # for ~300 ms during GPU-heavy browser games while mss stays at 15 fps.
+        env_pref = (os.environ.get("AIRDRIVE_CAPTURE_BACKEND") or "").strip().lower()
+        if env_pref in ("mss", "dxcam"):
+            prefer = env_pref
     errors = []
     if sys.platform == "win32":
         if exclude_bundle_ids:

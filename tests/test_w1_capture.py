@@ -743,7 +743,7 @@ def test_config_defaults_and_cwd_config_cannot_disable_masking():
     assert merged["sensitive_window_apps"] == [*cfg.sensitive_window_apps, "my-secret-app"]
 
 
-def test_capturer_controller_mode_grabs_native_and_downscales_nearest():
+def test_capturer_controller_mode_grabs_native_and_downscales_bilinear():
     from airdrive.core.capture.shared import SharedFrameReader
 
     class NativeBackend:
@@ -751,8 +751,8 @@ def test_capturer_controller_mode_grabs_native_and_downscales_nearest():
 
         def __init__(self):
             self.max_edges = []
-            # Two-pixel checkerboard at native 2x scale so nearest vs bilinear
-            # sampling is observable after 2x downscale.
+            # Two-pixel checkerboard at native 2x scale so bilinear sampling
+            # is observable after 2x downscale (nearest aliases grid cells).
             arr = np.zeros((360, 640, 3), dtype=np.uint8)
             arr[0::2, 0::2] = (255, 0, 0)
             arr[1::2, 1::2] = (0, 0, 255)
@@ -782,7 +782,7 @@ def test_capturer_controller_mode_grabs_native_and_downscales_nearest():
         assert snap is not None
         assert (snap.width, snap.height) == (320, 180)
         expected = np.asarray(
-            backend.frame.resize((320, 180), Image.Resampling.NEAREST)
+            backend.frame.resize((320, 180), Image.Resampling.BILINEAR)
         )
         assert np.array_equal(snap.array, expected)
     finally:

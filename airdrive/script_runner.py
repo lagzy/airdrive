@@ -82,11 +82,12 @@ ZERO_INPUT_STALL_SECONDS = 25.0
 # focus moves to another app (e.g. Chrome loses focus to the console/desktop),
 # and how often to poll while waiting.
 TARGET_FOCUS_WAIT_SECONDS = 2.0
-TARGET_FOCUS_POLL_SECONDS = 0.05
-# While focus is on another app, try to bring a target window back to the
-# foreground once ~0.35s after focus loss, then retry ~0.7s later.
-TARGET_REFOCUS_FIRST_DELAY_S = 0.35
-TARGET_REFOCUS_RETRY_DELAY_S = 0.7
+TARGET_FOCUS_POLL_SECONDS = 0.02
+# Keyboard games keep running while focus is elsewhere.  Waiting 0.35 s
+# before restoring the target window lets a fast snake cover several cells
+# blind (and crash), so attempt the first safe refocus almost immediately.
+TARGET_REFOCUS_FIRST_DELAY_S = 0.02
+TARGET_REFOCUS_RETRY_DELAY_S = 0.35
 # Process/window checks can enumerate all top-level windows; cache them briefly
 # so check_stop() stays cheap when called before every input/grab/sleep.
 TARGET_CHECK_CACHE_SECONDS = 0.15
@@ -1592,6 +1593,9 @@ class ControllerAPI:
         self._auto_menu_restarts = 0
         self._auto_menu_last_click = 0.0
         self._auto_menu_candidate = None
+        self._auto_menu_initial_checked = False
+        self._auto_menu_initial_tries = 0
+        self._auto_menu_initial_pos = None
         self._safety_gate = None
         self._stop_lock = threading.RLock()
         self._stop_flag = False
@@ -1704,6 +1708,7 @@ class ControllerAPI:
         self._last_seq_seen: int | None = None
         self._frame_info_seq: int | None = None
         self._frame_info_at: float | None = None
+        self._frame_info_capture_ts: float | None = None
         try:
             self._frame_wait_s = max(0.0, min(0.25, float(config.get("frame_wait_s", 0.04) or 0.04)))
         except (TypeError, ValueError):
@@ -2902,6 +2907,7 @@ class ControllerAPI:
                     if self._frame_info_seq != seq:
                         self._frame_info_seq = seq
                         self._frame_info_at = float(self._clock())
+                        self._frame_info_capture_ts = ts or None
                     self._capture_backend = "shared"
             except ControllerStopped:
                 raise
@@ -3093,14 +3099,24 @@ class ControllerAPI:
         """
         cache = getattr(self, "_last_board_grid", None)
         if not isinstance(cache, dict):
-            # One-time initial start: if the controller starts on a menu with
-            # a visible Play/Start button, click it immediately instead of
-            # letting generated scripts stall on grid polling.  Prefer the
-            # detected playfield panel; if detection fails, the button helper
-            # still rejects browser chrome/AirDrive's top-center own UI.
+            # Initial start: if the controller starts on a menu with a
+            # visible Play/Start button, click it immediately instead of
+            # letting generated scripts stall on grid polling.  If the menu
+            # is still showing after a click (slow page load or a click that
+            # landed during a transition), retry the same confirmed button a
+            # bounded number of times so the controller never stalls on the
+            # initial screen.
+            import time as _time
+
+            now = _time.monotonic()
             if getattr(self, "_auto_menu_initial_checked", False):
-                return frame
-            self._auto_menu_initial_checked = True
+                if (
+                    self._auto_menu_initial_tries >= 3
+                    or (now - getattr(self, "_auto_menu_last_click", 0.0)) < 0.9
+                ):
+                    return frame
+            else:
+                self._auto_menu_initial_checked = True
             try:
                 pf = self.find_playfield(frame=frame)
             except (ControllerStopped, ControllerFinished):
@@ -3113,6 +3129,26 @@ class ControllerAPI:
                 pick = self._primary_play_button(frame)
             if not isinstance(pick, dict):
                 return frame
+            try:
+                cx, cy = pick.get("center", (0.0, 0.0))
+                pos = (round(float(cx) / 8.0), round(float(cy) / 8.0))
+            except Exception:
+                pos = None
+            if self._auto_menu_initial_tries > 0:
+                # Retry: require the same button on two consecutive checks
+                # (and at the same place as the first click) so in-game
+                # artwork is never clicked.
+                cand = getattr(self, "_auto_menu_candidate", None)
+                if (
+                    pos is None
+                    or pos != getattr(self, "_auto_menu_initial_pos", None)
+                    or not isinstance(cand, tuple)
+                    or cand[0] != pos
+                    or (now - float(cand[1])) > 1.2
+                ):
+                    self._auto_menu_candidate = (pos, now) if pos is not None else None
+                    return frame
+                self._auto_menu_candidate = None
             self._auto_menu_busy = True
             try:
                 try:
@@ -3121,7 +3157,13 @@ class ControllerAPI:
                     self._grid_checked_at = None
                     self._grid_checked_ok = False
                     self._auto_menu_last_click = time.monotonic()
-                    self.log(f"auto_menu_start: clicked primary button at ({float(cx):.0f},{float(cy):.0f})")
+                    self._auto_menu_initial_tries += 1
+                    if pos is not None and self._auto_menu_initial_pos is None:
+                        self._auto_menu_initial_pos = pos
+                    label = "auto_menu_start" if self._auto_menu_initial_tries == 1 else "auto_menu_start_retry"
+                    self.log(
+                        f"{label}: clicked primary button at ({float(cx):.0f},{float(cy):.0f})"
+                    )
                 except (ControllerStopped, ControllerFinished):
                     raise
                 except Exception:
@@ -3149,7 +3191,7 @@ class ControllerAPI:
         # Cap consecutive auto-restarts and space them out. A broken
         # controller can otherwise die immediately, get auto-restarted, and
         # loop until the user stops the task.
-        if self._auto_menu_restarts >= 4 or (now - self._auto_menu_last_click) < 0.9:
+        if self._auto_menu_restarts >= 12 or (now - self._auto_menu_last_click) < 0.9:
             return frame
         # Menus are overlaid on the board, so the cached board bbox contains
         # Play/New Game while excluding browser chrome and AirDrive's own
@@ -5367,11 +5409,21 @@ class ControllerAPI:
                 )
             except Exception:
                 age_ms = None
+        capture_age_ms = None
+        if seq is not None and self._frame_info_capture_ts:
+            try:
+                capture_age_ms = round(
+                    max(0.0, (time.time() - float(self._frame_info_capture_ts)) * 1000.0),
+                    1,
+                )
+            except Exception:
+                capture_age_ms = None
         return {
             "width": int(self.frame_width),
             "height": int(self.frame_height),
             "seq": int(seq) if seq is not None else None,
             "age_ms": age_ms,
+            "capture_age_ms": capture_age_ms,
         }
 
     # --------------------------------------------------------------- reporting

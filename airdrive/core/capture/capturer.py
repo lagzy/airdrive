@@ -128,9 +128,8 @@ class Capturer:
     def begin_shared_frames(self, width: int | None = None, height: int | None = None) -> str:
         """Start publishing raw frames to a shared-memory buffer.
 
-        Uses the current ring frame's dimensions when available (the exact
-        screenshot pixel space controllers receive), otherwise computes the
-        downscaled display size. Returns the shared-memory name.
+        Allocates a controller-sized buffer (max_edge fit, normally 1280x720)
+        and publishes bilinear-downscaled frames.  Returns the shared-memory name.
         """
         from .gate import fit_size
         from .shared import SharedFrameWriter
@@ -138,24 +137,12 @@ class Capturer:
         with self._shared_lock:
             if self._shared_writer is not None:
                 return self._shared_writer.name
-            w = h = 0
-            latest = None
-            try:
-                latest = self.ring.newest()
-            except Exception:
-                latest = None
-            if latest is not None:
-                try:
-                    w, h = int(latest.width), int(latest.height)
-                except Exception:
-                    w = h = 0
-            if w <= 0 or h <= 0:
-                nw = max(1, int(round(float(self.display.native_width))))
-                nh = max(1, int(round(float(self.display.native_height))))
-                if self.max_edge and int(self.max_edge) > 0:
-                    w, h = fit_size(nw, nh, int(self.max_edge))
-                else:
-                    w, h = nw, nh
+            nw = max(1, int(round(float(self.display.native_width))))
+            nh = max(1, int(round(float(self.display.native_height))))
+            if self.max_edge and int(self.max_edge) > 0:
+                w, h = fit_size(nw, nh, int(self.max_edge))
+            else:
+                w, h = nw, nh
             if width and width > w:
                 w = int(width)
             if height and height > h:
@@ -341,19 +328,25 @@ class Capturer:
         try:
             img = self._mask(img)
             if self._controller_mode:
+                if not controller_mode:
+                    # This pass started before the controller took ownership
+                    # and may hold a downscaled ring frame (or a pre-launch
+                    # screen).  Never publish it as the first shared frame:
+                    # grab a fresh native frame on the next pass instead.
+                    self._force_fresh = True
+                    return None
                 with self._shared_lock:
                     writer = self._shared_writer
                     if writer is not None:
                         try:
                             if getattr(img, "mode", "") != "RGB":
                                 img = img.convert("RGB")
-                            if self.max_edge and int(self.max_edge) > 0:
-                                target_size = fit_size(img.width, img.height, int(self.max_edge))
-                                if img.size != target_size:
-                                    # Bilinear preserves the periodic cell
-                                    # profile that find_board_grid relies on;
-                                    # nearest-neighbour aliases 44px cells at
-                                    # 1920->1280 and breaks grid detection.
+                            if img.width > writer.max_width or img.height > writer.max_height:
+                                # Bilinear preserves the periodic cell profile
+                                # that find_board_grid relies on; BOX/nearest
+                                # downscaling makes grid detection fail on dimmed
+                                # menu/hint overlays.
+                                if self.max_edge and int(self.max_edge) > 0:
                                     img = downscale(img, int(self.max_edge))
                             if img.width > writer.max_width or img.height > writer.max_height:
                                 raise ValueError(

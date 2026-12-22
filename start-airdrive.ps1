@@ -12,6 +12,9 @@ foreach ($n in "OPENAI_COMPATIBLE_API_KEY", "TYPESAFE_API_KEY", "OPENCODE_GO_API
 }
 $env:PYTHONPATH = $repo
 $env:PYTHONUTF8 = "1"
+# Hybrid-GPU laptop: mss gives a consistent ~15 fps for game control while
+# WinRT/DXGI stalls for hundreds of ms under browser game load.
+$env:AIRDRIVE_CAPTURE_BACKEND = "mss"
 $pyw = Join-Path $repo ".venv\Scripts\pythonw.exe"
 if (-not (Test-Path $pyw)) {
     Write-Host "AirDrive: Python venv missing at $pyw"
